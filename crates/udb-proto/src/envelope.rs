@@ -1,0 +1,81 @@
+use crate::error::ProtoError;
+use crate::frame::{encode, Frame, FrameKind};
+use serde::{Deserialize, Serialize};
+
+/// Wire protocol version carried in every envelope.
+pub const PROTOCOL_VERSION: u16 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageType {
+    Hello,
+    HelloOk,
+    Capabilities,
+    DeviceInfo,
+    PairStart,
+    PairCommit,
+    ClipboardSet,
+    ClipboardGet,
+    NotifyPush,
+    NotifyAction,
+    MediaCommand,
+    MediaState,
+    FsList,
+    FsGet,
+    TransferBegin,
+    TransferComplete,
+    TransferResume,
+    TransferCancel,
+    Ack,
+    Error,
+    Ping,
+    Pong,
+    #[serde(other)]
+    Unknown,
+}
+
+/// The JSON control envelope shared by every message.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Envelope {
+    pub v: u16,
+    #[serde(rename = "type")]
+    pub kind: MessageType,
+    pub id: String,
+    pub ts: u64,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+}
+
+impl Envelope {
+    pub fn new(kind: MessageType, id: impl Into<String>, ts: u64, payload: serde_json::Value) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            kind,
+            id: id.into(),
+            ts,
+            payload,
+        }
+    }
+
+    pub fn to_frame(&self) -> Result<Frame, ProtoError> {
+        let json = serde_json::to_vec(self)?;
+        Ok(Frame {
+            kind: FrameKind::Control,
+            payload: json,
+        })
+    }
+
+    pub fn encode_bytes(&self) -> Result<Vec<u8>, ProtoError> {
+        let frame = self.to_frame()?;
+        encode(frame.kind, &frame.payload)
+    }
+
+    pub fn from_frame(frame: &Frame) -> Result<Self, ProtoError> {
+        if frame.kind != FrameKind::Control {
+            return Err(ProtoError::Json(serde_json::Error::io(
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "not a control frame"),
+            )));
+        }
+        Ok(serde_json::from_slice(&frame.payload)?)
+    }
+}

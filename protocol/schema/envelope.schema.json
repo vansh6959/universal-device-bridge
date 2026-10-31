@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://udb.app/protocol/envelope.schema.json",
+  "title": "UDB Control Envelope",
+  "type": "object",
+  "required": ["v", "type", "id", "ts"],
+  "additionalProperties": false,
+  "properties": {
+    "v": { "type": "integer", "const": 1, "description": "Protocol version" },
+    "type": {
+      "type": "string",
+      "enum": [
+        "hello", "hello_ok", "capabilities", "device_info",
+        "pair_start", "pair_commit",
+        "clipboard_set", "clipboard_get",
+        "notify_push", "notify_action",
+        "media_command", "media_state",
+        "fs_list", "fs_get",
+        "transfer_begin", "transfer_complete", "transfer_resume", "transfer_cancel",
+        "ack", "error", "ping", "pong"
+      ]
+    },
+    "id": { "type": "string", "minLength": 1 },
+    "ts": { "type": "integer", "minimum": 0 },
+    "payload": { "type": "object" }
+  }
+}

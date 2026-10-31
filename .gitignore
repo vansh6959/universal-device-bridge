@@ -1,0 +1,35 @@
+# Rust / Cargo
+/target
+**/target/
+Cargo.lock.bak
+
+# Node
+node_modules/
+dist/
+.vite/
+*.local
+
+# Tauri
+apps/desktop/src-tauri/gen/
+
+# Android / Gradle
+.gradle/
+apps/android/**/build/
+apps/android/local.properties
+*.apk
+*.aab
+*.keystore
+!debug.keystore
+
+# Editors / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Runtime data
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+data/

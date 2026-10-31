@@ -1,0 +1,7 @@
+{
+  "note": "Shared framing test vectors. Frame = u32 payload_len (big endian) | u8 kind | payload. kind: 0x01 control, 0x02 data.",
+  "vectors": [
+    { "name": "control-hi", "kind": 1, "payload_hex": "6869", "frame_hex": "00000002016869" },
+    { "name": "data-single-zero", "kind": 2, "payload_hex": "00", "frame_hex": "000000010200" }
+  ]
+}
