@@ -99,6 +99,11 @@ pub struct DeviceView {
     pub protocol_version: u16,
     /// Coarse reason for `ConnectionFailed` / `Unpaired`.
     pub note: Option<String>,
+    /// A trusted record exists for this device. The UI partitions its lists on
+    /// this fact, never on `state`: an unpaired device that is merely offline
+    /// right now is not a paired one, and showing it in both lists at once is
+    /// how a single device ends up reading `Connected` and `Offline` together.
+    pub paired: bool,
 }
 
 /// The five outcomes a user can act on, derived from a coarse pairing code.

@@ -15,8 +15,8 @@ use tokio::time::sleep;
 use udb_core::identity::KeyPair;
 use udb_core::store::Store;
 use udb_net::{
-    parse_qr_at, percent_decode, percent_encode, DeviceState, Endpoint, LocalNode, RuntimeEvent,
-    TlsIdentity, HEARTBEAT_INTERVAL_MS, HEARTBEAT_TIMEOUT_MS,
+    parse_qr_at, percent_decode, percent_encode, DeviceState, Endpoint, LocalNode,
+    RuntimeEvent, TlsIdentity, HEARTBEAT_INTERVAL_MS, HEARTBEAT_TIMEOUT_MS,
 };
 use udb_proto::messages::Platform;
 
@@ -352,6 +352,71 @@ async fn only_a_dialled_address_becomes_a_reconnect_endpoint() {
         Some(format!("{}:{}", offer.host, offer.port).as_str()),
         "the claimant dialled that address, so it is a verified endpoint - port included"
     );
+}
+
+/// A formatted offer or parsed QR must not contain the bootstrap pairing secret.
+/// `{:?}` is how secrets escape into logs, panic messages and test output, so
+/// both types carry a hand-written `Debug`. Uses a real emitted offer, because
+/// the QR field set is exactly what the parser accepts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_formatted_qr_never_reveals_the_pairing_secret() {
+    let n = Node::started("desk-secret", Platform::Windows, "127.0.0.1").await;
+    let offer = n.ep.start_pairing_offer(120).expect("offer");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let parsed = parse_qr_at(&offer.qr_text, now).expect("an emitted offer parses back");
+    assert!(!offer.secret_b64.is_empty(), "the offer does carry a secret");
+
+    for (label, shown) in [("offer", format!("{offer:?}")), ("parsed", format!("{parsed:?}"))] {
+        assert!(
+            !shown.contains(&offer.secret_b64),
+            "{label} Debug printed the pairing secret: {shown}"
+        );
+        assert!(shown.contains("redacted"), "{label} Debug must say it redacted: {shown}");
+    }
+    assert!(
+        !parsed.secret.is_empty(),
+        "redaction must not stop the secret being carried for use"
+    );
+}
+
+/// One device, one row, in the list its trust status puts it in. Before this, a
+/// transient flag left behind by a failed handshake produced an
+/// `Unknown / Offline` row in the paired list, and a paired device could read
+/// `Connected` and `Offline` at the same time in two different sections.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_device_is_listed_once_under_the_right_heading() {
+    let desktop = Node::started("desk-once", Platform::Windows, "127.0.0.1").await;
+    let phone = Node::started("phone-once", Platform::Android, "127.0.0.1").await;
+    let offer = desktop.ep.start_pairing_offer(120).expect("offer");
+    pair_to_connected(&desktop, &phone, &offer.qr_text).await;
+
+    let rows = desktop.ep.list_devices();
+    let mine: Vec<_> = rows.iter().filter(|v| v.device_id == phone.device_id).collect();
+    assert_eq!(mine.len(), 1, "a paired device must appear exactly once");
+    assert!(mine[0].paired, "and it must be marked paired by trust, not by state");
+    assert_eq!(mine[0].state, DeviceState::Connected);
+
+    // The peer is discovered but never paired: it belongs to the nearby list.
+    let peers: Vec<_> = rows.iter().filter(|v| v.device_id != phone.device_id).collect();
+    assert!(
+        peers.iter().all(|v| !v.paired),
+        "nothing that is not trusted may claim to be paired: {peers:?}"
+    );
+
+    // A flag for a device this runtime has never trusted or discovered is one
+    // failed handshake, not a device.
+    desktop.ep.disconnect("00000000000000000000000000000000000000000000000000000000000000ff");
+    let after = desktop.ep.list_devices();
+    assert!(
+        after.iter().all(|v| v.device_id != "00000000000000000000000000000000000000000000000000000000000000ff"),
+        "an unknown id with a transient flag must not become a row: {after:?}"
+    );
+    // The paired row survives its own disconnect, still marked paired.
+    let still = after.iter().find(|v| v.device_id == phone.device_id).expect("row");
+    assert!(still.paired);
 }
 
 /// A peer that stops speaking is still declared lost: keeping a session alive

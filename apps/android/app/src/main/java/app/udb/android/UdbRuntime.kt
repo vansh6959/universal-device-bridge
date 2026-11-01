@@ -142,8 +142,16 @@ class UdbRuntime(private val context: Context) {
     fun requiredPermissions(): List<String> =
         discovery?.requiredPermissions() ?: emptyList()
 
+    /**
+     * Discovery results only. This device's own advertisement is excluded, and so
+     * is any peer already in "Your devices": one device must appear in exactly
+     * one list, or the same phone reads `Available` here and `Connected` there.
+     */
     fun nearbyDevices(): List<NearbyDevice> =
-        (discovery?.seen() ?: emptyList()).map { record ->
+        (discovery?.seen() ?: emptyList())
+            .filter { it.deviceId.isNotEmpty() && it.deviceId != identity.deviceId }
+            .filter { store.getDevice(it.deviceId)?.trustStatus != TrustStatus.TRUSTED }
+            .map { record ->
             NearbyDevice(
                 deviceId = record.deviceId,
                 name = record.name,

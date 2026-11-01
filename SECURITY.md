@@ -43,6 +43,28 @@
   device's identity.
 - `Connected` requires all of: live socket, pinned TLS verified, identity
   signature verified, heartbeat answered within 20 s.
+- The established-session channel binding uses the fixed exporter context
+  `udb-session-v1` on every platform. It is pinned by a test on both sides,
+  because two implementations that choose different contexts produce a session
+  neither can authenticate.
+
+## Diagnostics, stated as a security property
+
+Both apps log a structured session lifecycle line (`udb-session … sid=…`) so a
+connection can be followed across two devices. The fields are ids, frame names,
+counters and wall-clock milliseconds. Never in it, and never in any pairing or
+session log, is the QR bootstrap secret, an Ed25519 seed or private key, a TLS
+exporter value, `K_shared`, a signature, or certificate bytes.
+
+Failure reporting is deliberately coarse: a pairing failure publishes the session
+id, the engine phase, the inbound frame type and a short code. Internal error
+strings stay in the returned `Err` for the local caller and are never sent to the
+peer.
+
+Because `{:?}`/`toString` is how secrets leak by accident, the types that carry
+the pairing secret implement `Debug` by hand and redact it (`QrOffer`,
+`ParsedQr`; `LocalMaterial` derives no `Debug` at all), and a test asserts that
+formatting a real emitted offer cannot contain its own secret.
 
 ## Discovery
 - mDNS/NSD is never a trust signal. TXT data is validated and bounded, an entry

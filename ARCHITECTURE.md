@@ -61,6 +61,27 @@ peer's Ed25519 key is then proven by a signature over the frozen context plus
 identity binding on fresh nonces, and `Connected` additionally requires a live
 heartbeat.
 
+**The socket that paired is the socket that runs the session.** When a pairing run
+completes, both platforms hand the same connection to their long-lived session
+loop rather than opening a second one: Windows through `serve_live`, Android
+through `SessionConnection.adopted`. This is not an optimisation. The peer is
+already pinging that socket, and a side that drops it to dial elsewhere leaves the
+session to be declared lost seconds after a pairing that looked perfect — which is
+exactly what it did. Heartbeat traffic never requires a new connection.
+
+**Device lists derive from trust, not from a state string.** `DeviceView::paired`
+is true when and only when a trusted record exists, and each app partitions its
+lists on that fact. A transient flag left behind by one failed handshake is not a
+device, so `view_for` refuses to render a row for an id that is neither trusted,
+nor live, nor pairing, nor currently discovered. Without this, the same phone can
+read `Connected` under "Paired" and `Offline` under "Nearby" at the same moment.
+
+**A reconnect endpoint is only an address this device actually dialled.** An
+inbound peer address is an observation, and behind NAT it is routinely not
+dialable back, so it is never stored as a reconnect target; discovery remains the
+source of truth for peers this side initiates to, and a failed dial reports the
+address it tried.
+
 ## Connectivity model
 
 - **LAN**: mDNS discovery + direct TCP + TLS. Never leaves the network.

@@ -33,6 +33,9 @@ interface DeviceView {
   capabilities: string[];
   protocol_version: number;
   note: string | null;
+  /** A trusted record exists. This, not `state`, decides which list a device
+   * belongs in, so one device can never read `Connected` and `Offline` at once. */
+  paired: boolean;
 }
 
 interface Peer {
@@ -108,22 +111,6 @@ const STATE_LABELS: Record<DeviceState, string> = {
   connection_failed: "Connection failed",
   unpaired: "Not paired",
 };
-
-const PAIRED: DeviceState[] = [
-  "connected",
-  "reconnecting",
-  "authenticating",
-  "pairing",
-  "awaiting_approval",
-  "connection_failed",
-];
-
-function isPaired(s: DeviceState): boolean {
-  // Paired/known: any live, transitional or previously-connected state. Only
-  // genuinely reachable-and-not-yet-paired peers fall to "available", and
-  // revoked peers to "unpaired".
-  return PAIRED.includes(s) || s === "offline";
-}
 
 export default function App() {
   const [identity, setIdentity] = useState<IdentityInfo | null>(null);
@@ -329,11 +316,8 @@ export default function App() {
     }
   }
 
-  const paired = useMemo(() => devices.filter((d) => isPaired(d.state)), [devices]);
-  const nearby = useMemo(
-    () => devices.filter((d) => d.state === "available" || d.state === "discovering"),
-    [devices],
-  );
+  const paired = useMemo(() => devices.filter((d) => d.paired), [devices]);
+  const nearby = useMemo(() => devices.filter((d) => !d.paired), [devices]);
 
   return (
     <div className="app">

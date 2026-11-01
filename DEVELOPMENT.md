@@ -65,6 +65,41 @@ protocol and transfer engine; Phase 1 adds a two-device LAN harness (Windows +
 Android on the same Wi-Fi) as the acceptance gate for pairing, discovery and
 transfers. Do not mark a capability done on loopback alone.
 
+### What Phase 1 has and has not been verified against
+
+Phase 1's acceptance ran the **real Windows desktop app against the real Android
+app on an emulator** over the host's LAN address — not a loopback or mocked pair.
+Verified there: QR pairing with both users approving, both apps reaching
+`Connected`, sessions stable for 9.7 min and 5.7 min with heartbeats counted in
+both directions, disconnect propagating in under 4 s, and trusted reconnection
+from persisted state. **Not** verified: two physical devices. Physical-device
+pairing, discovery and transfer remain an open gate; do not describe Phase 1 as
+accepted on hardware.
+
+### Emulator NAT limitation
+
+The emulator advertises `10.0.2.16`, which the host cannot dial. So a
+**Windows-initiated reconnect cannot work against an emulator** — that is the
+test environment, not a session defect. Android-initiated connections work
+because they are outbound through NAT. The desktop therefore never stores an
+inbound peer address as a reconnect endpoint, and a failed dial reports
+`endpoint unreachable (<addr>)`. Re-test the Windows-initiated direction on two
+devices on the same Wi-Fi.
+
+### Reading a session across both logs
+
+Both apps print the same line format, so one connection is greppable by `sid=`:
+
+```bash
+grep udb-session apps/desktop/…/tauri-dev.log        # Windows (stderr)
+adb logcat -d -s UdbSession:I                        # Android
+```
+
+Events: `pair_start`, `ready_sent`, `ready_recv`, `pair_done` (rekeys the pairing
+sid onto the session id), `register`, `serve_start`, `ping_sent`, `ping_recv`,
+`pong_sent`, `pong_recv`, `hb_summary`, `disconnect_recv`, `closed`. They carry
+ids, frame names, counters and timestamps only — never a secret.
+
 ## Phase plan
 
 - **Phase 0** — foundation (this): monorepo, protocol, identity, storage,

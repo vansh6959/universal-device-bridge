@@ -78,7 +78,11 @@ pub const QR_VERSION: u16 = 1;
 pub const SESSION_CB_CONTEXT: &str = "udb-session-v1";
 
 /// What the desktop hands to the UI (and encodes as a QR) for a pairing offer.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `Debug` is written by hand rather than derived: this struct carries the
+/// one-time pairing secret, and a derived impl would print it into any log,
+/// panic message or test failure that formats an offer.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct QrOffer {
     pub sid: String,
     /// base64url of the bootstrap secret; only ever shown on screen / in the QR.
@@ -94,8 +98,37 @@ pub struct QrOffer {
     pub qr_text: String,
 }
 
+impl std::fmt::Debug for QrOffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QrOffer")
+            .field("sid", &self.sid)
+            .field("secret_b64", &"[pairing secret redacted]")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("device_id", &self.device_id)
+            .field("name", &self.name)
+            .field("platform", &self.platform)
+            .field("pin_sha256", &self.pin_sha256)
+            .field("expires_at", &self.expires_at)
+            .field("qr_text", &redact_qr_secret(&self.qr_text))
+            .finish()
+    }
+}
+
+/// Replace the `s=` field of a QR payload, so the offer can be named in a log
+/// without releasing the bootstrap secret it carries.
+fn redact_qr_secret(text: &str) -> String {
+    text.split('&')
+        .map(|part| match part.split_once('=') {
+            Some((k, _)) if k == "s" || k.ends_with(":s") => format!("{k}=[redacted]"),
+            _ => part.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 /// The same fields after parsing a scanned QR back into a claimant plan.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ParsedQr {
     pub sid: String,
     pub secret: Vec<u8>,
@@ -105,6 +138,21 @@ pub struct ParsedQr {
     pub pin_sha256: String,
     pub version: u16,
     pub expires_at: u64,
+}
+
+impl std::fmt::Debug for ParsedQr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParsedQr")
+            .field("sid", &self.sid)
+            .field("secret", &format_args!("[{} byte pairing secret redacted]", self.secret.len()))
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("device_id", &self.device_id)
+            .field("pin_sha256", &self.pin_sha256)
+            .field("version", &self.version)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// Render the canonical QR string.
@@ -1140,6 +1188,15 @@ impl Endpoint {
             .map(|r| r.trust_status == TrustStatus::Revoked)
             .unwrap_or(false);
 
+        // A device is something this runtime can actually name: it is in the
+        // trust store, it has a live session, a pairing is in flight, or
+        // discovery currently sees it. A leftover transient flag for a peer that
+        // is none of those was one failed handshake, not a device, and listing
+        // it produced an `Unknown / Offline` row in the paired list.
+        if !(trusted || revoked || live || pairing.is_some() || in_roster.is_some()) {
+            return None;
+        }
+
         // Discovery alone caps at `Available`; `Connected` requires a live,
         // heartbeat-fresh, authenticated session.
         let state = if live {
@@ -1188,6 +1245,7 @@ impl Endpoint {
                 .unwrap_or_default(),
             protocol_version: record.as_ref().map(|r| r.protocol_version).unwrap_or(1),
             note,
+            paired: trusted,
         })
     }
 
