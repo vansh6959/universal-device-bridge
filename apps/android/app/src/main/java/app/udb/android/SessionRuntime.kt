@@ -2,6 +2,7 @@ package app.udb.android
 
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.io.OutputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
 import javax.net.ssl.SSLSocket
@@ -105,6 +106,54 @@ interface MessagePipe {
 }
 
 /**
+ * One serialized writer per connection.
+ *
+ * The heartbeat loop sends pings while the read loop answers the peer's pings,
+ * and both write to the same socket stream. A frame is a length-prefixed byte
+ * sequence, so two unguarded `write` calls can interleave and produce a stream
+ * the peer cannot parse at all - which reads, from the other side, as a protocol
+ * violation. Every frame is therefore emitted whole under one lock, or not at all.
+ *
+ * A failed write is permanent on purpose. Once a frame may have been torn off
+ * mid-write the remaining stream is undecodable, so later writes fail fast
+ * instead of appending more garbage onto it; the caller then closes the session,
+ * which is the honest outcome.
+ */
+class FrameWriter(private val output: OutputStream) {
+    private val lock = Any()
+
+    @Volatile
+    private var broken = false
+
+    /** True once a write has failed and the stream can no longer be trusted. */
+    val isBroken: Boolean get() = broken
+
+    /** Stop accepting writes; anything already queued behind the lock will fail. */
+    fun close() {
+        synchronized(lock) {
+            broken = true
+        }
+    }
+
+    fun write(bytes: ByteArray) {
+        synchronized(lock) {
+            if (broken) throw IOException("socket stream is no longer writable")
+            try {
+                output.write(bytes)
+                output.flush()
+            } catch (e: IOException) {
+                broken = true
+                throw e
+            } catch (e: RuntimeException) {
+                // A stream that throws halfway through a frame is just as torn.
+                broken = true
+                throw e
+            }
+        }
+    }
+}
+
+/**
  * Framed control and data messages over a socket's raw streams.
  *
  * Control and data frames are buffered in **separate, bounded** queues so that
@@ -115,12 +164,11 @@ interface MessagePipe {
  */
 class SocketPipe(private val socket: SSLSocket) : MessagePipe {
     private val input = socket.getInputStream()
-    private val output = socket.getOutputStream()
+    private val writer = FrameWriter(socket.getOutputStream())
     private val decoder = Protocol.FrameDecoder()
     private val pendingControl = ArrayDeque<Protocol.Frame>()
     private val pendingData = ArrayDeque<Protocol.Frame>()
     private val scratch = ByteArray(16 * 1024)
-    private val writeLock = Any()
 
     @Volatile
     override var isOpen = true
@@ -132,21 +180,11 @@ class SocketPipe(private val socket: SSLSocket) : MessagePipe {
 
     override fun send(envelope: Protocol.Envelope) {
         // `encodeBytes` already frames the payload as a control message.
-        writeFrame(envelope.encodeBytes())
+        writer.write(envelope.encodeBytes())
     }
 
     override fun sendDataFrame(payload: ByteArray) {
-        writeFrame(Protocol.encodeFrame(Protocol.KIND_DATA, payload))
-    }
-
-    private fun writeFrame(bytes: ByteArray) {
-        // One writer at a time: the heartbeat loop and the read loop (answering
-        // pings) both send on this socket, and an interleaved write would splice
-        // two frames together into an undecodable stream.
-        synchronized(writeLock) {
-            output.write(bytes)
-            output.flush()
-        }
+        writer.write(Protocol.encodeFrame(Protocol.KIND_DATA, payload))
     }
 
     override fun receive(timeoutMillis: Long): Protocol.Envelope? {
@@ -170,14 +208,12 @@ class SocketPipe(private val socket: SSLSocket) : MessagePipe {
         val queue = if (control) pendingControl else pendingData
         queue.removeFirstOrNull()?.let { return it }
         if (!isOpen) return null
-        if (timeoutMillis <= 0L) {
-            // Non-blocking drain: read only if bytes are already waiting.
-            if (hasMoreBytes()) pull()
-            return queue.removeFirstOrNull()
-        }
-        applyTimeout(timeoutMillis)
-        val deadline = System.currentTimeMillis() + timeoutMillis
+        // Every read sets its own timeout first, and never 0: a socket left at
+        // the platform default blocks forever, so no path may inherit one.
+        applyTimeout(if (timeoutMillis <= 0L) NON_BLOCKING_READ_MS else timeoutMillis)
+        val deadline = System.currentTimeMillis() + maxOf(timeoutMillis, NON_BLOCKING_READ_MS)
         while (true) {
+            if (timeoutMillis <= 0L && !hasMoreBytes()) return queue.removeFirstOrNull()
             pull()
             queue.removeFirstOrNull()?.let { return it }
             if (!isOpen) return null
@@ -242,6 +278,9 @@ class SocketPipe(private val socket: SSLSocket) : MessagePipe {
 
     override fun close() {
         isOpen = false
+        // Fail pending and future writes deterministically: after the socket is
+        // gone a write should say "closed", not half-append to a dead stream.
+        writer.close()
         pendingControl.clear()
         pendingData.clear()
         runCatching { socket.close() }
@@ -257,6 +296,12 @@ class SocketPipe(private val socket: SSLSocket) : MessagePipe {
          * amount of another transfer's bytes.
          */
         const val MAX_BUFFERED_DATA = 16
+
+        /**
+         * A "do not block" read still has to name a timeout, because 0 on a Java
+         * socket means the opposite. One millisecond bounds it without spinning.
+         */
+        private const val NON_BLOCKING_READ_MS = 1L
     }
 }
 
