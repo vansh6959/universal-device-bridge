@@ -8,22 +8,32 @@
 //! interface addresses; without addresses a peer cannot resolve it (the reason
 //! the endpoint registers directly instead of via `Discovery::advertise`).
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
+use tokio::net::TcpStream;
 use tokio::time::sleep;
 use udb_core::identity::KeyPair;
 use udb_core::store::Store;
 use udb_net::{
-    parse_qr_at, percent_decode, percent_encode, DeviceState, Endpoint, LocalNode,
-    RuntimeEvent, TlsIdentity, HEARTBEAT_INTERVAL_MS, HEARTBEAT_TIMEOUT_MS,
+    channel_binding_client, parse_qr_at, pairing_client_config, percent_decode, percent_encode,
+    DeviceState, Endpoint, LocalMaterial, LocalNode, PairEngine, PeerCertCapture, QrOffer,
+    Inbound, RuntimeEvent, Session, TlsIdentity, EXPORTER_LABEL, HEARTBEAT_INTERVAL_MS,
+    HEARTBEAT_TIMEOUT_MS,
 };
 use udb_proto::messages::Platform;
+use udb_proto::{Chunk, Envelope, FrameKind, MessageType};
 
 struct Node {
     ep: Arc<Endpoint>,
     device_id: String,
     store: Arc<Mutex<Store>>,
+    /// Kept so a test can act as a raw claimant against another node's real
+    /// endpoint: pairing needs the keypair and the CA to offer.
+    keypair: Arc<KeyPair>,
+    ca_der: Vec<u8>,
 }
 
 impl Node {
@@ -40,12 +50,15 @@ impl Node {
             store: store.clone(),
         };
         // port 0 lets the OS assign, so two endpoints coexist on one machine.
+        let ca_der = tls.ca_der.clone();
         let ep = Endpoint::new(node, tls, host.to_string(), 0).expect("endpoint");
         let device_id = hex::encode(keypair.public_key());
         Node {
             ep,
             device_id,
             store,
+            keypair,
+            ca_der,
         }
     }
 
@@ -707,4 +720,169 @@ async fn firewall_diagnostic_is_reported_never_silent_on_windows() {
     } else {
         assert!(n.ep.firewall_note().is_none());
     }
+}
+
+// ---------- M0: demultiplexing on a real, live session ----------
+
+/// Pair with a running endpoint as a raw claimant and **keep the socket**.
+///
+/// A second `Endpoint` cannot be used here: its own session task would own the
+/// socket, and the point of this test is to push mixed frame kinds at the real
+/// `serve_live` loop from the outside.
+async fn raw_pair_and_keep_socket(
+    claimant: &Node,
+    offer: &QrOffer,
+) -> Session<tokio_rustls::client::TlsStream<TcpStream>> {
+    let capture = PeerCertCapture::new();
+    let connector =
+        tokio_rustls::TlsConnector::from(pairing_client_config(capture).expect("pairing config"));
+    let tcp = TcpStream::connect(("127.0.0.1", offer.port)).await.expect("connect");
+    let stream = connector
+        .connect(udb_net::server_name(), tcp)
+        .await
+        .expect("pairing tls");
+    let cb =
+        channel_binding_client(stream.get_ref().1, EXPORTER_LABEL, &offer.sid, 32).expect("exporter");
+    let mut session = Session::new(stream);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let material = LocalMaterial {
+        identity_pubkey: claimant.keypair.public_key(),
+        name: "raw-claimant".into(),
+        platform: Platform::Android,
+        ca_cert_der: claimant.ca_der.clone(),
+        capabilities: vec!["pairing".into()],
+        pairing_secret: base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&offer.secret_b64)
+            .expect("secret"),
+        sid: offer.sid.clone(),
+        channel_binding: cb,
+        now,
+        expires_at: offer.expires_at,
+    };
+    let mut engine = PairEngine::claimant(material, claimant.keypair.clone());
+    let mut outbox: VecDeque<Envelope> = VecDeque::from(engine.start().expect("start").send);
+    let mut approved = false;
+    loop {
+        while let Some(e) = outbox.pop_front() {
+            session.send_envelope(&e).await.expect("send");
+        }
+        let env = session.next_envelope().await.expect("recv");
+        let step = engine.on_envelope(&env).expect("engine accepted frame");
+        if let Some(code) = step.failed {
+            panic!("raw pairing failed: {code}");
+        }
+        for e in step.send {
+            outbox.push_back(e);
+        }
+        if step.complete.is_some() {
+            // Flush the tail (`session_ready`) before handing the socket back.
+            // Returning here without it leaves the verifier waiting on a frame
+            // that will never come - the same trap `tests/pairing.rs` documents.
+            while let Some(e) = outbox.pop_front() {
+                session.send_envelope(&e).await.expect("flush tail");
+            }
+            return session;
+        }
+        if step.awaiting_user && !approved && engine.peer_info().is_some() {
+            approved = true;
+            let s = engine.user_approve().expect("auto-consent");
+            for e in s.send {
+                outbox.push_back(e);
+            }
+        }
+    }
+}
+
+/// The M0 gate: an authenticated session must carry control and data frames at
+/// the same time. Ten chunks, three heartbeat cycles, and the session is still
+/// `Connected` with every chunk delivered in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_session_survives_mixed_control_and_data_traffic() {
+    let desktop = Node::started("desk-demux", Platform::Windows, "127.0.0.1").await;
+    let phone = Node::started("phone-demux", Platform::Android, "127.0.0.1").await;
+    let offer = desktop.ep.start_pairing_offer(120).expect("offer");
+
+    let d = desktop.ep.clone();
+    let approver = tokio::spawn(async move { approve_when_pending(&d).await });
+    let mut session = raw_pair_and_keep_socket(&phone, &offer).await;
+    approver.await.unwrap();
+    // The verifier registers the session a moment after the claimant's run
+    // completes, so wait for it rather than assume the two are in lockstep.
+    let live = wait_until(
+        || desktop.state_of(&phone.device_id) == Some(DeviceState::Connected),
+        15,
+    )
+    .await;
+    assert!(
+        live,
+        "the session must be live before any data is sent, got {:?}",
+        desktop.state_of(&phone.device_id)
+    );
+
+    // Claim the data queue *before* sending, so routing has somewhere to put it.
+    let mut data_rx = desktop.ep.data_frames(&phone.device_id).await.expect("data seam");
+
+    const CHUNKS: u64 = 10;
+    for i in 0..CHUNKS {
+        let c = Chunk::new(1, i, i * 64, vec![i as u8; 64], i + 1 == CHUNKS);
+        session.send_chunk(&c).await.expect("send chunk");
+    }
+
+    // Three heartbeat cycles with the chunks already in flight. Each ping the
+    // desktop sends is answered, so the control path is exercised alongside.
+    let mut pings = 0u32;
+    let deadline = Instant::now() + Duration::from_millis(HEARTBEAT_INTERVAL_MS * 3 + 6_000);
+    while pings < 3 && Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(4), session.next_inbound()).await {
+            Ok(Ok(Inbound::Control(env))) if env.kind == MessageType::Ping => {
+                session
+                    .send_envelope(&Envelope::new(
+                        MessageType::Pong,
+                        env.id.clone(),
+                        0,
+                        serde_json::Value::Null,
+                    ))
+                    .await
+                    .expect("pong");
+                pings += 1;
+            }
+            Ok(Ok(Inbound::Control(env))) => {
+                assert_eq!(env.kind, MessageType::Pong, "unexpected control frame")
+            }
+            Ok(Ok(Inbound::Data(_))) => {}
+            Ok(Err(e)) => panic!("session died under mixed traffic after {pings} pings: {e:?}"),
+            Err(_) => continue,
+        }
+    }
+    assert_eq!(pings, 3, "three heartbeat cycles must complete with data flowing");
+
+    let mut got = Vec::new();
+    while let Ok(c) = data_rx.try_recv() {
+        got.push(c);
+    }
+    assert_eq!(got.len(), CHUNKS as usize, "every data frame must reach its consumer");
+    for (i, c) in got.iter().enumerate() {
+        assert_eq!(c.stream_id, 1, "stream id must survive framing");
+        assert_eq!(c.offset, (i as u64) * 64, "offsets must arrive in order");
+        assert!(c.verify(), "chunk digest must survive framing");
+    }
+    drop(data_rx);
+
+    assert_eq!(
+        desktop.state_of(&phone.device_id),
+        Some(DeviceState::Connected),
+        "ten data frames and three heartbeats must not close the session"
+    );
+
+    // A malformed chunk is still a protocol failure, not something to skip past.
+    session
+        .send_frame(FrameKind::Data, &[1, 2, 3])
+        .await
+        .expect("send malformed frame");
+    let gone = wait_until(
+        || desktop.state_of(&phone.device_id) != Some(DeviceState::Connected),
+        15,
+    )
+    .await;
+    assert!(gone, "an undecodable data frame must end the session safely");
 }

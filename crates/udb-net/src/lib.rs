@@ -17,7 +17,8 @@ pub use discovery::{
 };
 pub use endpoint::{
     detect_primary_ipv4, parse_qr, parse_qr_at, percent_decode, percent_encode, Endpoint, ParsedQr,
-    QrOffer, QR_PREFIX, QR_VERSION, SESSION_CB_CONTEXT,
+    QrOffer, CONTROL_QUEUE_DEPTH, DATA_QUEUE_DEPTH, MAX_ROUTED_CHUNK_BYTES, QR_PREFIX,
+    QR_VERSION, SESSION_CB_CONTEXT,
 };
 pub use error::{NetError, Result};
 pub use pair::{
@@ -30,7 +31,7 @@ pub use runtime::{
     CHANNEL_BINDING_LEN, DEFAULT_PORT, HEARTBEAT_INTERVAL_MS, HEARTBEAT_TIMEOUT_MS,
     PAIRING_TIMEOUT_MS,
 };
-pub use session::Session;
+pub use session::{Inbound, Session};
 pub use tls::{
     channel_binding_client, channel_binding_server, client_config, pairing_client_config,
     peer_leaf, server_config, server_name, PeerCertCapture, TlsIdentity, TLS_SERVER_NAME,

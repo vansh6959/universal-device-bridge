@@ -83,49 +83,114 @@ interface MessagePipe {
     fun send(envelope: Protocol.Envelope)
 
     /**
-     * Next envelope, or null if none arrived within [timeoutMillis]. Timeout is not
-     * closure: check [isOpen] to tell the two apart.
+     * Next inbound **control** envelope, or null if none arrived within
+     * [timeoutMillis]. Timeout is not closure: check [isOpen] to tell the two
+     * apart. Data frames are never returned here and never discarded by it -
+     * they go to [receiveDataFrame].
      */
     fun receive(timeoutMillis: Long): Protocol.Envelope?
+
+    /** Queue one data frame payload (an encoded `Protocol.Chunk`). */
+    fun sendDataFrame(payload: ByteArray)
+
+    /** Next inbound data frame payload, or null if none arrived in time. */
+    fun receiveDataFrame(timeoutMillis: Long): ByteArray?
+
+    /** Data frames seen but refused because the buffer was full. Never silent. */
+    val dataDropped: Long
 
     val isOpen: Boolean
 
     fun close()
 }
 
-/** Framed control envelopes over a socket's raw streams. */
+/**
+ * Framed control and data messages over a socket's raw streams.
+ *
+ * Control and data frames are buffered in **separate, bounded** queues so that
+ * neither can starve the other: a peer streaming file chunks cannot delay the
+ * heartbeat answers that keep the session alive, and a burst of control traffic
+ * cannot push chunks out of the buffer. Previously a single queue held both and
+ * `receive()` threw away anything that was not a control frame.
+ */
 class SocketPipe(private val socket: SSLSocket) : MessagePipe {
     private val input = socket.getInputStream()
     private val output = socket.getOutputStream()
     private val decoder = Protocol.FrameDecoder()
-    private val pending = ArrayDeque<Protocol.Frame>()
+    private val pendingControl = ArrayDeque<Protocol.Frame>()
+    private val pendingData = ArrayDeque<Protocol.Frame>()
     private val scratch = ByteArray(16 * 1024)
+    private val writeLock = Any()
 
     @Volatile
     override var isOpen = true
         private set
 
+    @Volatile
+    override var dataDropped: Long = 0L
+        private set
+
     override fun send(envelope: Protocol.Envelope) {
-        output.write(envelope.encodeBytes())
-        output.flush()
+        // `encodeBytes` already frames the payload as a control message.
+        writeFrame(envelope.encodeBytes())
+    }
+
+    override fun sendDataFrame(payload: ByteArray) {
+        writeFrame(Protocol.encodeFrame(Protocol.KIND_DATA, payload))
+    }
+
+    private fun writeFrame(bytes: ByteArray) {
+        // One writer at a time: the heartbeat loop and the read loop (answering
+        // pings) both send on this socket, and an interleaved write would splice
+        // two frames together into an undecodable stream.
+        synchronized(writeLock) {
+            output.write(bytes)
+            output.flush()
+        }
     }
 
     override fun receive(timeoutMillis: Long): Protocol.Envelope? {
-        try {
-            socket.soTimeout = if (timeoutMillis > 0) timeoutMillis.toInt() else 0
-        } catch (e: Exception) {
-            Unit
+        val frame = nextFrameOfKind(control = true, timeoutMillis = timeoutMillis) ?: return null
+        return Protocol.Envelope.fromFramePayload(frame.payload)
+    }
+
+    override fun receiveDataFrame(timeoutMillis: Long): ByteArray? =
+        nextFrameOfKind(control = false, timeoutMillis = timeoutMillis)?.payload
+
+    /**
+     * Wait for the next frame of one kind, leaving the other kind's queue intact.
+     *
+     * [timeoutMillis] of zero means **do not block**: only what has already
+     * arrived is returned. That distinction matters, because `SSLSocket` uses
+     * `soTimeout = 0` for "block forever" - passing a zero timeout straight
+     * through parks the reader inside a socket read, which starves the heartbeat
+     * answer on the other queue and gets the session closed by the peer.
+     */
+    private fun nextFrameOfKind(control: Boolean, timeoutMillis: Long): Protocol.Frame? {
+        val queue = if (control) pendingControl else pendingData
+        queue.removeFirstOrNull()?.let { return it }
+        if (!isOpen) return null
+        if (timeoutMillis <= 0L) {
+            // Non-blocking drain: read only if bytes are already waiting.
+            if (hasMoreBytes()) pull()
+            return queue.removeFirstOrNull()
         }
+        applyTimeout(timeoutMillis)
+        val deadline = System.currentTimeMillis() + timeoutMillis
         while (true) {
             pull()
-            while (true) {
-                val frame = pending.removeFirstOrNull() ?: break
-                if (frame.kind == Protocol.KIND_CONTROL) return Protocol.Envelope.fromFramePayload(frame.payload)
-                // A data frame mid-handshake is a protocol violation; ignore it rather
-                // than try to read an envelope out of it.
-            }
+            queue.removeFirstOrNull()?.let { return it }
             if (!isOpen) return null
-            if (pending.isEmpty() && timeoutMillis > 0 && !hasMoreBytes()) return null
+            if (System.currentTimeMillis() >= deadline) return null
+        }
+    }
+
+    /** Only ever called with a positive timeout; zero means non-blocking elsewhere. */
+    private fun applyTimeout(timeoutMillis: Long) {
+        try {
+            socket.soTimeout = timeoutMillis.toInt()
+        } catch (e: Exception) {
+            Unit
         }
     }
 
@@ -147,7 +212,23 @@ class SocketPipe(private val socket: SSLSocket) : MessagePipe {
             decoder.feed(scratch.copyOfRange(0, n))
             while (true) {
                 val frame = decoder.nextFrame() ?: break
-                pending.addLast(frame)
+                if (frame.kind == Protocol.KIND_CONTROL) {
+                    if (pendingControl.size >= MAX_BUFFERED_CONTROL) {
+                        // Nothing is reading control frames. Silently growing the
+                        // queue would trade memory for a session that is already
+                        // wedged, so this ends it instead.
+                        isOpen = false
+                        return
+                    }
+                    pendingControl.addLast(frame)
+                } else {
+                    if (pendingData.size >= MAX_BUFFERED_DATA) {
+                        // Counted, not swallowed: `dataDropped` reaches the log.
+                        dataDropped++
+                        continue
+                    }
+                    pendingData.addLast(frame)
+                }
             }
         } catch (e: InterruptedIOException) {
             // soTimeout expiry: no bytes this round, which the caller decides about.
@@ -161,7 +242,21 @@ class SocketPipe(private val socket: SSLSocket) : MessagePipe {
 
     override fun close() {
         isOpen = false
+        pendingControl.clear()
+        pendingData.clear()
         runCatching { socket.close() }
+    }
+
+    companion object {
+        /** Control frames buffered while the reader is busy elsewhere. */
+        const val MAX_BUFFERED_CONTROL = 128
+
+        /**
+         * Data frames buffered ahead of the consumer. Deliberately the same depth
+         * as Rust's `DATA_QUEUE_DEPTH`, so both peers hold the same worst-case
+         * amount of another transfer's bytes.
+         */
+        const val MAX_BUFFERED_DATA = 16
     }
 }
 
@@ -393,6 +488,8 @@ class SessionTrace(
     var pingRecv = 0L
     var pongSent = 0L
     var pongRecv = 0L
+    var dataRecv = 0L
+    var dataDropped = 0L
     var lastInMs = 0L
     var lastOutMs = 0L
     private var lastSummaryMs = 0L
@@ -432,6 +529,7 @@ class SessionTrace(
                 "dir=$direction ev=$event paired=${num(pairedAtMs)} reg=${num(registeredAtMs)} " +
                 "ready_sent=${num(readySentMs)} ready_recv=${num(readyRecvMs)} open=$socketOpen " +
                 "ping_sent=$pingSent ping_recv=$pingRecv pong_sent=$pongSent pong_recv=$pongRecv " +
+                "data_recv=$dataRecv data_dropped=$dataDropped " +
                 "last_in=${num(lastInMs)} last_out=${num(lastOutMs)} reason=$closeReason",
         )
     }
@@ -467,6 +565,16 @@ class SessionConnection private constructor(
     var state: DeviceState = DeviceState.CONNECTED
         private set
 
+    /**
+     * Bounded hand-off buffer between the single reader and whoever consumes
+     * chunks. Its capacity is the whole memory ceiling for inbound data on a
+     * session: a slow consumer causes counted drops, never unbounded growth.
+     */
+    private val dataQueue = java.util.concurrent.ArrayBlockingQueue<Protocol.Chunk>(MAX_HANDED_DATA)
+
+    @Volatile
+    private var dataQueueDropped = 0L
+
     private val listeners = java.util.concurrent.CopyOnWriteArrayList<(DeviceState, String?) -> Unit>()
 
     fun onStateChanged(listener: (DeviceState, String?) -> Unit) {
@@ -477,10 +585,17 @@ class SessionConnection private constructor(
      * Read loop: answers pings, refreshes liveness on anything the peer sends, and
      * ends the session when the peer stops speaking or closes the socket.
      */
+    /**
+     * The single reader for this session's socket. It services both queues on
+     * one thread: control frames are handled here, data frames are decoded and
+     * handed to [pollDataFrame]'s consumer. Neither can starve the other, and a
+     * data frame is never mistaken for a malformed envelope.
+     */
     fun readLoop() {
         trace.emit("serve_start")
         while (state == DeviceState.CONNECTED && pipe.isOpen) {
-            val envelope = pipe.receive(HEARTBEAT_INTERVAL_MS)
+            val envelope = pipe.receive(READ_POLL_MS)
+            if (!serviceDataFrames()) return
             if (envelope == null) {
                 if (!pipe.isOpen) {
                     transition(DeviceState.RECONNECTING, "connection closed")
@@ -512,6 +627,48 @@ class SessionConnection private constructor(
             }
         }
     }
+
+    /**
+     * Move every buffered data frame into the bounded hand-off queue. Returns
+     * false when the session must end: an undecodable chunk is a protocol
+     * violation, reported with a reason rather than swallowed.
+     */
+    private fun serviceDataFrames(): Boolean {
+        while (true) {
+            val payload = pipe.receiveDataFrame(0) ?: return true
+            val chunk = try {
+                Protocol.decodeChunk(payload)
+            } catch (e: IllegalArgumentException) {
+                trace.emit("data_malformed")
+                transition(DeviceState.RECONNECTING, "malformed data frame")
+                return false
+            }
+            lastBeatMillis = System.currentTimeMillis()
+            if (!dataQueue.offer(chunk)) {
+                // The consumer has fallen behind. Counted and traced, never
+                // silently dropped; M1 replaces this with real flow control.
+                dataQueueDropped++
+                trace.dataDropped = dataQueueDropped
+                trace.emit("data_dropped_queue_full")
+            } else {
+                val before = trace.dataRecv
+                trace.dataRecv = before + 1
+                if (before == 0L) trace.emit("data_recv")
+            }
+        }
+    }
+
+    /**
+     * Next inbound data chunk for a consumer, or null if none arrived in time.
+     * This is the seam M1 onward builds transfers on; taking chunks here is what
+     * applies backpressure to the reader.
+     */
+    fun pollDataFrame(timeoutMillis: Long = 0): Protocol.Chunk? =
+        if (timeoutMillis > 0) dataQueue.poll(timeoutMillis, java.util.concurrent.TimeUnit.MILLISECONDS)
+        else dataQueue.poll()
+
+    /** Data frames refused because nothing was consuming [pollDataFrame]. */
+    val dataDropped: Long get() = dataQueueDropped + pipe.dataDropped
 
     /** Heartbeat driver: pings on the cadence, declares the peer lost after 20 s. */
     fun heartbeatLoop(stopped: () -> Boolean) {
@@ -577,6 +734,16 @@ class SessionConnection private constructor(
 
     companion object {
         private const val OPEN_TIMEOUT_MS = 8_000L
+
+        /**
+         * How long the reader waits for a control frame per pass. Short so data
+         * frames are serviced promptly on the same thread; liveness is still
+         * decided by [HEARTBEAT_TIMEOUT_MS], not by this value.
+         */
+        private const val READ_POLL_MS = 250L
+
+        /** Chunks buffered for the consumer. Matches Rust's `DATA_QUEUE_DEPTH`. */
+        const val MAX_HANDED_DATA = 16
 
         /**
          * Adopt the pipe a completed pairing run was speaking on, instead of

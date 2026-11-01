@@ -116,15 +116,30 @@ class FakeSpake2Provider : Spake2Provider {
 /**
  * A single-ended in-memory pipe. The test plays the peer: whatever the engine
  * emits lands in [sent], and [deliver] injects an envelope as if it had arrived.
+ * Data frames travel through their own bounded queue, mirroring `SocketPipe`.
  */
 class QueuePipe : MessagePipe {
     private val inbox = java.util.concurrent.ConcurrentLinkedQueue<Protocol.Envelope>()
     private val sent = java.util.concurrent.ConcurrentLinkedQueue<Protocol.Envelope>()
     private val allSent = java.util.concurrent.ConcurrentLinkedQueue<Protocol.Envelope>()
+    private val dataInbox = java.util.concurrent.ConcurrentLinkedQueue<ByteArray>()
+    private val dataOut = java.util.concurrent.ConcurrentLinkedQueue<ByteArray>()
+
+    @Volatile
+    override var dataDropped: Long = 0L
+        private set
 
     // Everything ever written, never drained: the fake peer consumes [sent] as it
     // reads, so assertions about the whole wire have to look at this copy.
     fun allSent(): List<Protocol.Envelope> = allSent.toList()
+
+    /** Data frames this pipe has written out, for assertions. */
+    fun sentData(): List<ByteArray> = dataOut.toList()
+
+    /** Queue an inbound data frame as if the peer had sent it. */
+    fun deliverData(payload: ByteArray) {
+        dataInbox.add(payload)
+    }
 
     @Volatile
     var open = true
@@ -135,7 +150,31 @@ class QueuePipe : MessagePipe {
         sent.add(envelope)
     }
 
-    override fun receive(timeoutMillis: Long): Protocol.Envelope? = inbox.poll()
+    override fun sendDataFrame(payload: ByteArray) {
+        if (!open) throw java.io.IOException("closed")
+        dataOut.add(payload)
+    }
+
+    /**
+     * Blocks until a frame arrives or [timeoutMillis] elapses, the way
+     * `SocketPipe` does on a real socket. Returning instantly would make every
+     * caller spin at full CPU, which starves the other threads in a shared test
+     * JVM and hides exactly the timing bugs these tests look for.
+     */
+    override fun receive(timeoutMillis: Long): Protocol.Envelope? = pollUntil(timeoutMillis) { inbox.poll() }
+
+    override fun receiveDataFrame(timeoutMillis: Long): ByteArray? =
+        pollUntil(timeoutMillis) { dataInbox.poll() }
+
+    private inline fun <T> pollUntil(timeoutMillis: Long, pull: () -> T?): T? {
+        if (timeoutMillis <= 0) return pull()
+        val deadline = System.currentTimeMillis() + timeoutMillis
+        while (true) {
+            pull()?.let { return it }
+            if (!open || System.currentTimeMillis() >= deadline) return null
+            Thread.sleep(5)
+        }
+    }
 
     override val isOpen: Boolean get() = open
 

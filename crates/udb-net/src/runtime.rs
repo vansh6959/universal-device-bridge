@@ -189,6 +189,11 @@ pub struct SessionTrace {
     pub ping_recv: u64,
     pub pong_sent: u64,
     pub pong_recv: u64,
+    /// Inbound data chunks accepted into the session's bounded queue.
+    pub data_recv: u64,
+    /// Inbound data chunks refused (no consumer, oversized, or queue full).
+    /// Counted so a loss is never silent.
+    pub data_dropped: u64,
     pub last_in_ms: Option<u64>,
     pub last_out_ms: Option<u64>,
     /// When the last summary line was printed, so beats can be counted without
@@ -221,6 +226,8 @@ impl SessionTrace {
             ping_recv: 0,
             pong_sent: 0,
             pong_recv: 0,
+            data_recv: 0,
+            data_dropped: 0,
             last_in_ms: None,
             last_out_ms: None,
             last_summary_ms: 0,
@@ -237,7 +244,8 @@ impl SessionTrace {
         format!(
             "udb-session ts={now_ms} sid={} peer={} local={} dir={} ev={event} \
              paired={} reg={} ready_sent={} ready_recv={} open={} \
-             ping_sent={} ping_recv={} pong_sent={} pong_recv={} last_in={} last_out={} reason={}",
+             ping_sent={} ping_recv={} pong_sent={} pong_recv={} \
+             data_recv={} data_dropped={} last_in={} last_out={} reason={}",
             self.session_id,
             self.peer_device_id,
             self.local_device_id,
@@ -251,6 +259,8 @@ impl SessionTrace {
             self.ping_recv,
             self.pong_sent,
             self.pong_recv,
+            self.data_recv,
+            self.data_dropped,
             opt(self.last_in_ms),
             opt(self.last_out_ms),
             self.close_reason.clone().unwrap_or_else(|| "-".into()),

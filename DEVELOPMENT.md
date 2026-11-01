@@ -97,7 +97,9 @@ adb logcat -d -s UdbSession:I                        # Android
 
 Events: `pair_start`, `ready_sent`, `ready_recv`, `pair_done` (rekeys the pairing
 sid onto the session id), `register`, `serve_start`, `ping_sent`, `ping_recv`,
-`pong_sent`, `pong_recv`, `hb_summary`, `disconnect_recv`, `closed`. They carry
+`pong_sent`, `pong_recv`, `data_recv`, `data_dropped_no_consumer`,
+`data_dropped_too_large`, `data_dropped_queue_full`, `hb_summary`,
+`disconnect_recv`, `closed`. They carry
 ids, frame names, counters and timestamps only — never a secret.
 
 ## Phase plan

@@ -47,7 +47,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use udb_core::pairing::{PairingRegistry, PairingSession, PAIRING_SECRET_BYTES};
 use udb_core::store::TrustStatus;
 use udb_proto::messages::{PairBeginPayload, Platform};
-use udb_proto::{Envelope, Frame, FrameKind, MessageType, ProtoError, PROTOCOL_VERSION};
+use udb_proto::{Chunk, Envelope, Frame, FrameKind, MessageType, ProtoError, PROTOCOL_VERSION};
 
 use crate::discovery::{
     parse_service, Discovery, DiscoveryEvent, DiscoveryRoster, SERVICE_TYPE, STALE_AFTER_SECS,
@@ -62,7 +62,7 @@ use crate::runtime::{
     LiveSession, RuntimeEvent, SessionTrace, SessionTable, CHANNEL_BINDING_LEN,
     HEARTBEAT_INTERVAL_MS, HEARTBEAT_TIMEOUT_MS, PAIRING_TIMEOUT_MS,
 };
-use crate::session::Session;
+use crate::session::{Inbound, Session};
 use crate::tls::{
     channel_binding_client, channel_binding_server, client_config, pairing_client_config,
     server_config, server_name, PeerCertCapture, TlsIdentity,
@@ -344,8 +344,32 @@ enum Consent {
 }
 
 /// A live session this process owns, plus the pipe used to write to it.
+///
+/// Both queues are bounded on purpose. An unbounded control queue would let a
+/// caller pile envelopes into memory behind a peer that has stopped reading; an
+/// unbounded data queue would do the same with file chunks. A full queue is a
+/// signal to drop-and-count (see [`Endpoint::route_data`]), never to grow.
 struct Active {
-    tx: mpsc::UnboundedSender<Envelope>,
+    tx: mpsc::Sender<Envelope>,
+}
+
+/// Inbound control envelopes buffered per session.
+pub const CONTROL_QUEUE_DEPTH: usize = 64;
+/// Inbound data chunks buffered per session before the producer must slow down.
+/// 16 is deliberately small: it is a latency buffer, not a staging area, and
+/// 16 x `MAX_ROUTED_CHUNK_BYTES` is the worst-case memory one session may hold.
+pub const DATA_QUEUE_DEPTH: usize = 16;
+/// A chunk larger than this is refused rather than buffered. The wire permits
+/// frames up to `MAX_DATA_FRAME` (8 MiB); routing 8 MiB per queued chunk would
+/// turn a peer's choice of chunk size into a memory attack on this device.
+pub const MAX_ROUTED_CHUNK_BYTES: usize = 1 << 20;
+
+/// Where one session's inbound data frames go, and what happened to them.
+struct DataSink {
+    tx: mpsc::Sender<Chunk>,
+    /// Chunks refused because the queue was full or the chunk was oversized.
+    /// Counted and traced, never silently dropped.
+    dropped: u64,
 }
 
 #[derive(Default)]
@@ -358,7 +382,11 @@ struct Shared {
     sessions: SessionTable,
     senders: HashMap<String, Active>,
     /// Write receivers parked between registration and the serving task.
-    pending_rx: HashMap<String, mpsc::UnboundedReceiver<Envelope>>,
+    pending_rx: HashMap<String, mpsc::Receiver<Envelope>>,
+    /// Data-frame receivers parked the same way, handed to whoever consumes
+    /// chunks for that peer.
+    data: HashMap<String, DataSink>,
+    pending_data_rx: HashMap<String, mpsc::Receiver<Chunk>>,
     /// Per-device transient pairing phase shown to the UI.
     pairing: HashMap<String, DeviceState>,
     /// Lifecycle records for correlation with the peer's log, keyed by the id
@@ -1071,8 +1099,11 @@ impl Endpoint {
             s.senders.remove(device_id).map(|a| a.tx)
         };
         if let Some(tx) = tx {
-            let _ = tx.send(disconnect_envelope("user_disconnect"));
-            // Dropping `tx` ends the owning task, which closes the socket.
+            // `try_send`, because the control queue is bounded: if it is full the
+            // serving task has already stopped draining it, so the polite frame
+            // cannot be promised. Dropping `tx` below ends that task and closes
+            // the socket either way, which is what the user asked for.
+            let _ = tx.try_send(disconnect_envelope("user_disconnect"));
         }
         self.set_flag(device_id, DeviceState::Offline, Some("Disconnected locally".into()));
         self.emit_view_for(device_id);
@@ -1252,7 +1283,8 @@ impl Endpoint {
     // ---------- session bookkeeping ----------
 
     fn register_session(&self, live: LiveSession, endpoint: Option<&str>, direction: &str) {
-        let (tx, rx) = mpsc::unbounded_channel::<Envelope>();
+        let (tx, rx) = mpsc::channel::<Envelope>(CONTROL_QUEUE_DEPTH);
+        let (dtx, drx) = mpsc::channel::<Chunk>(DATA_QUEUE_DEPTH);
         let id = live.device_id.clone();
         let sid = live.session_id.clone();
         let old_tx = {
@@ -1262,6 +1294,8 @@ impl Endpoint {
             s.flags.remove(&id);
             s.pairing.remove(&id);
             s.pending_rx.insert(id.clone(), rx);
+            s.data.insert(id.clone(), DataSink { tx: dtx, dropped: 0 });
+            s.pending_data_rx.insert(id.clone(), drx);
             old
         };
         if let Some(old) = old_tx {
@@ -1309,9 +1343,17 @@ impl Endpoint {
                     let Some(env) = m else { break };
                     if session.send_envelope(&env).await.is_err() { break; }
                 }
-                r = session.next_envelope() => {
+                r = session.next_inbound() => {
                     match r {
-                        Ok(env) => match env.kind {
+                        // A data frame is ordinary traffic on an established
+                        // session. It is routed, never treated as a broken
+                        // envelope, and it counts as liveness like anything else
+                        // the peer just spoke.
+                        Ok(Inbound::Data(chunk)) => {
+                            self.touch(&id, &sid);
+                            self.route_data(&sid, &id, direction, chunk);
+                        }
+                        Ok(Inbound::Control(env)) => match env.kind {
                             MessageType::Pong => {
                                 self.trace_beat(&sid, &id, direction, MessageType::Pong, false);
                                 self.touch(&id, &sid)
@@ -1336,6 +1378,11 @@ impl Endpoint {
                                 self.touch(&id, &sid);
                             }
                         },
+                        // Only a real framing or transport fault reaches here:
+                        // an undecodable chunk, an unknown frame kind, an
+                        // oversized frame, or the socket dying. All of them end
+                        // the session, which is the safe answer to a peer that
+                        // is no longer speaking the protocol.
                         Err(_) => { self.close_peer(&id, &sid); break; }
                     }
                 }
@@ -1346,6 +1393,78 @@ impl Endpoint {
             }
         }
         self.close_peer(&id, &sid);
+    }
+
+    /// Hand one inbound chunk to whoever is consuming data for this peer.
+    ///
+    /// M0 has no transfer engine yet, so the only honest outcomes are: accepted
+    /// into the bounded queue, or refused for a named reason. Refusals are
+    /// counted and traced (`data_dropped_no_consumer`, `data_dropped_too_large`,
+    /// `data_dropped_queue_full`) so a lost chunk is diagnosable from either
+    /// device's log instead of silently gone. Every chunk is counted; a line is
+    /// printed for the first one and then once per summary window, matching the
+    /// heartbeat policy, so bulk traffic cannot flood the log.
+    fn route_data(&self, sid: &str, device_id: &str, direction: &str, chunk: Chunk) {
+        const SUMMARY_MS: u64 = 30_000;
+        let now = Self::now_ms();
+        let line = {
+            let Ok(mut s) = self.shared.lock() else { return };
+            // (accepted, refusal reason, running drop total)
+            let mut accepted = false;
+            let mut reason = "no_consumer";
+            let mut dropped_total = 0u64;
+            if let Some(sink) = s.data.get_mut(device_id) {
+                if chunk.data.len() > MAX_ROUTED_CHUNK_BYTES {
+                    reason = "too_large";
+                } else if sink.tx.try_send(chunk).is_err() {
+                    reason = "queue_full";
+                } else {
+                    accepted = true;
+                }
+                if !accepted {
+                    sink.dropped += 1;
+                }
+                dropped_total = sink.dropped;
+            }
+            let local = self.node.device_id();
+            let t = s.traces.entry(sid.to_string()).or_insert_with(|| {
+                SessionTrace::new(sid.to_string(), local, device_id.to_string(), direction, now)
+            });
+            let event = if accepted {
+                let before = t.data_recv;
+                t.data_recv += 1;
+                t.last_in_ms = Some(now);
+                let due = before == 0 || now.saturating_sub(t.last_summary_ms) >= SUMMARY_MS;
+                if due {
+                    t.last_summary_ms = now;
+                }
+                due.then(|| "data_recv".to_string())
+            } else {
+                let before = t.data_dropped;
+                t.data_dropped = dropped_total.max(before + 1);
+                (before == 0).then(|| format!("data_dropped_{reason}"))
+            };
+            event.map(|e| t.line(&e, now))
+        };
+        if let Some(line) = line {
+            eprintln!("{line}");
+        }
+    }
+
+    /// Take the inbound data-frame receiver for a peer, handed over when the
+    /// session was registered. This is the seam a data consumer (M1 onward) uses;
+    /// taking it means this side is the one applying backpressure.
+    pub async fn data_frames(&self, device_id: &str) -> Option<mpsc::Receiver<Chunk>> {
+        let parked = {
+            let Ok(mut s) = self.shared.lock() else { return None };
+            s.pending_data_rx.remove(device_id)
+        };
+        if parked.is_some() {
+            return parked;
+        }
+        // Already handed over once: a second taker would race the first consumer,
+        // so refuse rather than split the stream between two readers.
+        None
     }
 
     fn touch(&self, device_id: &str, session_id: &str) {
@@ -1363,7 +1482,13 @@ impl Endpoint {
             if let Some(a) = s.senders.remove(device_id) {
                 drop(a.tx);
             }
+            // Release both parked receivers and the data sink. Dropping the sink
+            // closes the consumer's channel, so a transfer in progress learns the
+            // session is gone instead of waiting on a queue that will never fill.
             s.sessions.remove(device_id);
+            s.data.remove(device_id);
+            s.pending_data_rx.remove(device_id);
+            s.pending_rx.remove(device_id);
         }
     }
 
@@ -1395,6 +1520,9 @@ impl Endpoint {
             if s.sessions.get(device_id).map(|x| x.session_id == session_id).unwrap_or(false) {
                 s.senders.remove(device_id);
                 s.sessions.remove(device_id);
+                s.data.remove(device_id);
+                s.pending_data_rx.remove(device_id);
+                s.pending_rx.remove(device_id);
                 true
             } else {
                 false

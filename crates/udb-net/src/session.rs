@@ -11,6 +11,13 @@ pub struct Session<S> {
     buf: Vec<u8>,
 }
 
+/// What one inbound frame carried, decided by its frame kind before any parsing.
+#[derive(Debug)]
+pub enum Inbound {
+    Control(Envelope),
+    Data(Chunk),
+}
+
 impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     pub fn new(io: S) -> Self {
         Self {
@@ -53,6 +60,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     pub async fn next_envelope(&mut self) -> Result<Envelope> {
         let frame = self.next_frame().await?;
         Ok(Envelope::from_frame(&frame)?)
+    }
+
+    /// One inbound frame, already separated by kind.
+    ///
+    /// The separation lives here rather than in each caller on purpose: a data
+    /// frame is a perfectly normal thing to arrive on an established session, and
+    /// feeding one to [`Envelope::from_frame`] reports it as a malformed
+    /// envelope. Callers that read envelopes only therefore used to treat a
+    /// peer's first file chunk as a broken socket and close the session.
+    pub async fn next_inbound(&mut self) -> Result<Inbound> {
+        let frame = self.next_frame().await?;
+        match frame.kind {
+            FrameKind::Control => Ok(Inbound::Control(Envelope::from_frame(&frame)?)),
+            FrameKind::Data => Ok(Inbound::Data(Chunk::decode(&frame.payload)?)),
+        }
     }
 
     pub async fn next_chunk(&mut self) -> Result<Chunk> {

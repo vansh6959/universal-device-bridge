@@ -421,7 +421,10 @@ class PairingEngineTest {
         var pong: Protocol.Envelope? = null
         val deadline = System.currentTimeMillis() + 5_000
         while (pong == null && System.currentTimeMillis() < deadline) {
-            pong = pipe.drainSent().firstOrNull { it.normalizedType() == Protocol.TYPE_PONG }
+            // `allSent`, never `drainSent`: the fake peer's driver thread may still
+            // be draining its own view of the wire when this session writes its
+            // pong, and a concurrent drain would eat the frame under test.
+            pong = pipe.allSent().firstOrNull { it.normalizedType() == Protocol.TYPE_PONG }
             if (pong == null) Thread.sleep(20)
         }
         assertNotNull("the adopted session must answer the peer's ping", pong)
