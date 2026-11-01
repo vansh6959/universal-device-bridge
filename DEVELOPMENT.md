@@ -98,9 +98,37 @@ adb logcat -d -s UdbSession:I                        # Android
 Events: `pair_start`, `ready_sent`, `ready_recv`, `pair_done` (rekeys the pairing
 sid onto the session id), `register`, `serve_start`, `ping_sent`, `ping_recv`,
 `pong_sent`, `pong_recv`, `data_recv`, `data_dropped_no_consumer`,
-`data_dropped_too_large`, `data_dropped_queue_full`, `hb_summary`,
+`data_dropped_too_large`, `data_dropped_queue_full`, `transfer_begin`,
+`transfer_offer_dropped`, `transfer_cancel_recv`, `hb_summary`,
 `disconnect_recv`, `closed`. They carry
 ids, frame names, counters and timestamps only — never a secret.
+
+### Reading a transfer across both logs
+
+A transfer prints its own line, `udb-transfer`, keyed by the same `sid=` as the
+session it rode, so a file and its heartbeats are greppable together:
+
+```bash
+grep udb-transfer apps/desktop/…/tauri-dev.log       # Windows
+adb logcat -d -s UdbSession:I | grep udb-transfer    # Android
+```
+
+Android prints `ev=offered` (with the sender's claimed name and size), then
+`ev=declined`, `ev=refused`, `ev=verified` or `ev=failed`. `ev=verified` carries
+the digest the device computed itself and the milliseconds it spent receiving.
+Windows prints the outcome in the transfer card and in the command's return value.
+
+To reproduce an acceptance run: start the desktop with `npm run tauri dev`, install
+the debug APK, tap Connect on the paired device, then Send file on the desktop and
+Accept on Android. Verify the received file with the OS rather than the app:
+
+```bash
+adb shell run-as app.udb.android sha256sum files/received/<name>
+```
+
+Files land in `files/received/` (app-private, mode `0600`, no storage permission).
+A declined transfer creates nothing there; an interrupted one leaves only
+`<name>.part`, never a published file.
 
 ## Phase plan
 

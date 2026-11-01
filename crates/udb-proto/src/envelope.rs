@@ -36,7 +36,14 @@ pub enum MessageType {
     FsList,
     FsGet,
     TransferBegin,
+    /// Receiver -> sender: the metadata was validated and bytes may start. A
+    /// receiver sends this before it has written anything, which is what makes
+    /// an unsolicited incoming file impossible.
+    TransferAccept,
     TransferComplete,
+    /// Receiver -> sender: the file's own SHA-256 and the verdict on it. Nothing
+    /// counts as delivered until this says the digest matched.
+    TransferResult,
     TransferResume,
     TransferCancel,
     Ack,

@@ -48,6 +48,36 @@ pub struct TransferResumePayload {
     pub received_bytes: u64,
 }
 
+/// Receiver -> sender, after `transfer_begin` and before any byte is written.
+///
+/// The receiver is the one that decides: a sender cannot make this device start
+/// writing a file it has not agreed to, and `accepted = false` means no chunk is
+/// ever put on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferAcceptPayload {
+    pub stream_id: u64,
+    pub accepted: bool,
+    /// Why a refusal happened, for the sender's user. Never contains file content.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Receiver -> sender, after hashing the bytes it actually received.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferResultPayload {
+    pub stream_id: u64,
+    pub verified: bool,
+    /// The digest the sender declared.
+    pub expected_sha256: String,
+    /// The digest the receiver computed itself. Equal to the declared one only
+    /// when `verified` is true.
+    pub actual_sha256: String,
+    /// Bytes the receiver actually wrote, not the size the sender claimed.
+    pub received_bytes: u64,
+    #[serde(default)]
+    pub message: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferCompletePayload {
     pub stream_id: u64,

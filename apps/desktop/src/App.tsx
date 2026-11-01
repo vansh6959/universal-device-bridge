@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
 import QRCode from "qrcode";
 import "./App.css";
 
@@ -99,6 +100,23 @@ interface SelfTest {
   pinned_handshake: boolean;
 }
 
+/**
+ * One progress or outcome update from `send_file_to_device`. Every number is
+ * measured: bytes framed onto the session and the file's real length. `verified`
+ * is the peer's own verdict after it hashed the bytes it wrote.
+ */
+type TransferUpdate = {
+  device_id: string;
+  name: string;
+  stage: string;
+  bytes_sent: number;
+  total_bytes: number;
+  sha256: string;
+  peer_sha256: string;
+  verified: boolean;
+  message: string;
+};
+
 const STATE_LABELS: Record<DeviceState, string> = {
   offline: "Offline",
   discovering: "Discovering",
@@ -137,6 +155,10 @@ export default function App() {
 
   const [selftestBusy, setSelftestBusy] = useState(false);
   const [selftestResult, setSelftestResult] = useState<string | null>(null);
+
+  const [transfer, setTransfer] = useState<TransferUpdate | null>(null);
+  const [transferBusy, setTransferBusy] = useState(false);
+  const [transferError, setTransferError] = useState<string | null>(null);
 
   const unlistenRef = useRef<UnlistenFn | null>(null);
 
@@ -299,6 +321,47 @@ export default function App() {
     }
   }
 
+  // Progress of a running transfer arrives on its own event, so the byte counts
+  // shown are the ones the sender actually framed onto the session.
+  useEffect(() => {
+    let unlisten: UnlistenFn | null = null;
+    let cancelled = false;
+    listen<TransferUpdate>("udb-transfer", (e) => {
+      if (!cancelled) setTransfer(e.payload);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
+  /** Choose a real file with the native picker, then send it over the session. */
+  async function sendToDevice(deviceId: string) {
+    setTransferError(null);
+    setTransfer(null);
+    let chosen: string | null;
+    try {
+      chosen = await open({ multiple: false, directory: false, title: "Choose a file to send" });
+    } catch (e) {
+      // A refused or failed picker must say so; otherwise the button looks broken.
+      setTransferError(`Could not open the file picker: ${e}`);
+      return;
+    }
+    if (typeof chosen !== "string") return; // the user cancelled the picker
+    setTransferBusy(true);
+    try {
+      const done = await invoke<TransferUpdate>("send_file_to_device", { deviceId, path: chosen });
+      setTransfer(done);
+    } catch (e) {
+      setTransferError(String(e));
+    } finally {
+      setTransferBusy(false);
+    }
+  }
+
   async function runSelfTest() {
     setSelftestBusy(true);
     setSelftestResult(null);
@@ -367,11 +430,51 @@ export default function App() {
               another device to scan.
             </p>
           ) : (
-            paired.map((d) => <DeviceRow key={d.device_id} device={d} onAct={act} />)
+            paired.map((d) => (
+              <DeviceRow
+                key={d.device_id}
+                device={d}
+                onAct={act}
+                onSend={sendToDevice}
+                sendBusy={transferBusy}
+              />
+            ))
           )}
         </div>
         {actionError && <span className="status err">{actionError}</span>}
         {pairingFailure && <span className="status err">{pairingFailure}</span>}
+      </section>
+
+      <section className="card">
+        <span className="label">File transfer</span>
+        {!transfer && !transferBusy && !transferError ? (
+          <p className="muted">
+            Use Send file on a connected device. Nothing is sent until that device
+            accepts, and the file is only called delivered when its SHA-256 matches
+            the one this device computed.
+          </p>
+        ) : (
+          <div className="row">
+            <span className="value">{transfer?.name ?? "Transfer"}</span>
+            {transfer && (
+              <span className="muted mono">
+                {transfer.bytes_sent.toLocaleString()} / {transfer.total_bytes.toLocaleString()} bytes
+              </span>
+            )}
+            <span className={`status ${transfer?.verified ? "ok" : "err"}`}>
+              {transferBusy
+                ? `${transfer?.stage ?? "starting"}…`
+                : transfer?.verified
+                  ? "Verified by the device"
+                  : transferError || transfer?.message || transfer?.stage || ""}
+            </span>
+          </div>
+        )}
+        {transfer && (
+          <div className="sub mono" title="Both digests, computed independently">
+            this device {transfer.sha256 || "—"} · device {transfer.peer_sha256 || "—"}
+          </div>
+        )}
       </section>
 
       <section className="card">
@@ -485,7 +588,17 @@ function StateChip({ state }: { state: DeviceState }) {
   return <span className={`chip chip-${state}`}>{STATE_LABELS[state]}</span>;
 }
 
-function DeviceRow({ device, onAct }: { device: DeviceView; onAct: (c: string, id: string) => void }) {
+function DeviceRow({
+  device,
+  onAct,
+  onSend,
+  sendBusy,
+}: {
+  device: DeviceView;
+  onAct: (c: string, id: string) => void;
+  onSend: (id: string) => void;
+  sendBusy: boolean;
+}) {
   const connected = device.state === "connected";
   return (
     <div className="row device-row">
@@ -499,7 +612,12 @@ function DeviceRow({ device, onAct }: { device: DeviceView; onAct: (c: string, i
         <StateChip state={device.state} />
         <div className="actions">
           {connected ? (
-            <button onClick={() => onAct("disconnect_device", device.device_id)}>Disconnect</button>
+            <>
+              <button onClick={() => onSend(device.device_id)} disabled={sendBusy}>
+                {sendBusy ? "Sending…" : "Send file"}
+              </button>
+              <button onClick={() => onAct("disconnect_device", device.device_id)}>Disconnect</button>
+            </>
           ) : (
             <button onClick={() => onAct("connect_device", device.device_id)}>Connect</button>
           )}

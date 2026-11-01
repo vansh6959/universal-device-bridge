@@ -622,6 +622,33 @@ class SessionConnection private constructor(
 
     private val listeners = java.util.concurrent.CopyOnWriteArrayList<(DeviceState, String?) -> Unit>()
 
+    /**
+     * `transfer_begin` frames the reader found, waiting for the user. Bounded at
+     * one: M1 carries a single transfer per session, and an offer that arrives
+     * while another is waiting is logged as dropped rather than quietly queued to
+     * be written later - nothing is accepted on this device that nobody showed.
+     */
+    private val transferOffers =
+        java.util.concurrent.ArrayBlockingQueue<Protocol.Envelope>(1)
+
+    /** Streams the sender cancelled; the receiver stops and cleans up on these. */
+    private val cancelledStreams = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
+
+    /** The next offer this side has not presented yet, or null after the wait. */
+    fun takeTransferOffer(timeoutMillis: Long): Protocol.Envelope? =
+        transferOffers.poll(timeoutMillis, java.util.concurrent.TimeUnit.MILLISECONDS)
+
+    /** True once the sender gave this stream up, so a half-written file is abandoned. */
+    fun isTransferCancelled(streamId: Long): Boolean = cancelledStreams.contains(streamId)
+
+    /** Put one transfer frame (an acceptance or a result) on the session. */
+    fun sendTransferFrame(envelope: Protocol.Envelope) = send(envelope)
+
+    /** The stream id a transfer frame refers to, or null when it carries none. */
+    fun streamIdOf(envelope: Protocol.Envelope): Long? =
+        ((envelope.payload as? Protocol.JsonValue.Obj)?.members?.get("stream_id")
+            as? Protocol.JsonValue.Num)?.literal?.toLongOrNull()
+
     fun onStateChanged(listener: (DeviceState, String?) -> Unit) {
         listeners.add(listener)
     }
@@ -663,6 +690,18 @@ class SessionConnection private constructor(
                     trace.beat(Protocol.TYPE_PONG, sent = true)
                 }
                 Protocol.TYPE_PONG, Protocol.TYPE_ACK -> Unit
+                Protocol.TYPE_TRANSFER_BEGIN -> {
+                    // The reader only takes note. Nothing is written and nothing is
+                    // accepted until the user says so, on the screen.
+                    trace.emit("transfer_begin")
+                    if (!transferOffers.offer(envelope)) trace.emit("transfer_offer_dropped")
+                }
+                Protocol.TYPE_TRANSFER_CANCEL -> {
+                    streamIdOf(envelope)?.let { cancelledStreams.add(it) }
+                    trace.emit("transfer_cancel_recv")
+                }
+                Protocol.TYPE_TRANSFER_RESULT, Protocol.TYPE_TRANSFER_ACCEPT,
+                Protocol.TYPE_TRANSFER_COMPLETE -> Unit
                 Protocol.TYPE_DISCONNECT -> {
                     trace.emit("disconnect_recv")
                     transition(DeviceState.OFFLINE, "peer disconnected")

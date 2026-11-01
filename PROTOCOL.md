@@ -35,9 +35,9 @@ Every frame is length-prefixed:
 
 `type` values: `hello, hello_ok, capabilities, device_info, pair_start,
 pair_commit, clipboard_set, clipboard_get, notify_push, notify_action,
-media_command, media_state, fs_list, fs_get, transfer_begin, transfer_complete,
-transfer_resume, transfer_cancel, ack, error, ping, pong`. Unknown types decode
-to `unknown` for forward compatibility.
+media_command, media_state, fs_list, fs_get, transfer_begin, transfer_accept,
+transfer_complete, transfer_result, transfer_resume, transfer_cancel, ack, error,
+ping, pong`. Unknown types decode to `unknown` for forward compatibility.
 
 ## Data chunk
 
@@ -45,17 +45,49 @@ to `unknown` for forward compatibility.
 stream_id u64 | seq u64 | offset u64 | final u8 | sha256[32] | data[]
 ```
 
-`sha256` is the digest of `data` only. The receiver verifies every chunk,
-requires `offset` to equal the running byte count (no gaps/reordering), and on
-`transfer_complete` verifies the whole-file SHA-256.
+`sha256` is the digest of `data` only. The receiver verifies every chunk and
+requires three things to agree before it writes: `stream_id` must be the stream it
+accepted, `offset` must equal the running byte count it holds, and `seq` must equal
+`offset / chunk_size` from `transfer_begin`. A replayed chunk fails the offset test;
+a renumbered chunk fails the sequence test. Each side also refuses a chunk larger
+than its own bound (1 MiB) even though the framing permits 8 MiB, so a peer's choice
+of chunk size cannot become a memory attack.
 
 ## Transfer lifecycle
 
-1. Sender → `transfer_begin { stream_id, name, size, chunk_size, file_sha256, resume_from }`.
-2. Sender → N `data` frames from `resume_from` to EOF; last has `final = 1`.
-3. Sender → `transfer_complete { stream_id, file_sha256 }`.
-4. Receiver writes to a unique path (filename-conflict safe), verifies integrity,
-   and replies `ack`. A resumed receiver seeds its hash from the existing bytes.
+A transfer is a conversation in which the **receiver** decides. Nothing is written,
+and no byte is requested, before it says yes.
+
+1. Sender computes the file's size and SHA-256 itself (streaming, one buffer), then
+   sends `transfer_begin { stream_id, name, size, chunk_size, file_sha256, resume_from }`.
+2. Receiver validates the metadata: no resume, positive chunk size, declared size
+   within its ceiling, a well-formed SHA-256, and a filename that cannot escape its
+   destination directory. On any failure it answers `transfer_accept { accepted:
+   false, reason }` and writes nothing.
+3. Receiver shows the offer to its user. The name and size shown are the sender's
+   claim, not a fact.
+4. On the user's decision it answers `transfer_accept { stream_id, accepted, reason }`.
+   A refusal costs the sender zero data frames.
+5. Sender → N `data` frames; the last has `final = 1`. The sender's own control
+   frames and its chunks share one ordered queue, so `transfer_complete` can never
+   overtake the last chunk on the wire.
+6. Receiver writes each accepted chunk into `<name>.part` and hashes the bytes as it
+   goes. Interleaved `ping` frames are answered normally; `transfer_cancel` ends the
+   transfer and the staged file is deleted.
+7. Sender → `transfer_complete { stream_id, file_sha256 }`.
+8. Receiver computes its own digest of what it actually wrote and compares it with
+   both the declared digest and the completion digest, and compares the byte count
+   with the declared size. Only then does it rename `<name>.part` to the final
+   unique path (never overwriting an existing file).
+9. Receiver → `transfer_result { stream_id, verified, expected_sha256,
+   actual_sha256, received_bytes, message }`. `verified` is true only when its own
+   digest matched.
+10. Sender treats the transfer as delivered only when `verified` is true and the
+    digest it receives back equals the one it computed. A failure leaves no file
+    that could be mistaken for a complete one.
+
+`transfer_resume` and resume semantics are not offered by the Android receiver: it
+refuses `resume_from != 0`. Restart recovery is a later milestone.
 
 ## Pairing (Phase 1)
 

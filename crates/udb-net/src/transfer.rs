@@ -1,167 +1,693 @@
-use crate::error::{NetError, Result};
-use crate::session::Session;
-use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
-use tokio::fs::{File, OpenOptions};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use udb_proto::messages::{TransferBeginPayload, TransferCompletePayload};
-use udb_proto::{Envelope, FrameKind, MessageType};
+//! File transfer over an authenticated session.
+//!
+//! The shape of a transfer is deliberately asymmetric in one respect: the
+//! *receiver* decides whether bytes may arrive. A sender announces a file with
+//! `transfer_begin`, and nothing is put on the wire until the peer answers with
+//! `transfer_accept{accepted: true}`. A peer that does not want the file costs
+//! one control frame, not a download.
+//!
+//! Both sides hash independently. The sender hashes the file before announcing
+//! it, the receiver hashes the bytes it actually wrote, and completion means
+//! those two digests are equal - never that a count of bytes was reached. The
+//! receiver therefore reports a digest it computed itself, and the sender checks
+//! it against its own before either side calls the file delivered.
+//!
+//! Memory is bounded on purpose. This engine never holds a whole file: the
+//! digest pass reads a fixed buffer, and the send pass reads one chunk at a time
+//! into the same buffer. On the receive side each chunk is written before the
+//! next is read, so the working set is a chunk, not a file.
 
+use crate::endpoint::MAX_ROUTED_CHUNK_BYTES;
+use crate::error::{NetError, Result};
+use crate::session::{Inbound, Session};
+use sha2::{Digest, Sha256};
+use std::future::Future;
+use std::io::SeekFrom;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::fs::{File, OpenOptions};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
+use udb_proto::messages::{
+    TransferAcceptPayload, TransferBeginPayload, TransferCompletePayload, TransferResultPayload,
+};
+use udb_proto::{Chunk, Envelope, MessageType};
+
+/// Chunk size a sender that has no preference should use.
 pub const DEFAULT_CHUNK_SIZE: u32 = 64 * 1024;
+/// A receiver refuses a transfer that declares itself larger than this. It is a
+/// ceiling on the damage a lying sender can do, not a product limit.
+pub const MAX_RECEIVE_BYTES: u64 = 1 << 30;
+/// How long a sender waits for a peer to accept before giving up. Generous
+/// because a human has to say yes.
+pub const DEFAULT_ACCEPT_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a sender waits for the receiver's own digest.
+pub const DEFAULT_RESULT_TIMEOUT: Duration = Duration::from_secs(120);
+/// Longest filename kept after sanitising, so a hostile name cannot grow a path.
+const MAX_NAME_LEN: usize = 200;
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+/// The file a receiver ended up with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Received {
+    /// The published path: it only exists once the digest matched.
     pub path: PathBuf,
     pub name: String,
     pub size: u64,
     pub sha256: String,
 }
 
-/// Send a file over the session. `resume_from` must be a chunk-aligned offset
-/// already present on the receiver.
-pub async fn send_file<S>(
-    s: &mut Session<S>,
+/// What one side of a transfer conversation can do.
+///
+/// Kept abstract so the same protocol runs over a raw session (tests, and the
+/// self-test command) and over the endpoint's channels, where one owning task
+/// holds the socket. There is never a second reader of the same socket.
+pub trait TransferIo {
+    fn send_env(&mut self, env: &Envelope) -> impl Future<Output = Result<()>> + Send;
+    fn send_chunk(&mut self, chunk: &Chunk) -> impl Future<Output = Result<()>> + Send;
+    fn recv_inbound(&mut self) -> impl Future<Output = Result<Inbound>> + Send;
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> TransferIo for Session<S> {
+    async fn send_env(&mut self, env: &Envelope) -> Result<()> {
+        Session::send_envelope(self, env).await
+    }
+
+    async fn send_chunk(&mut self, chunk: &Chunk) -> Result<()> {
+        Session::send_chunk(self, chunk).await
+    }
+
+    async fn recv_inbound(&mut self) -> Result<Inbound> {
+        Session::next_inbound(self).await
+    }
+}
+
+/// One transfer the local side wants to send.
+#[derive(Debug, Clone)]
+pub struct TransferRequest {
+    pub stream_id: u64,
+    pub path: PathBuf,
+    pub chunk_size: u32,
+    /// Byte offset the receiver already holds. 0 for a fresh transfer; resume is
+    /// not offered by the M1 receiver.
+    pub resume_from: u64,
+    pub accept_timeout: Duration,
+    pub result_timeout: Duration,
+}
+
+impl TransferRequest {
+    pub fn new(stream_id: u64, path: &Path, chunk_size: u32) -> Self {
+        Self {
+            stream_id,
+            path: path.to_path_buf(),
+            chunk_size,
+            resume_from: 0,
+            accept_timeout: DEFAULT_ACCEPT_TIMEOUT,
+            result_timeout: DEFAULT_RESULT_TIMEOUT,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferStage {
+    /// Reading the file to compute its digest.
+    Hashing,
+    /// Metadata sent; waiting for the peer's yes or no.
+    AwaitingAccept,
+    /// Sending chunks.
+    Streaming,
+    /// All bytes sent; waiting for the peer's own digest.
+    AwaitingResult,
+    /// The peer's digest matched.
+    Done,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferProgress {
+    pub stage: TransferStage,
+    pub bytes_sent: u64,
+    pub total_bytes: u64,
+}
+
+/// What a completed transfer produced, from the sender's point of view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferReport {
+    pub stream_id: u64,
+    pub name: String,
+    pub size: u64,
+    /// The digest this side computed from the source file.
+    pub sha256: String,
+    /// The digest the peer computed from the bytes it wrote.
+    pub received_sha256: String,
+    /// The peer's own verdict, and only true when the two digests match.
+    pub verified: bool,
+    pub bytes_sent: u64,
+}
+
+/// Reduce a sender-supplied filename to something that cannot escape a
+/// directory or name an unsafe target.
+///
+/// The directory part is dropped first, so `../../etc/passwd` is `passwd`; then
+/// characters that are control characters or reserved on a Windows filesystem
+/// are removed, surrounding dots and spaces are trimmed, and an empty result
+/// becomes a placeholder. Never returns an absolute path or a `..` segment.
+pub fn sanitize_transfer_name(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.').trim();
+    if trimmed.is_empty() {
+        return "file.bin".to_string();
+    }
+    let kept: String = trimmed.chars().take(MAX_NAME_LEN).collect();
+    let kept = kept.trim().trim_matches('.');
+    if kept.is_empty() {
+        "file.bin".to_string()
+    } else {
+        kept.to_string()
+    }
+}
+
+/// Hash a file by reading a fixed buffer at a time, so a 4 GiB file costs the
+/// same memory as a 4 KiB one.
+async fn hash_file(path: &Path) -> Result<String> {
+    let mut file = File::open(path).await?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; DEFAULT_CHUNK_SIZE as usize];
+    loop {
+        let n = read_fill(&mut file, &mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Fill `buf` from `file`, or return the short count at end of file. A single
+/// `read` may return less than asked for, and chunk offsets must stay a
+/// multiple of the declared chunk size for the receiver to check sequence.
+async fn read_fill(file: &mut File, buf: &mut [u8]) -> Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]).await? {
+            0 => break,
+            n => filled += n,
+        }
+    }
+    Ok(filled)
+}
+
+fn begin_envelope(req: &TransferRequest, name: &str, size: u64, sha: &str, chunk_size: u32) -> Result<Envelope> {
+    let p = TransferBeginPayload {
+        stream_id: req.stream_id,
+        name: name.to_string(),
+        size,
+        chunk_size,
+        file_sha256: sha.to_string(),
+        resume_from: req.resume_from,
+        mime: None,
+    };
+    Ok(Envelope::new(
+        MessageType::TransferBegin,
+        format!("begin-{}", req.stream_id),
+        0,
+        serde_json::to_value(&p).map_err(NetError::Json)?,
+    ))
+}
+
+fn complete_envelope(stream_id: u64, sha: &str) -> Result<Envelope> {
+    let p = TransferCompletePayload {
+        stream_id,
+        file_sha256: sha.to_string(),
+    };
+    Ok(Envelope::new(
+        MessageType::TransferComplete,
+        format!("complete-{stream_id}"),
+        0,
+        serde_json::to_value(&p).map_err(NetError::Json)?,
+    ))
+}
+
+fn accept_envelope(stream_id: u64, accepted: bool, reason: Option<&str>) -> Result<Envelope> {
+    let p = TransferAcceptPayload {
+        stream_id,
+        accepted,
+        reason: reason.map(str::to_string),
+    };
+    Ok(Envelope::new(
+        MessageType::TransferAccept,
+        format!("accept-{stream_id}"),
+        0,
+        serde_json::to_value(&p).map_err(NetError::Json)?,
+    ))
+}
+
+fn result_envelope(
+    stream_id: u64,
+    verified: bool,
+    expected: &str,
+    actual: &str,
+    received_bytes: u64,
+    message: &str,
+) -> Result<Envelope> {
+    let p = TransferResultPayload {
+        stream_id,
+        verified,
+        expected_sha256: expected.to_string(),
+        actual_sha256: actual.to_string(),
+        received_bytes,
+        message: message.to_string(),
+    };
+    Ok(Envelope::new(
+        MessageType::TransferResult,
+        format!("result-{stream_id}"),
+        0,
+        serde_json::to_value(&p).map_err(NetError::Json)?,
+    ))
+}
+
+/// Next control envelope of one of the expected kinds, ignoring the ordinary
+/// chatter of a live session.
+///
+/// A ping is not a transfer answer. It is answered and skipped, so a transfer
+/// can wait for a decision without the heartbeat of the session it runs on
+/// turning into a protocol error.
+async fn next_control_of<I: TransferIo + ?Sized>(
+    io: &mut I,
+    want: &[MessageType],
+    deadline: tokio::time::Instant,
+) -> Result<Envelope> {
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return Err(NetError::Timeout);
+        }
+        let inbound = tokio::time::timeout(left, io.recv_inbound()).await;
+        match inbound {
+            Err(_) => return Err(NetError::Timeout),
+            Ok(Err(e)) => return Err(e),
+            Ok(Ok(Inbound::Data(_))) => {
+                // Not ours to consume here; a chunk is not an answer.
+                continue;
+            }
+            Ok(Ok(Inbound::Control(env))) => {
+                match env.kind {
+                    MessageType::Ping => io.send_env(&pong_for(&env)).await?,
+                    k if want.contains(&k) => return Ok(env),
+                    // Anything else the peer sends while we wait is not part of
+                    // this conversation; keep waiting rather than end the session.
+                    _ => continue,
+                }
+            }
+        }
+    }
+}
+
+fn pong_for(ping: &Envelope) -> Envelope {
+    Envelope::new(
+        MessageType::Pong,
+        ping.id.clone(),
+        0,
+        serde_json::json!({ "ref": ping.id }),
+    )
+}
+
+/// Send one file over an authenticated session and return both digests.
+///
+/// `progress` sees every stage change and every byte count, so a user can watch
+/// real bytes rather than a made-up percentage. It is generic rather than `dyn`
+/// because a transfer runs on a spawned task: the callback has to cross threads.
+pub async fn send_transfer<I, F>(
+    io: &mut I,
+    req: &TransferRequest,
+    progress: &mut F,
+) -> Result<TransferReport>
+where
+    I: TransferIo + ?Sized,
+    F: FnMut(&TransferProgress) + Send,
+{
+    let size = tokio::fs::metadata(&req.path).await?.len();
+    progress(&TransferProgress {
+        stage: TransferStage::Hashing,
+        bytes_sent: 0,
+        total_bytes: size,
+    });
+    let file_sha = hash_file(&req.path).await?;
+    let raw_name = req
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file.bin".into());
+    let name = sanitize_transfer_name(&raw_name);
+    // Announce the size this side will actually emit, so the receiver's sequence
+    // arithmetic cannot disagree with the frames it is sent.
+    let chunk_size = (req.chunk_size.max(1) as usize).min(MAX_ROUTED_CHUNK_BYTES);
+
+    io.send_env(&begin_envelope(req, &name, size, &file_sha, chunk_size as u32)?)
+        .await?;
+    progress(&TransferProgress {
+        stage: TransferStage::AwaitingAccept,
+        bytes_sent: 0,
+        total_bytes: size,
+    });
+
+    // Nothing leaves this side until the peer has said yes.
+    let deadline = tokio::time::Instant::now() + req.accept_timeout;
+    let env = next_control_of(io, &[MessageType::TransferAccept], deadline).await?;
+    let accepted: TransferAcceptPayload =
+        serde_json::from_value(env.payload).map_err(NetError::Json)?;
+    if accepted.stream_id != req.stream_id {
+        return Err(NetError::Denied(format!(
+            "acceptance for the wrong stream {}",
+            accepted.stream_id
+        )));
+    }
+    if !accepted.accepted {
+        return Err(NetError::Denied(
+            accepted.reason.unwrap_or_else(|| "declined by the receiver".into()),
+        ));
+    }
+
+    let mut file = File::open(&req.path).await?;
+    let mut buf = vec![0u8; chunk_size];
+    if req.resume_from > 0 {
+        file.seek(SeekFrom::Start(req.resume_from)).await?;
+    }
+    let mut offset = req.resume_from;
+    let mut seq = offset / chunk_size as u64;
+
+    loop {
+        let n = read_fill(&mut file, &mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let is_final = offset + n as u64 >= size;
+        let chunk = Chunk::new(req.stream_id, seq, offset, buf[..n].to_vec(), is_final);
+        io.send_chunk(&chunk).await?;
+        offset += n as u64;
+        seq += 1;
+        progress(&TransferProgress {
+            stage: TransferStage::Streaming,
+            bytes_sent: offset,
+            total_bytes: size,
+        });
+        if is_final {
+            break;
+        }
+    }
+    if size == 0 && offset == 0 {
+        // An empty file still needs one final frame, or the receiver waits for
+        // bytes that will never come.
+        io.send_chunk(&Chunk::new(req.stream_id, 0, 0, Vec::new(), true))
+            .await?;
+    }
+
+    io.send_env(&complete_envelope(req.stream_id, &file_sha)?).await?;
+    progress(&TransferProgress {
+        stage: TransferStage::AwaitingResult,
+        bytes_sent: offset,
+        total_bytes: size,
+    });
+
+    let deadline = tokio::time::Instant::now() + req.result_timeout;
+    let env = next_control_of(io, &[MessageType::TransferResult], deadline).await?;
+    let result: TransferResultPayload =
+        serde_json::from_value(env.payload).map_err(NetError::Json)?;
+    if result.stream_id != req.stream_id {
+        return Err(NetError::Denied(format!(
+            "result for the wrong stream {}",
+            result.stream_id
+        )));
+    }
+    if !result.verified || result.actual_sha256 != file_sha {
+        return Err(NetError::Integrity);
+    }
+    progress(&TransferProgress {
+        stage: TransferStage::Done,
+        bytes_sent: offset,
+        total_bytes: size,
+    });
+    Ok(TransferReport {
+        stream_id: req.stream_id,
+        name,
+        size,
+        sha256: file_sha,
+        received_sha256: result.actual_sha256,
+        verified: true,
+        bytes_sent: offset,
+    })
+}
+
+/// The historical entry point, kept for callers that only want the digest.
+pub async fn send_file<I: TransferIo>(
+    io: &mut I,
     stream_id: u64,
     path: &Path,
     chunk_size: u32,
     resume_from: u64,
-) -> Result<String>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let data = std::fs::read(path)?;
-    let size = data.len() as u64;
-    let file_sha = sha256_hex(&data);
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file.bin".into());
-
-    let begin = TransferBeginPayload {
+) -> Result<String> {
+    let req = TransferRequest {
         stream_id,
-        name,
-        size,
+        path: path.to_path_buf(),
         chunk_size,
-        file_sha256: file_sha.clone(),
         resume_from,
-        mime: None,
+        accept_timeout: DEFAULT_ACCEPT_TIMEOUT,
+        result_timeout: DEFAULT_RESULT_TIMEOUT,
     };
-    s.send_envelope(&Envelope::new(
-        MessageType::TransferBegin,
-        format!("begin-{stream_id}"),
-        0,
-        serde_json::to_value(&begin).map_err(NetError::Json)?,
-    ))
-    .await?;
-
-    let cs = chunk_size.max(1) as usize;
-    let mut offset = (resume_from as usize).min(data.len());
-    let mut seq = (offset / cs) as u64;
-    if data.is_empty() {
-        let c = udb_proto::Chunk::new(stream_id, 0, 0, Vec::new(), true);
-        s.send_chunk(&c).await?;
-    } else {
-        while offset < data.len() {
-            let end = (offset + cs).min(data.len());
-            let is_final = end == data.len();
-            let c = udb_proto::Chunk::new(
-                stream_id,
-                seq,
-                offset as u64,
-                data[offset..end].to_vec(),
-                is_final,
-            );
-            s.send_chunk(&c).await?;
-            offset = end;
-            seq += 1;
-        }
-    }
-
-    s.send_envelope(&Envelope::new(
-        MessageType::TransferComplete,
-        format!("complete-{stream_id}"),
-        0,
-        serde_json::to_value(TransferCompletePayload {
-            stream_id,
-            file_sha256: file_sha.clone(),
-        })
-        .map_err(NetError::Json)?,
-    ))
-    .await?;
-    Ok(file_sha)
+    Ok(send_transfer(io, &req, &mut |_| {}).await?.sha256)
 }
 
-/// Receive a file to `dest_path`. Honors `resume_from`: if nonzero the existing
-/// bytes at `dest_path` are kept and hashed to seed integrity.
-pub async fn receive_file<S>(s: &mut Session<S>, dest_path: &Path) -> Result<Received>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let begin_env = s.next_envelope().await?;
-    if begin_env.kind != MessageType::TransferBegin {
-        return Err(NetError::Integrity);
-    }
+/// Receive one file into `dest`, publishing it only after an independent
+/// SHA-256 of the received bytes matches the declared digest.
+///
+/// Bytes go to `<dest>.part` and are renamed into place after verification, so a
+/// failed or cancelled transfer cannot leave a file that looks complete. The
+/// declared size and digest are both checked against what actually arrived -
+/// neither is trusted.
+pub async fn receive_file<I: TransferIo + ?Sized>(io: &mut I, dest: &Path) -> Result<Received> {
+    let deadline = tokio::time::Instant::now() + DEFAULT_ACCEPT_TIMEOUT;
+    let begin_env = next_control_of(io, &[MessageType::TransferBegin], deadline).await?;
     let begin: TransferBeginPayload =
         serde_json::from_value(begin_env.payload).map_err(NetError::Json)?;
 
+    let name = sanitize_transfer_name(&begin.name);
+    let stream_id = begin.stream_id;
+    if let Err(e) = validate_begin(&begin) {
+        let _ = io
+            .send_env(&accept_envelope(stream_id, false, Some(&reason_of(&e)))?)
+            .await;
+        return Err(e);
+    }
+
+    // A resumed transfer appends to bytes that are already published; a fresh
+    // one is staged beside the destination and only renamed once verified.
+    let fresh = begin.resume_from == 0;
+    let final_path = if fresh { unique_path(dest) } else { dest.to_path_buf() };
+    let part_path = if fresh {
+        staged_path(&final_path)
+    } else {
+        final_path.clone()
+    };
+
+    io.send_env(&accept_envelope(stream_id, true, None)?).await?;
+
     let mut hasher = Sha256::new();
     let mut received: u64 = 0;
-    let out_path = if begin.resume_from > 0 {
-        dest_path.to_path_buf()
+    let mut file = if fresh {
+        File::create(&part_path).await?
     } else {
-        unique_path(dest_path)
-    };
-    let mut file = if begin.resume_from > 0 {
-        let existing = std::fs::read(&out_path)?;
+        let existing = std::fs::read(&part_path)?;
         if existing.len() as u64 != begin.resume_from {
+            let _ = fail(io, stream_id, "", "", 0, "resume does not match the partial file").await;
+            let _ = std::fs::remove_file(&part_path);
             return Err(NetError::Integrity);
         }
         hasher.update(&existing);
         received = begin.resume_from;
-        OpenOptions::new().append(true).open(&out_path).await?
-    } else {
-        File::create(&out_path).await?
+        OpenOptions::new().append(true).open(&part_path).await?
     };
 
-    loop {
-        let frame = s.next_frame().await?;
-        match frame.kind {
-            FrameKind::Data => {
-                let c = udb_proto::Chunk::decode(&frame.payload).map_err(NetError::Proto)?;
-                if c.stream_id != begin.stream_id || c.offset != received || !c.verify() {
-                    return Err(NetError::Integrity);
-                }
-                file.write_all(&c.data).await?;
-                hasher.update(&c.data);
-                received += c.data.len() as u64;
-                if c.final_chunk {
-                    break;
-                }
-            }
-            FrameKind::Control => return Err(NetError::Integrity),
+    let chunk_size = begin.chunk_size.max(1) as u64;
+    let read_result = collect_chunks(io, &mut file, &mut hasher, &mut received, &begin, chunk_size)
+        .await;
+    if let Err(e) = read_result {
+        let _ = fail(io, stream_id, &begin.file_sha256, "", received, &reason_of(&e)).await;
+        if fresh {
+            let _ = std::fs::remove_file(&part_path);
         }
+        return Err(e);
     }
 
-    let done = s.next_envelope().await?;
-    if done.kind != MessageType::TransferComplete {
-        return Err(NetError::Integrity);
-    }
+    // The sender's own summary of the finished file, then our verdict on what we
+    // actually hold. The wait gets a fresh deadline: a long transfer has already
+    // spent the time it took to arrive.
+    let done_deadline = tokio::time::Instant::now() + DEFAULT_RESULT_TIMEOUT;
+    let done_env = next_control_of(io, &[MessageType::TransferComplete], done_deadline).await;
+    let declared = match done_env {
+        Ok(env) => serde_json::from_value::<TransferCompletePayload>(env.payload)
+            .map_err(NetError::Json)?
+            .file_sha256,
+        Err(e) => {
+            let _ = fail(io, stream_id, &begin.file_sha256, "", received, "no completion frame").await;
+            if fresh {
+                let _ = std::fs::remove_file(&part_path);
+            }
+            return Err(e);
+        }
+    };
+
     file.flush().await?;
-
+    drop(file);
     let actual = hex::encode(hasher.finalize());
-    if actual != begin.file_sha256 || received != begin.size {
+    if actual != begin.file_sha256 || actual != declared || received != begin.size {
+        let _ = std::fs::remove_file(&part_path);
+        let _ = fail(
+            io,
+            stream_id,
+            &begin.file_sha256,
+            &actual,
+            received,
+            "digest or size mismatch",
+        )
+        .await;
         return Err(NetError::Integrity);
     }
+
+    if fresh {
+        tokio::fs::rename(&part_path, &final_path)
+            .await
+            .map_err(NetError::Io)?;
+    }
+    io.send_env(&result_envelope(
+        stream_id,
+        true,
+        &begin.file_sha256,
+        &actual,
+        received,
+        "verified",
+    )?)
+    .await?;
     Ok(Received {
-        path: out_path,
-        name: begin.name,
+        path: final_path,
+        name,
         size: received,
         sha256: actual,
     })
+}
+
+fn validate_begin(begin: &TransferBeginPayload) -> Result<()> {
+    if begin.chunk_size == 0 {
+        return Err(NetError::Denied("chunk size must not be zero".into()));
+    }
+    if begin.size > MAX_RECEIVE_BYTES {
+        return Err(NetError::Denied(format!(
+            "declared size {} exceeds the {} MiB ceiling",
+            begin.size,
+            MAX_RECEIVE_BYTES / (1 << 20)
+        )));
+    }
+    if begin.name.trim().is_empty() {
+        return Err(NetError::Denied("empty file name".into()));
+    }
+    if !is_hex_digest(&begin.file_sha256) {
+        return Err(NetError::Denied("declared digest is not a SHA-256".into()));
+    }
+    Ok(())
+}
+
+fn is_hex_digest(s: &str) -> bool {
+    s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn reason_of(e: &NetError) -> String {
+    e.to_string()
+}
+
+async fn fail<I: TransferIo + ?Sized>(
+    io: &mut I,
+    stream_id: u64,
+    expected: &str,
+    actual: &str,
+    received_bytes: u64,
+    message: &str,
+) -> Result<()> {
+    io.send_env(&result_envelope(stream_id, false, expected, actual, received_bytes, message)?)
+        .await
+}
+
+/// Pull chunks until the final one, answering pings as they arrive.
+async fn collect_chunks<I: TransferIo + ?Sized>(
+    io: &mut I,
+    file: &mut File,
+    hasher: &mut Sha256,
+    received: &mut u64,
+    begin: &TransferBeginPayload,
+    chunk_size: u64,
+) -> Result<()> {
+    loop {
+        match io.recv_inbound().await? {
+            Inbound::Data(chunk) => {
+                if chunk.stream_id != begin.stream_id {
+                    return Err(NetError::Integrity);
+                }
+                if chunk.data.len() > MAX_ROUTED_CHUNK_BYTES {
+                    return Err(NetError::Integrity);
+                }
+                // The offset must continue exactly where the last byte landed,
+                // and the sequence number must match the same arithmetic. A
+                // replayed chunk fails the first test, a renumbered one the
+                // second, and neither can silently rewrite bytes already stored.
+                if chunk.offset != *received {
+                    return Err(NetError::Integrity);
+                }
+                if chunk.seq != chunk.offset / chunk_size {
+                    return Err(NetError::Integrity);
+                }
+                if !chunk.verify() {
+                    return Err(NetError::Integrity);
+                }
+                file.write_all(&chunk.data).await?;
+                hasher.update(&chunk.data);
+                *received += chunk.data.len() as u64;
+                if chunk.final_chunk {
+                    return Ok(());
+                }
+            }
+            Inbound::Control(env) => match env.kind {
+                MessageType::Ping => io.send_env(&pong_for(&env)).await?,
+                MessageType::TransferCancel => return Err(NetError::Denied("cancelled by sender".into())),
+                k => {
+                    return Err(NetError::Denied(format!(
+                        "unexpected {} in the middle of a transfer",
+                        message_type_name(k)
+                    )));
+                }
+            },
+        }
+    }
+}
+
+fn message_type_name(t: MessageType) -> String {
+    match serde_json::to_string(&t) {
+        Ok(s) => s.trim_matches('"').to_string(),
+        Err(_) => format!("{t:?}"),
+    }
+}
+
+fn staged_path(final_path: &Path) -> PathBuf {
+    let name = final_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file.bin".into());
+    final_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!("{name}.part"))
 }
 
 fn unique_path(path: &Path) -> PathBuf {

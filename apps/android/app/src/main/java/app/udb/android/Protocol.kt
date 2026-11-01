@@ -58,7 +58,9 @@ object Protocol {
     const val TYPE_FS_LIST = "fs_list"
     const val TYPE_FS_GET = "fs_get"
     const val TYPE_TRANSFER_BEGIN = "transfer_begin"
+    const val TYPE_TRANSFER_ACCEPT = "transfer_accept"
     const val TYPE_TRANSFER_COMPLETE = "transfer_complete"
+    const val TYPE_TRANSFER_RESULT = "transfer_result"
     const val TYPE_TRANSFER_RESUME = "transfer_resume"
     const val TYPE_TRANSFER_CANCEL = "transfer_cancel"
     const val TYPE_ACK = "ack"
@@ -82,7 +84,8 @@ object Protocol {
         TYPE_SESSION_READY, TYPE_DISCONNECT, TYPE_AUTH_FAILURE, TYPE_CLIPBOARD_SET,
         TYPE_CLIPBOARD_GET, TYPE_NOTIFY_PUSH, TYPE_NOTIFY_ACTION, TYPE_MEDIA_COMMAND,
         TYPE_MEDIA_STATE, TYPE_FS_LIST, TYPE_FS_GET, TYPE_TRANSFER_BEGIN,
-        TYPE_TRANSFER_COMPLETE, TYPE_TRANSFER_RESUME, TYPE_TRANSFER_CANCEL,
+        TYPE_TRANSFER_ACCEPT, TYPE_TRANSFER_COMPLETE, TYPE_TRANSFER_RESULT,
+        TYPE_TRANSFER_RESUME, TYPE_TRANSFER_CANCEL,
         TYPE_ACK, TYPE_ERROR, TYPE_PING, TYPE_PONG,
     )
 

@@ -82,6 +82,38 @@ dialable back, so it is never stored as a reconnect target; discovery remains th
 source of truth for peers this side initiates to, and a failed dial reports the
 address it tried.
 
+## File transfer
+
+A transfer is built on the session, never beside it: no second socket, no second
+handshake, no separate trust path.
+
+- **One socket owner.** `Endpoint::serve_live` is the only reader and writer of a
+  session's socket. A transfer talks to it through `Endpoint::transfer_io(device_id)`,
+  which hands back a `SessionIo`: one bounded **ordered** queue for the transfer's own
+  outbound frames (control and data share it, because `transfer_complete` overtaking
+  the last chunk is indistinguishable from a truncated file) and the session's bounded
+  reply queue for inbound answers. Taking the reply queue is exclusive, so two
+  transfers cannot split one conversation; dropping the `SessionIo` returns it, so a
+  session can carry many transfers over its life.
+- **The receiver decides.** `transfer_begin` carries the claim; `transfer_accept` is
+  the gate, and it is only sent after this side has validated the metadata and its
+  user has agreed. On Android the reader surfaces the offer on a bounded queue and a
+  worker on the IO pool waits for the UI's decision; the reader keeps reading and
+  answering pings the whole time.
+- **`TransferIo`** is the seam that lets the same protocol run over a raw `Session`
+  (tests, the self-test command) and over those channels (production). It is not an
+  abstraction for its own sake: without it the transfer engine would have to own the
+  socket, which is exactly what M0 removed.
+- **Bounded by construction.** One 64 KiB buffer for the sender's digest pass, one
+  for its chunk pass, and a receiver that writes each chunk before asking for the
+  next. A 32 MiB file measured +1.6 MB of working set on the sender.
+- **Publish-on-verify.** Bytes go to `<name>.part`; only a matching independently
+  computed SHA-256 renames it. Refusals write nothing.
+- Android's receiver lives in `TransferReceiver.kt` (pure JVM, no Android imports, so
+  the rules are unit-testable) and writes to `files/received`. The Kotlin and Rust
+  receivers enforce the same chunk rules; they differ only in that Android refuses
+  `resume_from != 0` while the Rust receiver still supports it for the pre-M1 test.
+
 ## Connectivity model
 
 - **LAN**: mDNS discovery + direct TCP + TLS. Never leaves the network.

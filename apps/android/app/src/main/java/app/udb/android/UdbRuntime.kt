@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import java.io.File
 import java.io.InterruptedIOException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -42,7 +43,30 @@ data class RuntimeSnapshot(
     val pairingCryptoAvailable: Boolean = false,
     val pairingCryptoReason: String? = null,
     val message: String? = null,
+    /** A file another device wants to send, waiting on this user's decision. */
+    val incoming: List<IncomingTransfer> = emptyList(),
+    /** Files this device received and verified, newest first. */
+    val received: List<ReceivedFile> = emptyList(),
+    /** The last transfer outcome, in words. Cleared when a new one starts. */
+    val transferNote: String? = null,
 )
+
+/**
+ * An incoming file the user has not decided about. Nothing has been written yet:
+ * the size and digest here are the sender's claim, shown so the user can judge
+ * it, not a fact this device has verified.
+ */
+data class IncomingTransfer(
+    val deviceId: String,
+    val deviceName: String,
+    val streamId: Long,
+    val name: String,
+    val size: Long,
+    val declaredSha256: String,
+)
+
+/** A file this device wrote, hashed and verified. */
+data class ReceivedFile(val name: String, val bytes: Long, val sha256: String, val path: String)
 
 /**
  * The runtime the UI reads. It owns the identity, the trust store, discovery and the
@@ -73,6 +97,17 @@ class UdbRuntime(private val context: Context) {
     private val states = java.util.concurrent.ConcurrentHashMap<String, DeviceState>()
     private val notes = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val endpoints = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /** Offers waiting on the user, by stream id. One per session, so at most a few. */
+    private val incoming = java.util.concurrent.ConcurrentHashMap<Long, IncomingTransfer>()
+
+    /** The user's answer, read by the transfer worker. */
+    private val decisions = java.util.concurrent.ConcurrentHashMap<Long, String>()
+
+    private val receivedFiles = java.util.concurrent.CopyOnWriteArrayList<ReceivedFile>()
+
+    @Volatile
+    private var transferNote: String? = null
     private val live = java.util.concurrent.ConcurrentHashMap<String, SessionConnection>()
     private val runners = java.util.concurrent.ConcurrentHashMap<String, PairingRunner>()
     private val approvals = java.util.concurrent.ConcurrentHashMap<String, PairDecision>()
@@ -489,6 +524,10 @@ class UdbRuntime(private val context: Context) {
             store.markConnected(record.id, System.currentTimeMillis() / 1000L, endpoint)
             io.submit { connection.readLoop() }
             io.submit { connection.heartbeatLoop { live[record.id] !== connection } }
+            // The consumer of this session's data frames. It reads nothing from the
+            // socket itself - the reader hands it chunks - so heartbeats keep running
+            // while a file arrives.
+            io.submit { transferPump(connection) }
         } catch (e: Exception) {
             states[record.id] = DeviceState.CONNECTION_FAILED
             notes[record.id] = describe(e)
@@ -512,6 +551,142 @@ class UdbRuntime(private val context: Context) {
             endpoints[deviceId] = record.lastEndpoint
         }
         io.submit { openSession(store.getDevice(deviceId) ?: record) }
+    }
+
+    // ---------- incoming transfers ----------
+
+    /**
+     * The per-session consumer of `transfer_begin`. It runs on the IO pool, never
+     * on the UI thread, and it reads only what the session's single reader has
+     * already put on the bounded hand-off queue.
+     */
+    private fun transferPump(connection: SessionConnection) {
+        while (connection.state == DeviceState.CONNECTED) {
+            val envelope = connection.takeTransferOffer(500) ?: continue
+            handleTransferOffer(connection, envelope)
+        }
+    }
+
+    private fun handleTransferOffer(connection: SessionConnection, envelope: Protocol.Envelope) {
+        val receiver = TransferReceiver(receivedDirectory())
+        val offer = receiver.offerFrom(envelope)
+        if (offer == null) {
+            transferNote = "Ignored a malformed transfer offer."
+            SessionLog.line(
+                "udb-transfer ts=${System.currentTimeMillis()} sid=${connection.sessionId} ev=malformed_begin",
+            )
+            publish()
+            return
+        }
+        val refusal = receiver.check(offer)
+        if (refusal != null) {
+            // Refused before the user is even asked: no file, no bytes on the wire.
+            connection.sendTransferFrame(receiver.acceptEnvelope(offer, false, refusal))
+            SessionLog.line(
+                "udb-transfer ts=${System.currentTimeMillis()} sid=${connection.sessionId} " +
+                    "stream=${offer.streamId} ev=refused reason=$refusal",
+            )
+            transferNote = "Refused incoming file: $refusal"
+            publish()
+            return
+        }
+
+        val deviceName = store.getDevice(connection.deviceId)?.name ?: connection.deviceId
+        incoming[offer.streamId] = IncomingTransfer(
+            deviceId = connection.deviceId,
+            deviceName = deviceName,
+            streamId = offer.streamId,
+            name = sanitizeTransferName(offer.name),
+            size = offer.size,
+            declaredSha256 = offer.fileSha256,
+        )
+        transferNote = null
+        publish()
+        SessionLog.line(
+            "udb-transfer ts=${System.currentTimeMillis()} sid=${connection.sessionId} " +
+                "stream=${offer.streamId} ev=offered name=${offer.name} size=${offer.size}",
+        )
+
+        val decision = awaitDecision(offer.streamId, USER_DECISION_WAIT_MS)
+        incoming.remove(offer.streamId)
+        if (decision != ACCEPT) {
+            val reason = if (decision == null) "no answer within ${USER_DECISION_WAIT_MS / 1000}s" else "user declined"
+            connection.sendTransferFrame(receiver.acceptEnvelope(offer, false, reason))
+            transferNote = "Declined ${offer.name}: $reason"
+            SessionLog.line(
+                "udb-transfer ts=${System.currentTimeMillis()} sid=${connection.sessionId} " +
+                    "stream=${offer.streamId} ev=declined reason=$reason",
+            )
+            publish()
+            return
+        }
+
+        // The acceptance goes out first, so the sender may start streaming; only
+        // then does the receiver create a staged file.
+        connection.sendTransferFrame(receiver.acceptEnvelope(offer, true, null))
+        val startedAt = System.currentTimeMillis()
+        val outcome = receiver.receiveChunks(
+            offer,
+            poll = { waitMillis -> connection.pollDataFrame(waitMillis) },
+            cancelled = {
+                connection.isTransferCancelled(offer.streamId) ||
+                    connection.state != DeviceState.CONNECTED
+            },
+            // The receiver reports its own verdict on the session; this side only
+            // records it for the screen.
+            out = { connection.sendTransferFrame(it) },
+        )
+        val tookMs = System.currentTimeMillis() - startedAt
+        when (outcome) {
+            is TransferOutcome.Verified -> {
+                receivedFiles.add(
+                    0,
+                    ReceivedFile(outcome.name, outcome.bytes, outcome.sha256, outcome.file.absolutePath),
+                )
+                while (receivedFiles.size > MAX_RECEIVED_SHOWN) receivedFiles.removeAt(receivedFiles.size - 1)
+                transferNote = "Received ${outcome.name}: ${outcome.bytes} bytes, digest verified."
+                SessionLog.line(
+                    "udb-transfer ts=${System.currentTimeMillis()} sid=${connection.sessionId} " +
+                        "stream=${offer.streamId} ev=verified name=${outcome.name} bytes=${outcome.bytes} " +
+                        "sha=${outcome.sha256} ms=$tookMs",
+                )
+            }
+
+            is TransferOutcome.Failed -> {
+                transferNote = "Transfer failed: ${outcome.reason}"
+                SessionLog.line(
+                    "udb-transfer ts=${System.currentTimeMillis()} sid=${connection.sessionId} " +
+                        "stream=${offer.streamId} ev=failed name=${outcome.name} reason=${outcome.reason} ms=$tookMs",
+                )
+            }
+        }
+        publish()
+    }
+
+    /** Where verified files live: app-private storage, no permission required. */
+    private fun receivedDirectory(): File =
+        File(appContext.filesDir, RECEIVED_DIR).apply { if (!exists()) mkdirs() }
+
+    fun acceptTransfer(streamId: Long) {
+        decisions[streamId] = ACCEPT
+    }
+
+    fun declineTransfer(streamId: Long) {
+        decisions[streamId] = DECLINE
+    }
+
+    private fun awaitDecision(streamId: Long, timeoutMillis: Long): String? {
+        val deadline = System.currentTimeMillis() + timeoutMillis
+        while (System.currentTimeMillis() < deadline) {
+            decisions.remove(streamId)?.let { return it }
+            try {
+                Thread.sleep(120)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            }
+        }
+        return null
     }
 
     fun disconnect(deviceId: String) {
@@ -598,6 +773,9 @@ class UdbRuntime(private val context: Context) {
             identityDeviceId = identity.deviceId,
             pairingCryptoAvailable = FfiSpake2Provider.isAvailable(),
             pairingCryptoReason = FfiSpake2Provider.unavailableReason(),
+            incoming = incoming.values.sortedBy { it.streamId },
+            received = receivedFiles.toList(),
+            transferNote = transferNote,
         )
     }
 
@@ -701,6 +879,17 @@ class UdbRuntime(private val context: Context) {
         private const val CERT_FILE = "udb-device-cert.txt"
         private const val APPROVAL_TIMEOUT_MS = 120_000L
         private const val STALE_SWEEP_SECONDS = 15L
+
+        /** Subdirectory of app-private storage that holds verified incoming files. */
+        private const val RECEIVED_DIR = "received"
+
+        /** How long an offer stays on screen before this side declines it. */
+        private const val USER_DECISION_WAIT_MS = 120_000L
+        private const val ACCEPT = "accept"
+        private const val DECLINE = "decline"
+
+        /** Only the newest files are listed; the rest stay on disk. */
+        private const val MAX_RECEIVED_SHOWN = 20
 
         fun phaseLabel(phase: PairPhase): String = when (phase) {
             PairPhase.START -> "Ready"

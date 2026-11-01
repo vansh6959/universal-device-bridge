@@ -19,9 +19,9 @@ use udb_core::identity::KeyPair;
 use udb_core::store::Store;
 use udb_net::{
     channel_binding_client, parse_qr_at, pairing_client_config, percent_decode, percent_encode,
-    DeviceState, Endpoint, LocalMaterial, LocalNode, PairEngine, PeerCertCapture, QrOffer,
-    Inbound, RuntimeEvent, Session, TlsIdentity, EXPORTER_LABEL, HEARTBEAT_INTERVAL_MS,
-    HEARTBEAT_TIMEOUT_MS,
+    send_transfer, DeviceState, Endpoint, Inbound, LocalMaterial, LocalNode, PairEngine,
+    PeerCertCapture, QrOffer, RuntimeEvent, Session, TlsIdentity, TransferRequest, EXPORTER_LABEL,
+    HEARTBEAT_INTERVAL_MS, HEARTBEAT_TIMEOUT_MS,
 };
 use udb_proto::messages::Platform;
 use udb_proto::{Chunk, Envelope, FrameKind, MessageType};
@@ -885,4 +885,257 @@ async fn a_live_session_survives_mixed_control_and_data_traffic() {
     )
     .await;
     assert!(gone, "an undecodable data frame must end the session safely");
+}
+
+// ---------- M1: a real file over the session Phase 1 established ----------
+
+type PeerSession = Session<tokio_rustls::client::TlsStream<TcpStream>>;
+
+/// Act as the receiving side with the same rules the Android app applies:
+/// validate the metadata, answer before any byte is written, hash what actually
+/// arrived, and only then report it verified. Heartbeat pings that land in the
+/// middle of the file are answered, because they are ordinary traffic here.
+///
+/// Returns the digest computed from the bytes that arrived.
+async fn peer_receives(peer: &mut PeerSession, accept: bool, decline_reason: &str) -> (String, u64) {
+    use udb_proto::messages::{TransferAcceptPayload, TransferBeginPayload, TransferResultPayload};
+
+    let begin = loop {
+        match peer.next_inbound().await.expect("begin frame") {
+            Inbound::Control(env) if env.kind == MessageType::TransferBegin => {
+                break serde_json::from_value::<TransferBeginPayload>(env.payload)
+                    .expect("begin payload");
+            }
+            Inbound::Control(env) if env.kind == MessageType::Ping => {
+                pong(peer, env.id.clone()).await;
+            }
+            Inbound::Control(env) => {
+                panic!("unexpected frame before transfer_begin: {:?}", env.kind)
+            }
+            Inbound::Data(_) => panic!("a chunk arrived before this side accepted the transfer"),
+        }
+    };
+
+    let answer = TransferAcceptPayload {
+        stream_id: begin.stream_id,
+        accepted: accept,
+        reason: if accept {
+            None
+        } else {
+            Some(decline_reason.to_string())
+        },
+    };
+    peer.send_envelope(&Envelope::new(
+        MessageType::TransferAccept,
+        format!("accept-{}", begin.stream_id),
+        0,
+        serde_json::to_value(&answer).unwrap(),
+    ))
+    .await
+    .expect("accept");
+    if !accept {
+        return (String::new(), 0);
+    }
+
+    let mut got: Vec<u8> = Vec::new();
+    let mut declared: Option<String> = None;
+    while declared.is_none() {
+        match peer.next_inbound().await.expect("chunk or completion") {
+            Inbound::Data(c) => {
+                assert_eq!(c.stream_id, begin.stream_id, "chunk must carry this stream");
+                assert_eq!(c.offset, got.len() as u64, "offset must continue the file");
+                assert_eq!(
+                    c.seq,
+                    c.offset / begin.chunk_size as u64,
+                    "sequence must match the offset"
+                );
+                assert!(c.verify(), "chunk digest must verify");
+                got.extend_from_slice(&c.data);
+                if c.final_chunk {
+                    assert_eq!(got.len() as u64, begin.size, "declared size must equal the bytes sent");
+                }
+            }
+            Inbound::Control(env) if env.kind == MessageType::Ping => {
+                pong(peer, env.id.clone()).await;
+            }
+            Inbound::Control(env) if env.kind == MessageType::TransferComplete => {
+                let p: udb_proto::messages::TransferCompletePayload =
+                    serde_json::from_value(env.payload).expect("complete payload");
+                declared = Some(p.file_sha256);
+            }
+            Inbound::Control(env) => {
+                panic!("unexpected frame during the file: {:?}", env.kind)
+            }
+        }
+    }
+
+    let actual = sha256_hex(&got);
+    assert_eq!(
+        Some(&actual),
+        declared.as_ref(),
+        "the sender's digest must equal the bytes that arrived"
+    );
+    let result = TransferResultPayload {
+        stream_id: begin.stream_id,
+        verified: true,
+        expected_sha256: actual.clone(),
+        actual_sha256: actual.clone(),
+        received_bytes: got.len() as u64,
+        message: "verified".into(),
+    };
+    peer.send_envelope(&Envelope::new(
+        MessageType::TransferResult,
+        format!("result-{}", begin.stream_id),
+        0,
+        serde_json::to_value(&result).unwrap(),
+    ))
+    .await
+    .expect("result");
+    (actual, got.len() as u64)
+}
+
+async fn pong(peer: &mut PeerSession, ref_id: String) {
+    peer.send_envelope(&Envelope::new(
+        MessageType::Pong,
+        ref_id,
+        0,
+        serde_json::Value::Null,
+    ))
+    .await
+    .expect("pong");
+}
+
+/// The device id of the single live session on a desktop endpoint.
+fn live_device(desktop: &Node) -> String {
+    desktop
+        .ep
+        .list_devices()
+        .into_iter()
+        .find(|dv| dv.state == DeviceState::Connected)
+        .expect("a live session")
+        .device_id
+}
+
+/// Send one file from a real desktop endpoint over its live session, with the
+/// test peer receiving it the way the Android app does.
+async fn one_transfer(
+    desktop: &Node,
+    peer: &mut PeerSession,
+    path: std::path::PathBuf,
+    stream_id: u64,
+) -> (String, u64, u64) {
+    let device_id = live_device(desktop);
+    let mut io = desktop
+        .ep
+        .transfer_io(&device_id)
+        .await
+        .expect("the transfer seam for a live session");
+    let mut noop = |_p: &udb_net::TransferProgress| {};
+    let req = TransferRequest {
+        stream_id,
+        path,
+        chunk_size: 64 * 1024,
+        resume_from: 0,
+        accept_timeout: Duration::from_secs(60),
+        result_timeout: Duration::from_secs(60),
+    };
+    let (report, arrived) = tokio::join!(
+        send_transfer(&mut io, &req, &mut noop),
+        peer_receives(peer, true, "unused"),
+    );
+    // Hand the conversation back before asserting, so a following transfer on
+    // the same session can take the reply queue. One transfer at a time per
+    // session is the seam's rule, not a suggestion.
+    drop(io);
+    let report = report.expect("the transfer must succeed");
+    let (peer_digest, peer_bytes) = arrived;
+    assert!(report.verified, "the receiver must report its own verification");
+    assert_eq!(report.sha256, peer_digest, "both sides must compute the same digest");
+    assert_eq!(report.received_sha256, peer_digest, "and hear the peer's digest back");
+    assert_eq!(report.bytes_sent, peer_bytes, "byte counts must agree");
+    (report.sha256, report.size, peer_bytes)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_real_file_streams_over_a_live_authenticated_session() {
+    // One pair of real endpoints carries the whole M1 story: a file crosses an
+    // existing session, a refusal costs nothing, and the session is still usable
+    // afterwards. Creating endpoints is expensive here (real mDNS in-process), so
+    // this stays one test rather than three that each add contention to the
+    // Phase 1 tests running beside them.
+    let desktop = Node::started("desk-send", Platform::Windows, "127.0.0.1").await;
+    let phone = Node::started("phone-recv", Platform::Android, "127.0.0.1").await;
+    let offer = desktop.ep.start_pairing_offer(120).expect("offer");
+    let d = desktop.ep.clone();
+    let approver = tokio::spawn(async move { approve_when_pending(&d).await });
+    let mut peer = raw_pair_and_keep_socket(&phone, &offer).await;
+    approver.await.unwrap();
+    let live =
+        wait_until(|| desktop.state_of(&phone.device_id) == Some(DeviceState::Connected), 15).await;
+    assert!(live, "the session must be live before a transfer starts");
+
+    let dir = tempfile::tempdir().unwrap();
+    let payload: Vec<u8> = (0..128 * 1024).map(|i| (i % 251) as u8).collect();
+    let src = dir.path().join("payload.bin");
+    std::fs::write(&src, &payload).unwrap();
+
+    let (sha, size, arrived) = one_transfer(&desktop, &mut peer, src.clone(), 5001).await;
+    assert_eq!(sha, sha256_hex(&payload), "the digest must be of the real file");
+    assert_eq!(size, payload.len() as u64);
+    assert_eq!(arrived, size);
+
+    // The point of M1: a file crossed and the session is still there after it.
+    assert_eq!(
+        desktop.state_of(&phone.device_id),
+        Some(DeviceState::Connected),
+        "a transfer must not disturb the session it ran on"
+    );
+
+    // A second transfer works on the same session, because the first gave the
+    // reply queue back when it finished.
+    let (second, _, _) = one_transfer(&desktop, &mut peer, src.clone(), 5002).await;
+    assert_eq!(second, sha256_hex(&payload));
+
+    // A refusal must not cost the session either: the peer says no before any
+    // byte crosses, and the sender learns the reason.
+    let device_id = live_device(&desktop);
+    let mut io = desktop
+        .ep
+        .transfer_io(&device_id)
+        .await
+        .expect("the transfer seam for a live session");
+    let mut noop = |_p: &udb_net::TransferProgress| {};
+    let req = TransferRequest {
+        stream_id: 5003,
+        path: src.clone(),
+        chunk_size: 64 * 1024,
+        resume_from: 0,
+        accept_timeout: Duration::from_secs(30),
+        result_timeout: Duration::from_secs(30),
+    };
+    let (report, declined) = tokio::join!(
+        send_transfer(&mut io, &req, &mut noop),
+        peer_receives(&mut peer, false, "user declined"),
+    );
+    let _ = declined;
+    drop(io);
+    let err = report.unwrap_err();
+    assert!(err.to_string().contains("user declined"), "the reason must cross the wire: {err}");
+    assert_eq!(
+        desktop.state_of(&phone.device_id),
+        Some(DeviceState::Connected),
+        "a refusal must not cost the session"
+    );
+
+    // And after the refusal the same session still carries a real file.
+    let bigger: Vec<u8> = (0..64 * 1024).map(|i| (i % 199) as u8).collect();
+    std::fs::write(&src, &bigger).unwrap();
+    let (sha, size, _) = one_transfer(&desktop, &mut peer, src, 5004).await;
+    assert_eq!(sha, sha256_hex(&bigger));
+    assert_eq!(size, bigger.len() as u64);
+    assert_eq!(
+        desktop.state_of(&phone.device_id),
+        Some(DeviceState::Connected),
+        "three transfers and one refusal must leave the session standing"
+    );
 }

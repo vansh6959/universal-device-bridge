@@ -127,6 +127,7 @@ fun UdbScreen(runtime: UdbRuntime) {
                 diagnostics = diagnostics,
                 onRunDiagnostics = { diagnostics = runDiagnostics().joinToString("\n") },
             )
+            TransfersSection(runtime, snapshot)
             NearbySection(devices = snapshot.nearby, discovering = snapshot.discoveryActive)
             snapshot.message?.let { MessageLine(it) }
         }
@@ -574,4 +575,91 @@ private fun formatEpoch(seconds: Long): String {
     if (seconds <= 0L) return "never"
     return java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US)
         .format(java.util.Date(seconds * 1000L))
+}
+
+/**
+ * Files the other device wants to send, and files this device has received.
+ *
+ * An incoming transfer is a decision, not a progress bar: the name and size here
+ * are what the sender *claims*, shown so the user can judge them. Nothing is
+ * written to storage, and no bytes are asked for, until Accept is pressed. A
+ * received entry is a fact - the file exists, and the digest under it was
+ * computed by this device from the bytes it actually wrote.
+ */
+@Composable
+private fun TransfersSection(runtime: UdbRuntime, snapshot: RuntimeSnapshot) {
+    if (snapshot.incoming.isEmpty() && snapshot.received.isEmpty() && snapshot.transferNote == null) {
+        return
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        SectionTitle("File transfers")
+        snapshot.incoming.forEach { offer ->
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Palette.Field, MaterialTheme.shapes.medium)
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text("Incoming file", color = Palette.Foreground, style = MaterialTheme.typography.titleSmall)
+                LabeledValue("From", offer.deviceName)
+                LabeledValue("Name", offer.name)
+                LabeledValue("Size", "${offer.size} bytes")
+                LabeledValue("Declared digest", offer.declaredSha256)
+                Text(
+                    "Nothing is written until you accept. After it arrives, this device hashes what it received " +
+                        "and only calls the file delivered if the two digests match.",
+                    color = Palette.Muted,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(top = 4.dp)) {
+                    Button(onClick = { runtime.acceptTransfer(offer.streamId) }) {
+                        Text("Accept", color = Palette.Background)
+                    }
+                    OutlinedButton(onClick = { runtime.declineTransfer(offer.streamId) }) {
+                        Text("Decline", color = Palette.Foreground)
+                    }
+                }
+            }
+        }
+        snapshot.transferNote?.let { note ->
+            Text(
+                note,
+                color = if (note.startsWith("Transfer failed") || note.startsWith("Refused")) Palette.Bad else Palette.Foreground,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        if (snapshot.received.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(180.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                snapshot.received.forEach { file ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Palette.Field, MaterialTheme.shapes.small)
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(file.name, color = Palette.Foreground, style = MaterialTheme.typography.bodySmall)
+                        Text(
+                            "${file.bytes} bytes",
+                            color = Palette.Muted,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Text(
+                            file.sha256,
+                            color = Palette.Muted,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                }
+            }
+        }
+    }
 }

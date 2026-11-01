@@ -63,6 +63,7 @@ use crate::runtime::{
     HEARTBEAT_INTERVAL_MS, HEARTBEAT_TIMEOUT_MS, PAIRING_TIMEOUT_MS,
 };
 use crate::session::{Inbound, Session};
+use crate::transfer::TransferIo;
 use crate::tls::{
     channel_binding_client, channel_binding_server, client_config, pairing_client_config,
     server_config, server_name, PeerCertCapture, TlsIdentity,
@@ -351,6 +352,18 @@ enum Consent {
 /// signal to drop-and-count (see [`Endpoint::route_data`]), never to grow.
 struct Active {
     tx: mpsc::Sender<Envelope>,
+    /// The transfer's own frames, in order. One frame carries either kind because
+    /// a file transfer's `begin`, chunks and `complete` must reach the peer in
+    /// that sequence: two independent queues would let the completion overtake
+    /// the last chunk, which the peer can only read as a corrupt transfer.
+    frame_tx: mpsc::Sender<OutFrame>,
+}
+
+/// One outbound frame on a session, in the order the transfer asked for it.
+#[derive(Debug, Clone)]
+pub enum OutFrame {
+    Control(Envelope),
+    Data(Chunk),
 }
 
 /// Inbound control envelopes buffered per session.
@@ -372,6 +385,14 @@ struct DataSink {
     dropped: u64,
 }
 
+/// Where one session's unanswered control envelopes go.
+struct ReplySink {
+    tx: mpsc::Sender<Envelope>,
+    /// Envelopes refused because nothing was reading them. A dropped acceptance
+    /// is not silently lost: the waiting sender times out and says so.
+    dropped: u64,
+}
+
 #[derive(Default)]
 struct Shared {
     registry: PairingRegistry,
@@ -387,6 +408,15 @@ struct Shared {
     /// chunks for that peer.
     data: HashMap<String, DataSink>,
     pending_data_rx: HashMap<String, mpsc::Receiver<Chunk>>,
+    /// Outbound transfer frames parked until the serving task takes them. The
+    /// serving task is the only writer of the socket, so this is how a transfer
+    /// feeds bytes to a session it does not own - and one queue, so the order it
+    /// writes them in is the order the peer reads them in.
+    pending_frame_rx: HashMap<String, mpsc::Receiver<OutFrame>>,
+    /// Inbound control envelopes the heartbeat arms did not consume, for the one
+    /// caller waiting on an answer (a transfer acceptance or result).
+    replies: HashMap<String, ReplySink>,
+    pending_reply_rx: HashMap<String, mpsc::Receiver<Envelope>>,
     /// Per-device transient pairing phase shown to the UI.
     pairing: HashMap<String, DeviceState>,
     /// Lifecycle records for correlation with the peer's log, keyed by the id
@@ -1285,17 +1315,28 @@ impl Endpoint {
     fn register_session(&self, live: LiveSession, endpoint: Option<&str>, direction: &str) {
         let (tx, rx) = mpsc::channel::<Envelope>(CONTROL_QUEUE_DEPTH);
         let (dtx, drx) = mpsc::channel::<Chunk>(DATA_QUEUE_DEPTH);
+        // Both directions of a transfer's traffic get their own bounded queue:
+        // the transfer's frames leave through `frame`, and control frames the
+        // heartbeat arms do not consume arrive on `oreply` for whoever is waiting
+        // on them.
+        let (frame_tx, frame_rx) = mpsc::channel::<OutFrame>(DATA_QUEUE_DEPTH);
+        let (oreply, ireply) = mpsc::channel::<Envelope>(CONTROL_QUEUE_DEPTH);
         let id = live.device_id.clone();
         let sid = live.session_id.clone();
         let old_tx = {
             let Ok(mut s) = self.shared.lock() else { return };
-            let old = s.senders.insert(id.clone(), Active { tx });
+            let old = s
+                .senders
+                .insert(id.clone(), Active { tx, frame_tx });
             s.sessions.insert(live);
             s.flags.remove(&id);
             s.pairing.remove(&id);
             s.pending_rx.insert(id.clone(), rx);
             s.data.insert(id.clone(), DataSink { tx: dtx, dropped: 0 });
             s.pending_data_rx.insert(id.clone(), drx);
+            s.pending_frame_rx.insert(id.clone(), frame_rx);
+            s.replies.insert(id.clone(), ReplySink { tx: oreply, dropped: 0 });
+            s.pending_reply_rx.insert(id.clone(), ireply);
             old
         };
         if let Some(old) = old_tx {
@@ -1334,6 +1375,17 @@ impl Endpoint {
             self.trace_close(&sid, "no_registered_writer", "local");
             return;
         };
+        // The outbound frame queue belongs to this task alone. A transfer that
+        // wants to send bytes or its own control frames writes into the matching
+        // sender, never to here.
+        let frame_rx = match self.shared.lock() {
+            Ok(mut s) => s.pending_frame_rx.remove(&id),
+            Err(_) => None,
+        };
+        let Some(mut frame_rx) = frame_rx else {
+            self.trace_close(&sid, "no_frame_writer", "local");
+            return;
+        };
         self.trace(&sid, &id, direction, "serve_start", |_| {});
         let mut ticker = tokio::time::interval(Duration::from_millis(HEARTBEAT_INTERVAL_MS));
         loop {
@@ -1342,6 +1394,14 @@ impl Endpoint {
                 m = rx.recv() => {
                     let Some(env) = m else { break };
                     if session.send_envelope(&env).await.is_err() { break; }
+                }
+                f = frame_rx.recv() => {
+                    let Some(frame) = f else { break };
+                    let sent = match frame {
+                        OutFrame::Control(env) => session.send_envelope(&env).await,
+                        OutFrame::Data(chunk) => session.send_chunk(&chunk).await,
+                    };
+                    if sent.is_err() { break; }
                 }
                 r = session.next_inbound() => {
                     match r {
@@ -1373,6 +1433,9 @@ impl Endpoint {
                             }
                             _ => {
                                 self.trace_beat(&sid, &id, direction, env.kind, false);
+                                // Hand it to the caller waiting on an answer, if
+                                // one took the session's reply queue.
+                                self.forward_reply(&sid, &id, direction, env);
                                 // Any frame on an authenticated socket is proof of
                                 // life, exactly as on Android's read loop.
                                 self.touch(&id, &sid);
@@ -1451,6 +1514,73 @@ impl Endpoint {
         }
     }
 
+    /// Pass a control frame the heartbeat arms did not consume to the caller that
+    /// is waiting on it, if one holds this session's reply queue.
+    ///
+    /// `try_send`, never `send().await`: this runs on the task that reads the
+    /// socket, and parking there would stop the session from answering pings. If
+    /// the queue is full the envelope is counted and dropped, and the waiting
+    /// sender reports a timeout instead of this task silently stalling.
+    fn forward_reply(&self, sid: &str, device_id: &str, direction: &str, env: Envelope) {
+        let dropped = {
+            let Ok(mut s) = self.shared.lock() else { return };
+            match s.replies.get_mut(device_id) {
+                Some(sink) if sink.tx.try_send(env).is_ok() => {
+                    s.traces
+                        .entry(sid.to_string())
+                        .or_insert_with(|| {
+                            SessionTrace::new(
+                                sid.to_string(),
+                                self.node.device_id(),
+                                device_id.to_string(),
+                                direction,
+                                Self::now_ms(),
+                            )
+                        })
+                        .last_in_ms = Some(Self::now_ms());
+                    return;
+                }
+                Some(sink) => {
+                    sink.dropped += 1;
+                    sink.dropped
+                }
+                None => return,
+            }
+        };
+        if dropped == 1 {
+            eprintln!(
+                "udb-session ts={} sid={sid} peer={device_id} dir={direction} ev=reply_dropped_queue_full dropped={dropped}",
+                Self::now_ms()
+            );
+        }
+    }
+
+    /// Take the transfer conversation for a live session, or `None` when no
+    /// session is live or another transfer already holds it.
+    ///
+    /// The returned value owns the session's reply queue for as long as it lives,
+    /// which is what makes "one transfer at a time per session" a fact rather than
+    /// a convention: a second caller gets `None` instead of splitting one reply
+    /// stream between two conversations. Returning it puts the queue back, so the
+    /// next transfer on the same session works.
+    pub async fn transfer_io(self: &Arc<Self>, device_id: &str) -> Option<SessionIo> {
+        let frame_tx = {
+            let Ok(s) = self.shared.lock() else { return None };
+            let a = s.senders.get(device_id)?;
+            a.frame_tx.clone()
+        };
+        let reply_rx = {
+            let Ok(mut s) = self.shared.lock() else { return None };
+            s.pending_reply_rx.remove(device_id)
+        }?;
+        Some(SessionIo {
+            endpoint: Arc::clone(self),
+            device_id: device_id.to_string(),
+            frame_tx,
+            reply_rx: Some(reply_rx),
+        })
+    }
+
     /// Take the inbound data-frame receiver for a peer, handed over when the
     /// session was registered. This is the seam a data consumer (M1 onward) uses;
     /// taking it means this side is the one applying backpressure.
@@ -1485,10 +1615,16 @@ impl Endpoint {
             // Release both parked receivers and the data sink. Dropping the sink
             // closes the consumer's channel, so a transfer in progress learns the
             // session is gone instead of waiting on a queue that will never fill.
+            // Dropping the reply sink matters the same way: the next `recv` on a
+            // transfer's seam returns closed, which releases its chunk sender and
+            // lets the serving task exit.
             s.sessions.remove(device_id);
             s.data.remove(device_id);
             s.pending_data_rx.remove(device_id);
             s.pending_rx.remove(device_id);
+            s.pending_frame_rx.remove(device_id);
+            s.replies.remove(device_id);
+            s.pending_reply_rx.remove(device_id);
         }
     }
 
@@ -1523,6 +1659,9 @@ impl Endpoint {
                 s.data.remove(device_id);
                 s.pending_data_rx.remove(device_id);
                 s.pending_rx.remove(device_id);
+                s.pending_frame_rx.remove(device_id);
+                s.replies.remove(device_id);
+                s.pending_reply_rx.remove(device_id);
                 true
             } else {
                 false
@@ -2087,5 +2226,58 @@ fn firewall_diagnostic(port: u16) -> Option<String> {
     {
         let _ = port;
         None
+    }
+}
+
+/// One live session's transfer conversation, without the socket.
+///
+/// The serving task remains the only reader and the only writer of the socket;
+/// this moves frames between it and a transfer. The outbound queue is bounded and
+/// single, so a peer that stops reading slows the sender down instead of filling
+/// this device's memory, the transfer's own frames keep their order, and a
+/// session that dies makes every pending send fail.
+pub struct SessionIo {
+    endpoint: Arc<Endpoint>,
+    device_id: String,
+    frame_tx: mpsc::Sender<OutFrame>,
+    reply_rx: Option<mpsc::Receiver<Envelope>>,
+}
+
+impl Drop for SessionIo {
+    fn drop(&mut self) {
+        // Give the reply queue back so the next transfer on this session can
+        // take it. If the session is gone there is nothing to hand back to.
+        let Some(rx) = self.reply_rx.take() else { return };
+        if let Ok(mut s) = self.endpoint.shared.lock() {
+            if s.sessions.get(&self.device_id).is_some() {
+                s.pending_reply_rx.insert(self.device_id.clone(), rx);
+            }
+        }
+    }
+}
+
+impl TransferIo for SessionIo {
+    async fn send_env(&mut self, env: &Envelope) -> Result<()> {
+        self.frame_tx
+            .send(OutFrame::Control(env.clone()))
+            .await
+            .map_err(|_| NetError::Closed)
+    }
+
+    async fn send_chunk(&mut self, chunk: &Chunk) -> Result<()> {
+        self.frame_tx
+            .send(OutFrame::Data(chunk.clone()))
+            .await
+            .map_err(|_| NetError::Closed)
+    }
+
+    async fn recv_inbound(&mut self) -> Result<Inbound> {
+        match self.reply_rx.as_mut() {
+            Some(rx) => match rx.recv().await {
+                Some(env) => Ok(Inbound::Control(env)),
+                None => Err(NetError::Closed),
+            },
+            None => Err(NetError::State("transfer io already consumed".into())),
+        }
     }
 }

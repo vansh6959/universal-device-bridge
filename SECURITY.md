@@ -91,6 +91,35 @@ formatting a real emitted offer cannot contain its own secret.
 - Every file chunk carries its own SHA-256; the receiver verifies each chunk and
   requires contiguous offsets (no gaps/reordering). The whole-file SHA-256 is
   verified at `transfer_complete`. Tamper is detected and the transfer fails.
+- Enforced since M1, on both platforms, and each rule has a test that fails when it
+  is removed: the chunk's `stream_id` must be the accepted stream (one transfer's
+  bytes cannot be written into another's file); `offset` must equal the running byte
+  count the receiver holds (a replayed chunk is refused); `seq` must equal
+  `offset / chunk_size` (a renumbered chunk is refused even when its offset is
+  right); and a chunk larger than the receiver's own 1 MiB bound is refused, so the
+  framing limit of 8 MiB is not an invitation to allocate it.
+- The receiver never trusts a declared size or digest: it hashes the bytes it wrote
+  and compares. Completion is that comparison, not a byte count. The sender then
+  checks the digest the receiver reports back against its own.
+
+## Transfer trust boundary
+- A transfer is only a request. The receiver validates the metadata, then **its user**
+  decides; `transfer_accept{accepted: false}` means zero data frames are sent. A peer
+  cannot make this device download or write anything it has not agreed to, and no
+  second, unauthenticated connection is opened to move bytes — the file rides the
+  session that pairing established.
+- Refused and failed transfers write nothing. Fresh transfers are staged as
+  `<name>.part` and renamed only after the digest matches, so a failure cannot leave
+  a file that looks complete. A process killed mid-write can leave a `.part` (it is
+  never published and never renamed); cleaning those up belongs to restart recovery,
+  which is not implemented.
+- Filenames are the sender's claim, so they are reduced before use: the directory
+  part is dropped (`../../etc/passwd` → `passwd`), control characters and Windows
+  reserved characters are removed, surrounding dots and spaces are trimmed, the name
+  is capped, and an empty result becomes a placeholder. Existing files are never
+  overwritten — a collision takes a numbered name.
+- Android writes to app-private storage (`files/received`, mode `0600`) and requests
+  no storage permission. Received files are not opened, executed, or media-scanned.
 
 ## Filesystem safety
 - Received files are written to conflict-safe unique paths, never executed, and

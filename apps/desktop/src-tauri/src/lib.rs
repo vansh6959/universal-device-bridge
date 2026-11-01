@@ -239,6 +239,149 @@ async fn selftest_transfer() -> Result<SelfTest, String> {
 
 // ---------- runtime-backed commands ----------
 
+/// One progress or outcome update for a file the user asked to send.
+///
+/// Every number in here is real: `bytes_sent` is what the transfer engine has
+/// actually framed onto the session, `total_bytes` is the file's own length, and
+/// `verified` is only true after the *peer* computed the same SHA-256 from the
+/// bytes it wrote. There is no estimated or animated progress in this type.
+#[derive(Clone, Serialize)]
+struct TransferUpdate {
+    device_id: String,
+    name: String,
+    stage: &'static str,
+    bytes_sent: u64,
+    total_bytes: u64,
+    sha256: String,
+    peer_sha256: String,
+    verified: bool,
+    message: String,
+}
+
+fn stage_name(stage: udb_net::TransferStage) -> &'static str {
+    use udb_net::TransferStage as S;
+    match stage {
+        S::Hashing => "hashing",
+        S::AwaitingAccept => "awaiting accept",
+        S::Streaming => "streaming",
+        S::AwaitingResult => "awaiting result",
+        S::Done => "done",
+    }
+}
+
+/// Send one real file to a paired, connected device over the existing
+/// authenticated session.
+///
+/// Nothing new is opened to make this work: no second socket, no new handshake,
+/// no separate trust path. The bytes ride the session Phase 1 established, on the
+/// single reader/writer task that already carries its heartbeats. If the peer does
+/// not accept the file, no file byte is sent at all.
+#[tauri::command]
+async fn send_file_to_device(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    device_id: String,
+    path: String,
+) -> Result<TransferUpdate, String> {
+    use tauri::Emitter;
+    use udb_net::{send_transfer, DeviceState, TransferRequest};
+
+    let ep = state.require()?;
+    let view = ep
+        .list_devices()
+        .into_iter()
+        .find(|d| d.device_id == device_id)
+        .ok_or("that device is not known to this runtime")?;
+    if !view.paired {
+        return Err("only a paired device can be sent a file".into());
+    }
+    if view.state != DeviceState::Connected {
+        return Err(format!(
+            "the session to {} is not connected (state: {:?})",
+            view.name, view.state
+        ));
+    }
+    let source = std::path::Path::new(&path);
+    if !source.is_file() {
+        return Err("the chosen path is not a readable file".into());
+    }
+    let mut io = ep
+        .transfer_io(&device_id)
+        .await
+        .ok_or("no transfer session is available for that device")?;
+
+    let total = std::fs::metadata(source).map_err(|e| e.to_string())?.len();
+    let name = source
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file.bin".into());
+    // Unique per run and per peer: a stream id must never be reused while another
+    // transfer on the same session could still be in flight.
+    let stream_id = state.next_stream_id();
+    let started = std::time::Instant::now();
+
+    let mut base = TransferUpdate {
+        device_id: device_id.clone(),
+        name: name.clone(),
+        stage: "hashing",
+        bytes_sent: 0,
+        total_bytes: total,
+        sha256: String::new(),
+        peer_sha256: String::new(),
+        verified: false,
+        message: String::new(),
+    };
+    let req = TransferRequest::new(stream_id, source, udb_net::DEFAULT_CHUNK_SIZE);
+    let emit_app = app.clone();
+    let mut progress = |p: &udb_net::TransferProgress| {
+        base.stage = stage_name(p.stage);
+        base.bytes_sent = p.bytes_sent;
+        let _ = emit_app.emit("udb-transfer", base.clone());
+    };
+    let result = send_transfer(&mut io, &req, &mut progress).await;
+
+    match result {
+        Ok(report) => {
+            let took_ms = started.elapsed().as_millis() as u64;
+            let update = TransferUpdate {
+                device_id,
+                name: report.name,
+                stage: "done",
+                bytes_sent: report.bytes_sent,
+                total_bytes: report.size,
+                sha256: report.sha256.clone(),
+                peer_sha256: report.received_sha256.clone(),
+                verified: report.verified,
+                message: format!(
+                    "verified by the peer in {took_ms} ms ({} KiB/s)",
+                    if took_ms > 0 {
+                        report.size as u128 * 1000 / 1024 / took_ms as u128
+                    } else {
+                        0
+                    }
+                ),
+            };
+            let _ = app.emit("udb-transfer", update.clone());
+            Ok(update)
+        }
+        Err(e) => {
+            let update = TransferUpdate {
+                device_id,
+                name,
+                stage: "failed",
+                bytes_sent: base.bytes_sent,
+                total_bytes: total,
+                sha256: base.sha256.clone(),
+                peer_sha256: String::new(),
+                verified: false,
+                message: e.to_string(),
+            };
+            let _ = app.emit("udb-transfer", update.clone());
+            Err(e.to_string())
+        }
+    }
+}
+
 /// The live runtime event, flattened into something the frontend can render.
 #[derive(Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -300,9 +443,25 @@ fn map_event(e: RuntimeEvent) -> UiEvent {
     }
 }
 
-#[derive(Default)]
 struct AppState {
     endpoint: Mutex<Option<Arc<Endpoint>>>,
+    /// Stream ids handed out this run. Seeded from the clock so an id from a
+    /// previous run is never reused against a peer that still remembers it.
+    stream_seq: std::sync::atomic::AtomicU64,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() % (1 << 40))
+            .unwrap_or(0)
+            << 20;
+        Self {
+            endpoint: Mutex::new(None),
+            stream_seq: std::sync::atomic::AtomicU64::new(seed),
+        }
+    }
 }
 
 impl AppState {
@@ -312,6 +471,14 @@ impl AppState {
             .map_err(|_| "state poisoned".to_string())?
             .clone()
             .ok_or_else(|| "runtime not started; call start_runtime first".to_string())
+    }
+
+    /// The next transfer id. Two transfers on one session must never share one,
+    /// because a chunk carries only its stream id to say whose bytes they are.
+    fn next_stream_id(&self) -> u64 {
+        self.stream_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1
     }
 }
 
@@ -452,6 +619,7 @@ fn inspect_qr(state: tauri::State<'_, AppState>, text: String) -> Result<String,
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             device_identity,
@@ -464,6 +632,7 @@ pub fn run() {
             reject_pairing,
             connect_device,
             disconnect_device,
+            send_file_to_device,
             forget_device,
             revoke_device,
             device_states,

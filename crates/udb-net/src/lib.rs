@@ -17,7 +17,7 @@ pub use discovery::{
 };
 pub use endpoint::{
     detect_primary_ipv4, parse_qr, parse_qr_at, percent_decode, percent_encode, Endpoint, ParsedQr,
-    QrOffer, CONTROL_QUEUE_DEPTH, DATA_QUEUE_DEPTH, MAX_ROUTED_CHUNK_BYTES, QR_PREFIX,
+    QrOffer, OutFrame, SessionIo, CONTROL_QUEUE_DEPTH, DATA_QUEUE_DEPTH, MAX_ROUTED_CHUNK_BYTES, QR_PREFIX,
     QR_VERSION, SESSION_CB_CONTEXT,
 };
 pub use error::{NetError, Result};
@@ -36,6 +36,9 @@ pub use tls::{
     channel_binding_client, channel_binding_server, client_config, pairing_client_config,
     peer_leaf, server_config, server_name, PeerCertCapture, TlsIdentity, TLS_SERVER_NAME,
 };
-pub use transfer::{receive_file, send_file, sha256_hex, Received, DEFAULT_CHUNK_SIZE};
+pub use transfer::{
+    receive_file, sanitize_transfer_name, send_file, send_transfer, sha256_hex, DEFAULT_CHUNK_SIZE,
+    Received, TransferIo, TransferProgress, TransferReport, TransferRequest, TransferStage,
+};
 
 pub use tokio_rustls;
