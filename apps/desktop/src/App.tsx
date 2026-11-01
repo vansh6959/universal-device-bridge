@@ -1,6 +1,20 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import QRCode from "qrcode";
 import "./App.css";
+
+type DeviceState =
+  | "offline"
+  | "discovering"
+  | "available"
+  | "pairing"
+  | "awaiting_approval"
+  | "authenticating"
+  | "connected"
+  | "reconnecting"
+  | "connection_failed"
+  | "unpaired";
 
 interface IdentityInfo {
   device_id: string;
@@ -8,12 +22,72 @@ interface IdentityInfo {
   platform: string;
 }
 
-interface DeviceDto {
-  id: string;
+interface DeviceView {
+  device_id: string;
   name: string;
   platform: string;
-  paired: boolean;
-  public_key: string;
+  state: DeviceState;
+  endpoint: string | null;
+  last_seen: number;
+  last_connected_at: number;
+  capabilities: string[];
+  protocol_version: number;
+  note: string | null;
+}
+
+interface Peer {
+  device_id: string;
+  name: string;
+  platform: string;
+  capabilities: string[];
+  protocol_version: number;
+}
+
+interface QrOffer {
+  sid: string;
+  secret_b64: string;
+  host: string;
+  port: number;
+  device_id: string;
+  name: string;
+  platform: string;
+  pin_sha256: string;
+  expires_at: number;
+  qr_text: string;
+}
+
+type UiEvent =
+  | { kind: "device"; view: DeviceView }
+  | { kind: "removed"; device_id: string }
+  | { kind: "pairing_request"; peer: Peer }
+  | { kind: "auth_failure"; device_id: string | null; code: string }
+  | {
+      kind: "pairing_failure";
+      session_id: string;
+      device_id: string | null;
+      phase: string;
+      message_type: string;
+      code: string;
+      category: string;
+    };
+
+/**
+ * One honest sentence per failure category. The runtime classifies the coarse
+ * code, so an unknown code can never be silently reported as "unreachable".
+ */
+const FAILURE_TEXT: Record<string, string> = {
+  pairing_rejected: "Pairing rejected",
+  identity_verification_failed: "Identity verification failed",
+  protocol_incompatibility: "Protocol incompatibility",
+  connection_lost: "Connection lost",
+  internal_application_error: "Internal application error",
+};
+
+interface RuntimeInfo {
+  identity: IdentityInfo;
+  host: string;
+  port: number;
+  firewall_note: string | null;
 }
 
 interface SelfTest {
@@ -22,74 +96,323 @@ interface SelfTest {
   pinned_handshake: boolean;
 }
 
+const STATE_LABELS: Record<DeviceState, string> = {
+  offline: "Offline",
+  discovering: "Discovering",
+  available: "Available",
+  pairing: "Pairing",
+  awaiting_approval: "Awaiting approval",
+  authenticating: "Authenticating",
+  connected: "Connected",
+  reconnecting: "Reconnecting",
+  connection_failed: "Connection failed",
+  unpaired: "Not paired",
+};
+
+const PAIRED: DeviceState[] = [
+  "connected",
+  "reconnecting",
+  "authenticating",
+  "pairing",
+  "awaiting_approval",
+  "connection_failed",
+];
+
+function isPaired(s: DeviceState): boolean {
+  // Paired/known: any live, transitional or previously-connected state. Only
+  // genuinely reachable-and-not-yet-paired peers fall to "available", and
+  // revoked peers to "unpaired".
+  return PAIRED.includes(s) || s === "offline";
+}
+
 export default function App() {
   const [identity, setIdentity] = useState<IdentityInfo | null>(null);
-  const [devices, setDevices] = useState<DeviceDto[]>([]);
-  const [result, setResult] = useState<string | null>(null);
-  const [running, setRunning] = useState(false);
+  const [runtime, setRuntime] = useState<RuntimeInfo | null>(null);
+  const [runtimeError, setRuntimeError] = useState<string | null>(null);
+  const [starting, setStarting] = useState(true);
+  const [devices, setDevices] = useState<DeviceView[]>([]);
 
-  async function refresh() {
+  const [offer, setOffer] = useState<QrOffer | null>(null);
+  const [offerError, setOfferError] = useState<string | null>(null);
+  const [qrSvg, setQrSvg] = useState<string | null>(null);
+  const [remaining, setRemaining] = useState(0);
+  const [copyState, setCopyState] = useState<"idle" | "copying" | "done" | "error">("idle");
+
+  const [pending, setPending] = useState<Peer | null>(null);
+  const [decisionBusy, setDecisionBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [pairingFailure, setPairingFailure] = useState<string | null>(null);
+
+  const offerRef = useRef<QrOffer | null>(null);
+  offerRef.current = offer;
+  const pendingRef = useRef<Peer | null>(null);
+  pendingRef.current = pending;
+
+  const [selftestBusy, setSelftestBusy] = useState(false);
+  const [selftestResult, setSelftestResult] = useState<string | null>(null);
+
+  const unlistenRef = useRef<UnlistenFn | null>(null);
+
+  const upsertDevice = useCallback((view: DeviceView) => {
+    setDevices((prev) => {
+      const next = prev.filter((d) => d.device_id !== view.device_id);
+      next.push(view);
+      return next.sort((a, b) => a.name.localeCompare(b.name));
+    });
+  }, []);
+
+  const start = useCallback(async () => {
+    setStarting(true);
+    setRuntimeError(null);
     try {
-      setIdentity(await invoke<IdentityInfo>("device_identity"));
-      setDevices(await invoke<DeviceDto[]>("list_devices"));
+      const info = await invoke<RuntimeInfo>("start_runtime");
+      setRuntime(info);
+      setIdentity(info.identity);
+      setDevices(await invoke<DeviceView[]>("device_states"));
     } catch (e) {
-      setResult(String(e));
+      setRuntimeError(String(e));
+    } finally {
+      setStarting(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      // Subscribe first so no event between start and listener is missed.
+      const unlisten = await listen<UiEvent>("udb-event", (event) => {
+        const e = event.payload;
+        if (e.kind === "device") upsertDevice(e.view);
+        else if (e.kind === "removed")
+          setDevices((prev) => prev.filter((d) => d.device_id !== e.device_id));
+        else if (e.kind === "pairing_request") {
+          setPairingFailure(null);
+          setPending(e.peer);
+        }
+        else if (e.kind === "auth_failure")
+          setActionError(`Authentication failed: ${e.code}`);
+        else if (e.kind === "pairing_failure") {
+          const text = FAILURE_TEXT[e.category] ?? "Internal application error";
+          setPairingFailure(`${text} (code: ${e.code})`);
+          // The pending consent dialog belongs to this run only if the failure
+          // names the same peer; an unattributed failure must not close a
+          // request the user is still looking at.
+          const p = pendingRef.current;
+          if (p && e.device_id === p.device_id) setPending(null);
+          // Our own QR code was consumed or refused: keep showing it would offer
+          // a link that can no longer pair anything.
+          const o = offerRef.current;
+          if (o && e.session_id === o.sid) {
+            setOffer(null);
+            setOfferError(`${text}. Generate a new code to try again.`);
+          }
+        }
+      });
+      if (cancelled) {
+        unlisten();
+        return;
+      }
+      unlistenRef.current = unlisten;
+      try {
+        setIdentity(await invoke<IdentityInfo>("device_identity"));
+      } catch {
+        /* identity surfaces via runtime info below */
+      }
+      await start();
+    })();
+    return () => {
+      cancelled = true;
+      unlistenRef.current?.();
+    };
+  }, [start, upsertDevice]);
+
+  // Offer countdown.
+  useEffect(() => {
+    if (!offer) return;
+    const tick = () => {
+      const rem = Math.max(0, offer.expires_at - Math.floor(Date.now() / 1000));
+      setRemaining(rem);
+      if (rem === 0) {
+        invoke("cancel_pairing_offer").catch(() => {});
+        setOffer(null);
+        setQrSvg(null);
+        setOfferError("Offer expired. Generate a new QR to try again.");
+      }
+    };
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
+  }, [offer]);
+
+  async function openOffer() {
+    setOfferError(null);
+    setActionError(null);
+    setPairingFailure(null);
+    try {
+      const o = await invoke<QrOffer>("pairing_offer", { ttlSecs: 120 });
+      setOffer(o);
+      setQrSvg(await QRCode.toString(o.qr_text, { type: "svg", margin: 1 }));
+      setCopyState("idle");
+    } catch (e) {
+      setOfferError(String(e));
     }
   }
 
-  useEffect(() => {
-    void refresh();
-  }, []);
+  async function copyOfferLink() {
+    if (!offer) return;
+    setCopyState("copying");
+    try {
+      await navigator.clipboard.writeText(offer.qr_text);
+      setCopyState("done");
+    } catch {
+      // WebView2 can refuse the async clipboard without focus; selecting the
+      // field still lets a user copy by hand, so report that rather than lying.
+      try {
+        (document.getElementById("pairing-link") as HTMLTextAreaElement | null)?.select();
+        const ok = document.execCommand("copy");
+        setCopyState(ok ? "done" : "error");
+      } catch {
+        setCopyState("error");
+      }
+    }
+  }
+
+  async function closeOffer() {
+    try {
+      await invoke("cancel_pairing_offer");
+    } catch {
+      /* best effort */
+    }
+    setOffer(null);
+    setQrSvg(null);
+  }
+
+  async function decide(approve: boolean) {
+    if (!pending) return;
+    setDecisionBusy(true);
+    setActionError(null);
+    try {
+      if (approve) await invoke("approve_pairing");
+      else await invoke("reject_pairing", { reason: "Rejected by user" });
+      setPending(null);
+    } catch (e) {
+      setActionError(String(e));
+    } finally {
+      setDecisionBusy(false);
+    }
+  }
+
+  async function act(command: string, deviceId: string) {
+    setActionError(null);
+    try {
+      await invoke(command, { deviceId });
+      setDevices(await invoke<DeviceView[]>("device_states"));
+    } catch (e) {
+      setActionError(String(e));
+    }
+  }
 
   async function runSelfTest() {
-    setRunning(true);
-    setResult(null);
+    setSelftestBusy(true);
+    setSelftestResult(null);
     try {
       const r = await invoke<SelfTest>("selftest_transfer");
-      setResult(
+      setSelftestResult(
         r.sha_ok && r.pinned_handshake
           ? `Transfer verified: ${r.bytes} bytes, SHA-256 match, pinned TLS handshake.`
           : `Self-test failed: integrity=${r.sha_ok} pinning=${r.pinned_handshake}`,
       );
     } catch (e) {
-      setResult(`Self-test error: ${e}`);
+      setSelftestResult(`Self-test error: ${e}`);
     } finally {
-      setRunning(false);
+      setSelftestBusy(false);
     }
   }
+
+  const paired = useMemo(() => devices.filter((d) => isPaired(d.state)), [devices]);
+  const nearby = useMemo(
+    () => devices.filter((d) => d.state === "available" || d.state === "discovering"),
+    [devices],
+  );
 
   return (
     <div className="app">
       <header>
         <h1>Universal Device Bridge</h1>
-        <p>Windows ⇄ Android over local Wi-Fi and direct peer links.</p>
+        <p>Windows and Android over local Wi-Fi and direct peer links.</p>
       </header>
 
       <section className="card">
         <div className="row">
           <span className="label">This device</span>
-          <span className="value">{identity ? identity.name : "loading…"}</span>
+          <span className="value">{identity ? identity.name : "Windows"}</span>
         </div>
         <div>
           <span className="label">Device ID</span>
-          <div className="mono">{identity?.device_id ?? "—"}</div>
+          <div className="mono">{identity?.device_id ?? "unavailable"}</div>
         </div>
+        <div className="row">
+          <span className="label">Runtime</span>
+          {starting ? (
+            <span className="muted">Starting…</span>
+          ) : runtime ? (
+            <span className="value mono">
+              {runtime.host}:{runtime.port}
+            </span>
+          ) : (
+            <button onClick={start}>Retry</button>
+          )}
+        </div>
+        {runtimeError && <span className="status err">{runtimeError}</span>}
+        {runtime?.firewall_note && (
+          <div className="banner">{runtime.firewall_note}</div>
+        )}
       </section>
 
       <section className="card">
-        <span className="label">Paired devices</span>
-        {devices.length === 0 ? (
-          <span className="muted">
-            None yet. Pairing and discovery arrive in Phase 1.
-          </span>
-        ) : (
-          devices.map((d) => (
-            <div className="row" key={d.id}>
-              <span className="value">{d.name}</span>
-              <span className="muted">{d.platform}</span>
-            </div>
-          ))
-        )}
+        <div className="card-head">
+          <span className="label">Paired devices</span>
+          <button onClick={openOffer} disabled={!runtime}>
+            Add device
+          </button>
+        </div>
+        <div className="scroll">
+          {devices.length === 0 ? (
+            <p className="muted">
+              No paired devices yet. Select Add device to show a pairing QR for
+              another device to scan.
+            </p>
+          ) : (
+            paired.map((d) => <DeviceRow key={d.device_id} device={d} onAct={act} />)
+          )}
+        </div>
+        {actionError && <span className="status err">{actionError}</span>}
+        {pairingFailure && <span className="status err">{pairingFailure}</span>}
+      </section>
+
+      <section className="card">
+        <span className="label">Nearby devices (discovered on the LAN)</span>
+        <div className="scroll">
+          {nearby.length === 0 ? (
+            <p className="muted">
+              No unpaired devices discovered yet. This list is populated only by
+              real mDNS results.
+            </p>
+          ) : (
+            nearby.map((d) => (
+              <div className="row device-row" key={d.device_id}>
+                <div>
+                  <span className="value">{d.name}</span>
+                  <div className="sub mono">{d.device_id}</div>
+                </div>
+                <div className="row">
+                  <span className="muted">{d.platform}</span>
+                  <StateChip state={d.state} />
+                </div>
+              </div>
+            ))
+          )}
+        </div>
       </section>
 
       <section className="card">
@@ -99,16 +422,107 @@ export default function App() {
           file transfer over an in-memory link.
         </p>
         <div className="row">
-          <button onClick={runSelfTest} disabled={running}>
-            {running ? "Running…" : "Run self-test"}
+          <button onClick={runSelfTest} disabled={selftestBusy}>
+            {selftestBusy ? "Running…" : "Run self-test"}
           </button>
-          {result && (
-            <span className={`status ${result.includes("verified") ? "ok" : "err"}`}>
-              {result}
+          {selftestResult && (
+            <span
+              className={`status ${selftestResult.includes("verified") ? "ok" : "err"}`}
+            >
+              {selftestResult}
             </span>
           )}
         </div>
       </section>
+
+      {offer && (
+        <div className="overlay" role="dialog" aria-label="Pairing QR">
+          <div className="dialog">
+            <h2>Show this QR to the other device</h2>
+            <div className="qr">
+              {qrSvg ? <div dangerouslySetInnerHTML={{ __html: qrSvg }} /> : <p className="muted">Generating…</p>}
+            </div>
+            <p className="countdown">Expires in {remaining}s</p>
+            <div className="sub mono">Pin: {offer.pin_sha256}</div>
+            {/* No-camera fallback: the same payload the QR carries, as text the
+                user can copy to the other device. It is the pairing link, so it
+                is shown only while the offer is live and expires with it. */}
+            <label className="label" htmlFor="pairing-link">
+              Pairing link
+            </label>
+            <div className="row">
+              <textarea
+                id="pairing-link"
+                className="mono"
+                readOnly
+                value={offer.qr_text}
+                rows={2}
+                onFocus={(e) => e.currentTarget.select()}
+              />
+              <button onClick={copyOfferLink} disabled={copyState === "copying"}>
+                {copyState === "done" ? "Copied" : copyState === "error" ? "Retry" : "Copy"}
+              </button>
+            </div>
+            <div className="row">
+              <button onClick={closeOffer}>Cancel</button>
+            </div>
+            {offerError && <span className="status err">{offerError}</span>}
+          </div>
+        </div>
+      )}
+
+      {pending && (
+        <div className="overlay" role="dialog" aria-label="Approve pairing">
+          <div className="dialog">
+            <h2>Pairing request</h2>
+            <p className="muted">Approve only if these details match the device in front of you.</p>
+            <div className="kv"><span className="label">Name</span><span className="value">{pending.name}</span></div>
+            <div className="kv"><span className="label">Platform</span><span className="value">{pending.platform}</span></div>
+            <div className="kv"><span className="label">Device ID</span><div className="mono">{pending.device_id}</div></div>
+            <div className="kv"><span className="label">Capabilities</span><span className="value">{pending.capabilities.join(", ") || "none"}</span></div>
+            <p className="muted">
+              The TLS certificate pin is cryptographically bound to this session;
+              a substituted identity fails pairing.
+            </p>
+            <div className="row">
+              <button onClick={() => decide(false)} disabled={decisionBusy}>Reject</button>
+              <button className="primary" onClick={() => decide(true)} disabled={decisionBusy}>
+                {decisionBusy ? "Working…" : "Approve"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function StateChip({ state }: { state: DeviceState }) {
+  return <span className={`chip chip-${state}`}>{STATE_LABELS[state]}</span>;
+}
+
+function DeviceRow({ device, onAct }: { device: DeviceView; onAct: (c: string, id: string) => void }) {
+  const connected = device.state === "connected";
+  return (
+    <div className="row device-row">
+      <div>
+        <span className="value">{device.name}</span>
+        <div className="sub mono">{device.device_id}</div>
+        {device.note && <div className="sub">{device.note}</div>}
+      </div>
+      <div className="row">
+        <span className="muted">{device.platform}</span>
+        <StateChip state={device.state} />
+        <div className="actions">
+          {connected ? (
+            <button onClick={() => onAct("disconnect_device", device.device_id)}>Disconnect</button>
+          ) : (
+            <button onClick={() => onAct("connect_device", device.device_id)}>Connect</button>
+          )}
+          <button onClick={() => onAct("revoke_device", device.device_id)}>Revoke</button>
+          <button onClick={() => onAct("forget_device", device.device_id)}>Forget</button>
+        </div>
+      </div>
     </div>
   );
 }

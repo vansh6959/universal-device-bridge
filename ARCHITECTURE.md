@@ -5,32 +5,61 @@
 ```
 ┌─────────────────────────┐   ┌──────────────────────────┐
 │  apps/desktop (Tauri)   │   │   apps/android (Compose) │
-│  React UI + Rust glue   │   │   Kotlin UI + networking │
-└───────────┬─────────────┘   └────────────┬─────────────┘
-            │ invoke()                      │
-┌───────────▼───────────────────────────────▼─────────────┐
-│  crates/udb-net   discovery · TLS transport · transfer   │
-│  crates/udb-core  identity · pairing state · SQLite      │
-│  crates/udb-proto framing · envelopes · message types    │
-└───────────────────────────────┬──────────────────────────┘
-                                 │
-                    protocol/ (JSON Schema + vectors)
+│  React UI + Rust glue   │   │  Kotlin UI + networking  │
+└───────────┬─────────────┘   └───────────┬──────────────┘
+            │ invoke()                     │ JNI
+┌───────────▼──────────────┐   ┌──────────▼───────────────┐
+│  crates/udb-net          │   │ crates/udb-ffi (cdylib)  │
+│  discovery · TLS · sess  │   │  same pairing crypto,    │
+│  pairing state machine   │   │  JSON-in / JSON-out      │
+└───────────┬──────────────┘   └──────────┬───────────────┘
+            │                              │
+┌───────────▼──────────────────────────────▼──────────────┐
+│  crates/udb-pair  SPAKE2+ (RFC 9383) wrapper            │
+│  crates/udb-core  identity · pairing secret · SQLite    │
+│  crates/udb-proto framing · envelopes · transcript rule  │
+└───────────────────────────────┬─────────────────────────┘
+                                │
+                   protocol/ (JSON Schema + vectors)
 ```
 
 The **protocol** is the contract. Rust is authoritative for the desktop; Kotlin
-mirrors the same framing and JSON in `apps/android/.../Protocol.kt`, and both
-are validated against `protocol/vectors`.
+mirrors the same framing, envelopes and transcript in
+`apps/android/.../Protocol.kt`, and both are validated against
+`protocol/vectors`. Pairing crypto is **not** mirrored: Android links the same
+Rust `udb-pair` code through `libudb_ffi.so`, because no vetted JVM SPAKE2+
+exists (ADR 5). A Kotlin/Rust reimplementation split is deliberately avoided.
 
 ## Module responsibilities
 
 - **udb-proto** — no I/O. Frame codec (`u32 len | kind | payload`), control
-  envelope, typed message payloads, data chunk with SHA-256. Pure and unit
-  tested on both platforms.
-- **udb-core** — Ed25519 device identity, pairing state, and the SQLite store
-  (devices, transfers) with versioned migrations. No networking.
+  envelope, typed message payloads, data chunk with SHA-256, and the canonical
+  pairing transcript + identity-binding blob. Pure and tested on both platforms.
+- **udb-core** — Ed25519 device identity, the ephemeral pairing secret/registry
+  (single-use, expiring, rate limited, zeroized, never persisted) and the SQLite
+  store (devices with trust + pins, transfers, non-secret pairing audit) with
+  versioned migrations. No networking.
+- **udb-pair** — the pinned SPAKE2+ cipher: RFC 9383 roles, verifier record,
+  key confirmation and domain-separated key expansion.
+- **udb-ffi** — the Android boundary for `udb-pair`: one JNI dispatch entry,
+  JSON contract, coarse error codes, `catch_unwind`, and a runtime self-test
+  that re-runs the RFC vectors on the device.
 - **udb-net** — mDNS discovery, rustls TLS with certificate pinning, the framed
-  `Session`, and the resumable chunked transfer engine. This is where LAN and,
-  later, remote (WebRTC/relay) connectivity plug in behind a common `Session`.
+  `Session`, the pairing state machine, session authentication for paired peers,
+  heartbeats and the device state machine. This is where LAN and, later, remote
+  (WebRTC/relay) connectivity plug in behind a common `Session`.
+
+## Pairing and session flow
+
+See `PROTOCOL.md` for the normative 12-message order. In short: QR carries a
+one-time high-entropy secret; both `identity_offer`s and both user approvals are
+folded into the SPAKE2+ context, so consent is cryptographic rather than
+cosmetic (ADR 7); the TLS exporter binds the transcript to the actual
+connection, which is what lets pairing run before a pin exists (ADR 6); the
+peer's Ed25519 key is then proven by a signature over the frozen context plus
+`SHA-256(K_shared)`. Afterwards every connection is pinned TLS plus the same
+identity binding on fresh nonces, and `Connected` additionally requires a live
+heartbeat.
 
 ## Connectivity model
 
@@ -41,6 +70,7 @@ are validated against `protocol/vectors`.
 
 ## Decisions
 
-See `docs/adr/`. Key ones: length-prefixed binary framing over TLS; CA-per-device
+See `docs/adr/`: length-prefixed binary framing over TLS; CA-per-device
 pinning; SQLite as the only persistence; protocol vectors as the cross-language
-test oracle.
+oracle; SPAKE2+ dependency selection (5); pairing channel binding (6); consent
+inside the transcript (7); discovery is not identity (8).

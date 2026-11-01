@@ -1,8 +1,15 @@
 use serde::Serialize;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tauri::Emitter;
 use tauri::Manager;
+use udb_secret_store::ProtectedSecret;
 use udb_core::identity::{Identity, KeyPair};
 use udb_core::store::{DeviceRecord, Store};
+use udb_net::{
+    detect_primary_ipv4, DeviceView, Endpoint, LocalNode, QrOffer, RuntimeEvent, TlsIdentity,
+    DEFAULT_PORT,
+};
 
 fn data_dir(app: &tauri::AppHandle) -> PathBuf {
     let dir = app.path().app_data_dir().expect("no app data dir");
@@ -12,6 +19,124 @@ fn data_dir(app: &tauri::AppHandle) -> PathBuf {
 
 fn open_store(app: &tauri::AppHandle) -> Result<Store, String> {
     Store::open(data_dir(app).join("udb.sqlite")).map_err(|e| e.to_string())
+}
+
+// Private key material is wrapped with Windows DPAPI before it touches disk
+// (`crates/udb-secret-store`): user-scoped, bound to per-install entropy, and
+// never left as plaintext after the first run. Two things matter here: the seed
+// must survive restarts (paired peers pinned to this device id), and a failure
+// to read it must be an error, never a silent new identity — silently switching
+// identity would break every pairing and look like an attacker. See SECURITY.md
+// for what DPAPI does and does not protect against.
+fn identity_secret(app: &tauri::AppHandle) -> ProtectedSecret {
+    ProtectedSecret::new(data_dir(app).join("identity.sealed"))
+}
+
+fn tls_secret(app: &tauri::AppHandle) -> ProtectedSecret {
+    ProtectedSecret::new(data_dir(app).join("tls_identity.sealed"))
+}
+
+fn parse_seed_json(raw: &[u8]) -> Result<(KeyPair, String), String> {
+    let v: serde_json::Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
+    let seed_hex = v["seed"].as_str().ok_or("identity: missing seed")?;
+    let bytes = hex::decode(seed_hex).map_err(|e| e.to_string())?;
+    if bytes.len() != 32 {
+        return Err("identity: bad seed length".into());
+    }
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(&bytes);
+    let keypair = KeyPair::from_seed(seed).map_err(|e| e.to_string())?;
+    Ok((keypair, v["name"].as_str().unwrap_or("Windows").to_string()))
+}
+
+fn load_or_create_keypair(app: &tauri::AppHandle) -> Result<(KeyPair, String), String> {
+    use zeroize::Zeroizing;
+    let store = identity_secret(app);
+    let legacy = data_dir(app).join("identity.json");
+
+    // Adopt a Phase 0 plaintext file, then remove it. A leftover file is a hard
+    // error: the point of this change is that no plaintext copy exists.
+    if let Some(raw) = store
+        .migrate_plaintext(&legacy)
+        .map_err(|e| format!("identity migration failed: {e}"))?
+    {
+        let parsed = parse_seed_json(&raw)?;
+        println!("identity: moved the plaintext seed into DPAPI storage");
+        return Ok(parsed);
+    }
+
+    if store.exists() {
+        let raw = store.load().map_err(|e| {
+            format!(
+                "identity could not be unlocked ({e}); refusing to create a new \
+                 device id, because existing pairings would silently break"
+            )
+        })?;
+        return parse_seed_json(&raw);
+    }
+
+    let id = Identity::generate("Windows");
+    let name = id.name.clone();
+    let keypair = id.keypair;
+    let seed_hex = hex::encode(keypair.seed());
+    let json = Zeroizing::new(
+        serde_json::json!({ "name": name, "seed": seed_hex })
+            .to_string()
+            .into_bytes(),
+    );
+    store
+        .store(&json)
+        .map_err(|e| format!("identity could not be protected ({e})"))?;
+    Ok((keypair, name))
+}
+
+/// The device's TLS CA + leaf, persisted through the same DPAPI path: the leaf
+/// private key is as sensitive as the identity seed.
+fn load_or_create_tls(app: &tauri::AppHandle) -> Result<TlsIdentity, String> {
+    use base64::Engine;
+    let store = tls_secret(app);
+    let dec = |s: &str| -> Result<Vec<u8>, String> {
+        base64::engine::general_purpose::STANDARD
+            .decode(s)
+            .map_err(|e| e.to_string())
+    };
+
+    // A Phase 0 run left the leaf *private key* in plaintext next to the seed.
+    // Adopt those exact bytes so the published pin does not change, then remove
+    // the file.
+    let legacy = data_dir(app).join("tls_identity.json");
+    let bytes = match store.migrate_plaintext(&legacy).map_err(|e| e.to_string())? {
+        Some(raw) => {
+            println!("tls identity: moved the plaintext leaf key into DPAPI storage");
+            raw
+        }
+        None if store.exists() => store
+            .load()
+            .map_err(|e| format!("tls identity could not be unlocked ({e})"))?,
+        None => {
+            let tls = TlsIdentity::generate().map_err(|e| e.to_string())?;
+            let enc = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+            let json = serde_json::json!({
+                "ca": enc(&tls.ca_der),
+                "leaf": enc(&tls.leaf_der),
+                "leaf_key": enc(&tls.leaf_key_pkcs8),
+            });
+            store
+                .store(json.to_string().as_bytes())
+                .map_err(|e| format!("tls identity could not be protected ({e})"))?;
+            return Ok(tls);
+        }
+    };
+
+    let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let field = |k: &str| -> Result<Vec<u8>, String> {
+        dec(v[k].as_str().ok_or(format!("tls identity: missing {k}"))?)
+    };
+    Ok(TlsIdentity {
+        ca_der: field("ca")?,
+        leaf_der: field("leaf")?,
+        leaf_key_pkcs8: field("leaf_key")?,
+    })
 }
 
 #[derive(Serialize)]
@@ -24,36 +149,10 @@ struct IdentityInfo {
 /// Load this device's persistent identity, creating it on first run.
 #[tauri::command]
 fn device_identity(app: tauri::AppHandle) -> Result<IdentityInfo, String> {
-    let keypath = data_dir(&app).join("identity.json");
-    let identity: Identity = if keypath.exists() {
-        let raw = std::fs::read_to_string(&keypath).map_err(|e| e.to_string())?;
-        let v: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-        let seed_hex = v["seed"].as_str().ok_or("missing seed")?;
-        let bytes = hex::decode(seed_hex).map_err(|e| e.to_string())?;
-        if bytes.len() != 32 {
-            return Err("bad seed length".into());
-        }
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(&bytes);
-        let keypair = KeyPair::from_seed(seed).map_err(|e| e.to_string())?;
-        let name = v["name"].as_str().unwrap_or("Windows").to_string();
-        Identity {
-            id: keypair.device_id(),
-            name,
-            keypair,
-        }
-    } else {
-        let id = Identity::generate("Windows");
-        let json = serde_json::json!({
-            "name": id.name,
-            "seed": hex::encode(id.keypair.seed()),
-        });
-        std::fs::write(&keypath, json.to_string()).map_err(|e| e.to_string())?;
-        id
-    };
+    let (keypair, name) = load_or_create_keypair(&app)?;
     Ok(IdentityInfo {
-        device_id: identity.id.as_str().to_string(),
-        name: identity.name,
+        device_id: keypair.device_id().as_str().to_string(),
+        name,
         platform: std::env::consts::OS.to_string(),
     })
 }
@@ -77,10 +176,16 @@ fn to_dto(d: DeviceRecord) -> DeviceDto {
     }
 }
 
+/// Kept from Phase 0 (store-backed). The rich, live state is on `device_states`.
 #[tauri::command]
 fn list_devices(app: tauri::AppHandle) -> Result<Vec<DeviceDto>, String> {
     let store = open_store(&app)?;
-    Ok(store.list_devices().map_err(|e| e.to_string())?.into_iter().map(to_dto).collect())
+    Ok(store
+        .list_devices()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(to_dto)
+        .collect())
 }
 
 #[derive(Serialize)]
@@ -98,8 +203,7 @@ async fn selftest_transfer() -> Result<SelfTest, String> {
     use tokio::io::duplex;
     use udb_net::tokio_rustls::{TlsAcceptor, TlsConnector};
     use udb_net::{
-        client_config, receive_file, send_file, server_config, server_name, sha256_hex,
-        TlsIdentity,
+        client_config, receive_file, send_file, server_config, server_name, sha256_hex, TlsIdentity,
     };
 
     let server_id = TlsIdentity::generate().map_err(|e| e.to_string())?;
@@ -109,10 +213,7 @@ async fn selftest_transfer() -> Result<SelfTest, String> {
     let (client_io, server_io) = duplex(64 * 1024);
     let acceptor = TlsAcceptor::from(server_cfg);
     let connector = TlsConnector::from(client_cfg);
-    let (srv, cli) = tokio::join!(
-        acceptor.accept(server_io),
-        connector.connect(server_name(), client_io)
-    );
+    let (srv, cli) = tokio::join!(acceptor.accept(server_io), connector.connect(server_name(), client_io));
     let (srv, cli) = (srv.map_err(|e| e.to_string())?, cli.map_err(|e| e.to_string())?);
     let mut client = udb_net::Session::new(cli);
     let mut server = udb_net::Session::new(srv);
@@ -123,10 +224,7 @@ async fn selftest_transfer() -> Result<SelfTest, String> {
     let dest = std::env::temp_dir().join("udb-selftest-recv.bin");
     let _ = std::fs::remove_file(&dest);
 
-    let (send_res, recv_res) = tokio::join!(
-        send_file(&mut client, 1, &tmp, 16 * 1024, 0),
-        receive_file(&mut server, &dest),
-    );
+    let (send_res, recv_res) = tokio::join!(send_file(&mut client, 1, &tmp, 16 * 1024, 0), receive_file(&mut server, &dest));
     send_res.map_err(|e| e.to_string())?;
     let received = recv_res.map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&tmp);
@@ -139,14 +237,237 @@ async fn selftest_transfer() -> Result<SelfTest, String> {
     })
 }
 
+// ---------- runtime-backed commands ----------
+
+/// The live runtime event, flattened into something the frontend can render.
+#[derive(Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum UiEvent {
+    Device { view: DeviceView },
+    Removed { device_id: String },
+    PairingRequest { peer: PeerDto },
+    AuthFailure { device_id: Option<String>, code: String },
+    PairingFailure {
+        session_id: String,
+        device_id: Option<String>,
+        phase: String,
+        message_type: String,
+        code: String,
+        category: &'static str,
+    },
+}
+
+#[derive(Clone, Serialize)]
+struct PeerDto {
+    device_id: String,
+    name: String,
+    platform: String,
+    capabilities: Vec<String>,
+    protocol_version: u16,
+}
+
+fn map_event(e: RuntimeEvent) -> UiEvent {
+    match e {
+        RuntimeEvent::DeviceChanged(view) => UiEvent::Device { view },
+        RuntimeEvent::DeviceRemoved { device_id } => UiEvent::Removed { device_id },
+        RuntimeEvent::PairingRequested { peer } => UiEvent::PairingRequest {
+            peer: PeerDto {
+                device_id: peer.device_id,
+                name: peer.name,
+                platform: match peer.platform {
+                    udb_proto::messages::Platform::Windows => "windows".into(),
+                    udb_proto::messages::Platform::Android => "android".into(),
+                },
+                capabilities: peer.capabilities,
+                protocol_version: peer.protocol_version,
+            },
+        },
+        RuntimeEvent::AuthFailure { device_id, code } => UiEvent::AuthFailure { device_id, code },
+        RuntimeEvent::PairingFailed {
+            session_id,
+            device_id,
+            phase,
+            message_type,
+            code,
+        } => UiEvent::PairingFailure {
+            session_id,
+            phase,
+            message_type,
+            category: udb_net::runtime::pairing_failure::category(&code),
+            device_id,
+            code,
+        },
+    }
+}
+
+#[derive(Default)]
+struct AppState {
+    endpoint: Mutex<Option<Arc<Endpoint>>>,
+}
+
+impl AppState {
+    fn require(&self) -> Result<Arc<Endpoint>, String> {
+        self.endpoint
+            .lock()
+            .map_err(|_| "state poisoned".to_string())?
+            .clone()
+            .ok_or_else(|| "runtime not started; call start_runtime first".to_string())
+    }
+}
+
+#[derive(Serialize)]
+struct RuntimeInfo {
+    identity: IdentityInfo,
+    host: String,
+    port: u16,
+    firewall_note: Option<String>,
+}
+
+/// Bring up mDNS advertise + browse, the accept loop and heartbeats, and forward
+/// runtime events to the frontend. Idempotent: a second call reuses the runtime.
+#[tauri::command]
+async fn start_runtime(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<RuntimeInfo, String> {
+    if let Some(ep) = state.endpoint.lock().map_err(|_| "poisoned")?.clone() {
+        return Ok(RuntimeInfo {
+            identity: IdentityInfo {
+                device_id: ep.self_device_id(),
+                name: "Windows".into(),
+                platform: std::env::consts::OS.into(),
+            },
+            host: ep.bound_addr().map(|a| a.ip().to_string()).unwrap_or_default(),
+            port: ep.bound_addr().map(|a| a.port()).unwrap_or(0),
+            firewall_note: ep.firewall_note(),
+        });
+    }
+
+    let (keypair, name) = load_or_create_keypair(&app)?;
+    let tls = load_or_create_tls(&app)?;
+    let store = Arc::new(Mutex::new(open_store(&app)?));
+    let ca_cert_der = tls.ca_der.clone();
+    let node = LocalNode {
+        name: name.clone(),
+        platform: udb_proto::messages::Platform::Windows,
+        keypair: Arc::new(keypair),
+        ca_cert_der,
+        capabilities: vec!["pairing".into(), "files".into()],
+        store,
+    };
+    let host = detect_primary_ipv4()
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let device_id = node.device_id();
+    let endpoint = Endpoint::new(node, tls, host.clone(), DEFAULT_PORT).map_err(|e| e.to_string())?;
+    endpoint.start().await.map_err(|e| e.to_string())?;
+
+    let mut rx = endpoint.subscribe();
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            let _ = handle.emit("udb-event", map_event(ev));
+        }
+    });
+
+    let info = RuntimeInfo {
+        identity: IdentityInfo {
+            device_id,
+            name,
+            platform: std::env::consts::OS.into(),
+        },
+        host,
+        port: DEFAULT_PORT,
+        firewall_note: endpoint.firewall_note(),
+    };
+    *state.endpoint.lock().map_err(|_| "poisoned")? = Some(endpoint);
+    Ok(info)
+}
+
+#[tauri::command]
+fn pairing_offer(state: tauri::State<'_, AppState>, ttl_secs: u64) -> Result<QrOffer, String> {
+    let ep = state.require()?;
+    ep.start_pairing_offer(ttl_secs).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cancel_pairing_offer(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    state.require()?.cancel_pairing_offer();
+    Ok(())
+}
+
+#[tauri::command]
+fn approve_pairing(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    state.require()?.approve_current_pairing().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn reject_pairing(state: tauri::State<'_, AppState>, reason: String) -> Result<(), String> {
+    state.require()?.reject_current_pairing(&reason).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn connect_device(state: tauri::State<'_, AppState>, device_id: String) -> Result<(), String> {
+    let ep = state.require()?;
+    ep.connect_to_paired(&device_id).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn disconnect_device(state: tauri::State<'_, AppState>, device_id: String) -> Result<(), String> {
+    state.require()?.disconnect(&device_id);
+    Ok(())
+}
+
+#[tauri::command]
+fn forget_device(state: tauri::State<'_, AppState>, device_id: String) -> Result<(), String> {
+    state.require()?.forget(&device_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn revoke_device(state: tauri::State<'_, AppState>, device_id: String) -> Result<(), String> {
+    state.require()?.revoke(&device_id).map_err(|e| e.to_string())
+}
+
+/// The authoritative device list. Every state is computed from real mDNS
+/// results, the store and live authenticated sessions.
+#[tauri::command]
+fn device_states(state: tauri::State<'_, AppState>) -> Result<Vec<DeviceView>, String> {
+    let ep = state.require()?;
+    Ok(ep.list_devices())
+}
+
+/// The QR text for an externally supplied offer (e.g. a scanned code), parsed
+/// and echoed back so the UI can show what a scan resolves to. Validated against
+/// this device's clock, so an expired scan is reported as the failure it is.
+#[tauri::command]
+fn inspect_qr(state: tauri::State<'_, AppState>, text: String) -> Result<String, String> {
+    let _ = state;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    udb_net::parse_qr_at(&text, now)
+        .map(|p| p.device_id)
+        .map_err(|e| e.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             device_identity,
             list_devices,
-            selftest_transfer
+            selftest_transfer,
+            start_runtime,
+            pairing_offer,
+            cancel_pairing_offer,
+            approve_pairing,
+            reject_pairing,
+            connect_device,
+            disconnect_device,
+            forget_device,
+            revoke_device,
+            device_states,
+            inspect_qr
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

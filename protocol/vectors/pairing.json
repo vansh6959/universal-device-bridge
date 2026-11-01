@@ -1,0 +1,22 @@
+{
+  "note": "Canonical pairing transcript vectors. transcript_hash follows crates/udb-proto/src/pairing.rs exactly: SHA-256 over PAIR_DOMAIN, then for each frame u8 role | u32 BE len | frame bytes, then 'CB' | u32 BE len | exporter, then 'IDA' | u8 len | initiator_pk, then 'IDB' | u8 len | responder_pk. binding_blob = SHA-256 over ID_BIND_DOMAIN | transcript | u8 len | own_pk | u8 len | peer_pk | 'SID' | u32 BE len | sid bytes.",
+  "role_initiator": 1,
+  "role_responder": 2,
+  "vectors": [
+    {
+      "name": "pairing-two-frames",
+      "sid": "c2lkLXRlc3Q",
+      "frames": [
+        { "role": 1, "frame_hex": "00000002016869" },
+        { "role": 2, "frame_hex": "000000010200" },
+        { "role": 1, "frame_hex": "0000000301616263" }
+      ],
+      "exporter_hex": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+      "initiator_pk_hex": "aa11bb22cc33dd44ee55ff60011a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c",
+      "responder_pk_hex": "0102030405060708090a0b0cc0d0e0f101112131415161718191a1b1c1d1e1f1",
+      "own_role": 1,
+      "transcript_sha256_hex": "5539cba67995123d1a054dd0653266096b0b9be950dc57af16d330d8558fc527",
+      "binding_sha256_hex": "8793a62a3b8964660f1de4f867b15c6faad08786acf9fe26c3c6ab918a1ff9e2"
+    }
+  ]
+}

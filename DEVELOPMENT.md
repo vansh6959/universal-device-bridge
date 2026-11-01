@@ -14,11 +14,25 @@
 - Android SDK: `cmdline-tools`, then
   `sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"`
 - Set `ANDROID_HOME` and `apps/android/local.properties` → `sdk.dir`.
+- Native pairing library (`crates/udb-ffi`) also needs the NDK and Rust targets:
+
+```bash
+sdkmanager "ndk;27.0.12077973"
+rustup target add aarch64-linux-android x86_64-linux-android
+cargo install cargo-ndk
+```
+
+  Rebuild both ABIs into `app/src/main/jniLibs` with `cargo ndk -o
+  apps/android/app/src/main/jniLibs -t arm64-v8a -t x86_64 build --release -p
+  udb-ffi` (the wrapper script in `apps/android` records the exact invocation).
+  The `.so` files are committed, so a normal Gradle build does not require Rust
+  or the NDK.
 
 ## Rust workspace
 
 ```bash
-cargo test --workspace          # proto + core + net (incl. TLS loopback)
+cargo test --workspace          # proto, core, net (real TCP+TLS pairing), pair,
+                                # udb-ffi contract, RFC 9383 vectors
 cargo clippy --workspace --all-targets
 ```
 

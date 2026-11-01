@@ -1,0 +1,99 @@
+{
+  "note": "Canonical QR pairing payload vectors. Format is fixed by PROTOCOL.md: udb:1:sid=<b64url 16B>&s=<b64url 32B>&a=<ipv4:port>&id=<64 lowercase hex>&pin=<64 lowercase hex sha256(CA DER)>&n=<percent-encoded name>&p=<windows|android>&e=<unix expiry secs>. Both crates/udb-net (parse_qr_at) and apps/android (PairQr.parse) must accept every valid entry and reject every invalid one.",
+  "valid": [
+    {
+      "name": "full-offer",
+      "text": "udb:1:sid=AQIDBAUGBwgJCgsMDQ4PEA&s=AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw&a=192.168.29.172:53120&id=abababababababababababababababababababababababababababababababab&pin=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd&n=Living%20Room%20PC&p=windows&e=1700000120",
+      "expect": {
+        "sid": "AQIDBAUGBwgJCgsMDQ4PEA",
+        "secret_b64": "AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw",
+        "host": "192.168.29.172",
+        "port": 53120,
+        "device_id": "abababababababababababababababababababababababababababababababab",
+        "pin_sha256": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "name": "Living Room PC",
+        "platform": "windows",
+        "expires_at": 1700000120
+      },
+      "now": 1700000000
+    },
+    {
+      "name": "minimal-required-fields",
+      "text": "udb:1:sid=AQIDBAUGBwgJCgsMDQ4PEA&s=AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw&a=10.0.0.5:1&id=abababababababababababababababababababababababababababababababab&pin=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd&e=1700000120",
+      "expect": {
+        "sid": "AQIDBAUGBwgJCgsMDQ4PEA",
+        "secret_b64": "AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw",
+        "host": "10.0.0.5",
+        "port": 1,
+        "device_id": "abababababababababababababababababababababababababababababababab",
+        "pin_sha256": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "expires_at": 1700000120
+      },
+      "now": 1700000000
+    }
+  ],
+  "invalid": [
+    {
+      "name": "not-a-udb-code",
+      "text": "hello world"
+    },
+    {
+      "name": "wrong-version",
+      "text": "udb:2:sid=AQIDBAUGBwgJCgsMDQ4PEA&s=AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw&a=1.2.3.4:1&id=abababababababababababababababababababababababababababababababab&pin=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd&e=1700000120"
+    },
+    {
+      "name": "short-secret",
+      "text": "udb:1:sid=AQIDBAUGBwgJCgsMDQ4PEA&s=AwoRGB8mLTQ7QklQV15l&a=1.2.3.4:53120&id=abababababababababababababababababababababababababababababababab&pin=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd&e=1700000120"
+    },
+    {
+      "name": "short-sid",
+      "text": "udb:1:sid=AAAA&s=AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw&a=1.2.3.4:53120&id=abababababababababababababababababababababababababababababababab&pin=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd&e=1700000120"
+    },
+    {
+      "name": "uppercase-device-id",
+      "text": "udb:1:sid=AQIDBAUGBwgJCgsMDQ4PEA&s=AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw&a=1.2.3.4:53120&id=ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB&pin=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd&e=1700000120"
+    },
+    {
+      "name": "short-device-id",
+      "text": "udb:1:sid=AQIDBAUGBwgJCgsMDQ4PEA&s=AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw&a=1.2.3.4:53120&id=deadbeef&pin=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd&e=1700000120"
+    },
+    {
+      "name": "zero-port",
+      "text": "udb:1:sid=AQIDBAUGBwgJCgsMDQ4PEA&s=AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw&a=1.2.3.4:0&id=abababababababababababababababababababababababababababababababab&pin=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd&e=1700000120"
+    },
+    {
+      "name": "port-out-of-range",
+      "text": "udb:1:sid=AQIDBAUGBwgJCgsMDQ4PEA&s=AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw&a=1.2.3.4:70000&id=abababababababababababababababababababababababababababababababab&pin=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd&e=1700000120"
+    },
+    {
+      "name": "host-not-ipv4",
+      "text": "udb:1:sid=AQIDBAUGBwgJCgsMDQ4PEA&s=AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw&a=example.com:53120&id=abababababababababababababababababababababababababababababababab&pin=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd&e=1700000120"
+    },
+    {
+      "name": "expired",
+      "text": "udb:1:sid=AQIDBAUGBwgJCgsMDQ4PEA&s=AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw&a=1.2.3.4:53120&id=abababababababababababababababababababababababababababababababab&pin=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd&e=1699999000",
+      "now": 1700000000
+    },
+    {
+      "name": "implausibly-far-expiry",
+      "text": "udb:1:sid=AQIDBAUGBwgJCgsMDQ4PEA&s=AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw&a=1.2.3.4:53120&id=abababababababababababababababababababababababababababababababab&pin=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd&e=1800000000",
+      "now": 1700000000
+    },
+    {
+      "name": "missing-secret",
+      "text": "udb:1:sid=AQIDBAUGBwgJCgsMDQ4PEA&a=1.2.3.4:53120&id=abababababababababababababababababababababababababababababababab&pin=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd&e=1700000120"
+    },
+    {
+      "name": "unknown-field",
+      "text": "udb:1:sid=AQIDBAUGBwgJCgsMDQ4PEA&s=AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw&a=1.2.3.4:53120&id=abababababababababababababababababababababababababababababababab&pin=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd&e=1700000120&x=1"
+    },
+    {
+      "name": "duplicate-field",
+      "text": "udb:1:sid=AQIDBAUGBwgJCgsMDQ4PEA&sid=AQIDBAUGBwgJCgsMDQ4PEA&s=AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw&a=1.2.3.4:53120&id=abababababababababababababababababababababababababababababababab&pin=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd&e=1700000120"
+    },
+    {
+      "name": "bad-platform",
+      "text": "udb:1:sid=AQIDBAUGBwgJCgsMDQ4PEA&s=AwoRGB8mLTQ7QklQV15lbHN6gYiPlp2kq7K5wMfO1dw&a=1.2.3.4:53120&id=abababababababababababababababababababababababababababababababab&pin=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd&p=ios&e=1700000120"
+    }
+  ]
+}

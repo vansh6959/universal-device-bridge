@@ -4,8 +4,21 @@ import java.nio.ByteBuffer
 import java.security.MessageDigest
 
 /**
- * Kotlin mirror of the UDB v1 framing and data-chunk format. Must stay in sync
- * with crates/udb-proto and protocol/vectors.
+ * Kotlin mirror of the UDB v1 wire protocol: framing, control envelopes and the
+ * canonical pairing transcript. Must stay byte-for-byte in sync with
+ * crates/udb-proto and the shared vectors under protocol/vectors.
+ *
+ * JSON strategy (deliberate, dependency-free): the app has minSdk 24 and no JSON
+ * library, and Rust serialises an [Envelope] as a *struct* (field order fixed:
+ * `v, type, id, ts, payload`) while every nested object's keys are emitted in
+ * **sorted** order because `serde_json` here has no `preserve_order` feature and
+ * therefore backs `Value::Object` with a `BTreeMap`. Neither Gson nor
+ * kotlinx-serialization guarantees that exact ordering, so rather than add a
+ * dependency and hope the bytes line up, we ship a tiny deterministic writer and
+ * reader ([Json]) that reproduces serde_json's layout precisely: envelope fields
+ * in declaration order, object members key-sorted by UTF-8 bytes, compact output
+ * (no insignificant whitespace) and serde's exact string-escape set. Byte equality
+ * is then *proven* by golden tests against Rust-emitted literals, not assumed.
  */
 object Protocol {
     const val KIND_CONTROL = 0x01
@@ -13,14 +26,88 @@ object Protocol {
     const val MAX_CONTROL = 1 shl 20
     const val MAX_DATA = 8 shl 20
 
+    /** Wire protocol version carried in every envelope (crates/udb-proto PROTOCOL_VERSION). */
+    const val PROTOCOL_VERSION = 1
+
+    // ---- MessageType (snake_case, mirrors crates/udb-proto/src/envelope.rs) ----
+    const val TYPE_HELLO = "hello"
+    const val TYPE_HELLO_OK = "hello_ok"
+    const val TYPE_CAPABILITIES = "capabilities"
+    const val TYPE_DEVICE_INFO = "device_info"
+    const val TYPE_PAIR_START = "pair_start"
+    const val TYPE_PAIR_COMMIT = "pair_commit"
+    const val TYPE_DISCOVER_META = "discover_meta"
+    const val TYPE_PAIR_BEGIN = "pair_begin"
+    const val TYPE_PAIR_CHALLENGE = "pair_challenge"
+    const val TYPE_PAIR_RESPONSE = "pair_response"
+    const val TYPE_PAIR_CONFIRM = "pair_confirm"
+    const val TYPE_PAIR_APPROVE = "pair_approve"
+    const val TYPE_PAIR_REJECT = "pair_reject"
+    const val TYPE_IDENTITY_OFFER = "identity_offer"
+    const val TYPE_IDENTITY_AUTH = "identity_auth"
+    const val TYPE_SESSION_OPEN = "session_open"
+    const val TYPE_SESSION_READY = "session_ready"
+    const val TYPE_DISCONNECT = "disconnect"
+    const val TYPE_AUTH_FAILURE = "auth_failure"
+    const val TYPE_CLIPBOARD_SET = "clipboard_set"
+    const val TYPE_CLIPBOARD_GET = "clipboard_get"
+    const val TYPE_NOTIFY_PUSH = "notify_push"
+    const val TYPE_NOTIFY_ACTION = "notify_action"
+    const val TYPE_MEDIA_COMMAND = "media_command"
+    const val TYPE_MEDIA_STATE = "media_state"
+    const val TYPE_FS_LIST = "fs_list"
+    const val TYPE_FS_GET = "fs_get"
+    const val TYPE_TRANSFER_BEGIN = "transfer_begin"
+    const val TYPE_TRANSFER_COMPLETE = "transfer_complete"
+    const val TYPE_TRANSFER_RESUME = "transfer_resume"
+    const val TYPE_TRANSFER_CANCEL = "transfer_cancel"
+    const val TYPE_ACK = "ack"
+    const val TYPE_ERROR = "error"
+    const val TYPE_PING = "ping"
+    const val TYPE_PONG = "pong"
+
+    /**
+     * Forward-compatible marker for a `type` the receiver does not understand.
+     * Rust mirrors this with `#[serde(other)] Unknown` (see envelope.rs): an
+     * unknown type must decode to this, never throw and never drop the session.
+     */
+    const val TYPE_UNKNOWN = "unknown"
+
+    /** Every type Rust can emit on the wire; anything else decodes as [TYPE_UNKNOWN]. */
+    val KNOWN_TYPES: Set<String> = setOf(
+        TYPE_HELLO, TYPE_HELLO_OK, TYPE_CAPABILITIES, TYPE_DEVICE_INFO,
+        TYPE_PAIR_START, TYPE_PAIR_COMMIT, TYPE_DISCOVER_META, TYPE_PAIR_BEGIN,
+        TYPE_PAIR_CHALLENGE, TYPE_PAIR_RESPONSE, TYPE_PAIR_CONFIRM, TYPE_PAIR_APPROVE,
+        TYPE_PAIR_REJECT, TYPE_IDENTITY_OFFER, TYPE_IDENTITY_AUTH, TYPE_SESSION_OPEN,
+        TYPE_SESSION_READY, TYPE_DISCONNECT, TYPE_AUTH_FAILURE, TYPE_CLIPBOARD_SET,
+        TYPE_CLIPBOARD_GET, TYPE_NOTIFY_PUSH, TYPE_NOTIFY_ACTION, TYPE_MEDIA_COMMAND,
+        TYPE_MEDIA_STATE, TYPE_FS_LIST, TYPE_FS_GET, TYPE_TRANSFER_BEGIN,
+        TYPE_TRANSFER_COMPLETE, TYPE_TRANSFER_RESUME, TYPE_TRANSFER_CANCEL,
+        TYPE_ACK, TYPE_ERROR, TYPE_PING, TYPE_PONG,
+    )
+
+    /** Raised for malformed or oversized input; the mirror of Rust's `ProtoError`. */
+    class ProtocolException(message: String) : Exception(message)
+
     fun sha256(b: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(b)
 
     fun hex(b: ByteArray): String = b.joinToString("") { "%02x".format(it) }
 
+    fun unhex(s: String): ByteArray {
+        require(s.length % 2 == 0) { "odd hex length" }
+        return ByteArray(s.length / 2) { i ->
+            ((Character.digit(s[i * 2], 16) shl 4) + Character.digit(s[i * 2 + 1], 16)).toByte()
+        }
+    }
+
+    private fun limitFor(kind: Int): Int =
+        if (kind == KIND_CONTROL) MAX_CONTROL else MAX_DATA
+
     /** u32 payload_len (big endian) | u8 kind | payload */
     fun encodeFrame(kind: Int, payload: ByteArray): ByteArray {
-        val limit = if (kind == KIND_CONTROL) MAX_CONTROL else MAX_DATA
-        require(payload.size <= limit) { "frame too large" }
+        require(kind == KIND_CONTROL || kind == KIND_DATA) { "unknown frame kind 0x%02x".format(kind) }
+        val limit = limitFor(kind)
+        require(payload.size <= limit) { "frame payload ${payload.size} exceeds limit $limit" }
         val len = payload.size
         val header = byteArrayOf(
             (len ushr 24).toByte(),
@@ -31,6 +118,229 @@ object Protocol {
         )
         return header + payload
     }
+
+    /** A decoded frame: [kind] is [KIND_CONTROL] or [KIND_DATA]. */
+    data class Frame(val kind: Int, val payload: ByteArray)
+
+    /**
+     * Incremental frame parser mirroring `FrameDecoder` in crates/udb-proto.
+     * Feed arbitrary slices, pull whole frames. Rejects an unknown kind or a
+     * declared length above the per-kind limit rather than buffering it.
+     */
+    class FrameDecoder {
+        private var buf = ByteArray(8192)
+        private var size = 0
+
+        fun feed(data: ByteArray) {
+            if (size + data.size > buf.size) {
+                var cap = buf.size
+                while (cap < size + data.size) cap *= 2
+                buf = buf.copyOf(cap)
+            }
+            System.arraycopy(data, 0, buf, size, data.size)
+            size += data.size
+        }
+
+        /** Next complete frame, or null if more bytes are required. */
+        fun nextFrame(): Frame? {
+            if (size < 5) return null
+            val len = ((buf[0].toInt() and 0xFF) shl 24) or
+                ((buf[1].toInt() and 0xFF) shl 16) or
+                ((buf[2].toInt() and 0xFF) shl 8) or
+                (buf[3].toInt() and 0xFF)
+            val kind = buf[4].toInt() and 0xFF
+            if (kind != KIND_CONTROL && kind != KIND_DATA) {
+                throw ProtocolException("unknown frame kind 0x%02x".format(kind))
+            }
+            val limit = limitFor(kind)
+            if (len > limit) {
+                throw ProtocolException("frame payload $len exceeds limit $limit")
+            }
+            if (size < 5 + len) return null
+            val payload = buf.copyOfRange(5, 5 + len)
+            val rest = size - (5 + len)
+            System.arraycopy(buf, 5 + len, buf, 0, rest)
+            size = rest
+            return Frame(kind, payload)
+        }
+    }
+
+    /** Decode exactly one complete frame; throws on trailing/insufficient bytes. */
+    fun decodeFrame(bytes: ByteArray): Frame {
+        val d = FrameDecoder()
+        d.feed(bytes)
+        val f = d.nextFrame() ?: throw ProtocolException("incomplete frame")
+        if (d.nextFrame() != null) throw ProtocolException("unexpected trailing frame")
+        return f
+    }
+
+    // ---------------------------------------------------------------------
+    // Envelope (control JSON): v | type | id | ts | payload
+    // ---------------------------------------------------------------------
+
+    /**
+     * The shared control envelope. [type] holds the raw wire string (so an
+     * unknown value round-trips), while [normalizedType] maps it to a known
+     * name or the [TYPE_UNKNOWN] marker. [payload] is an opaque JSON tree kept in
+     * serde_json's canonical sorted-key form.
+     */
+    data class Envelope(
+        val v: Int,
+        val type: String,
+        val id: String,
+        val ts: Long,
+        val payload: JsonValue = JsonValue.JsonNull,
+    ) {
+        /** Forward-compatible type view: known value or [TYPE_UNKNOWN]. */
+        fun normalizedType(): String = if (type in KNOWN_TYPES) type else TYPE_UNKNOWN
+
+        /** Compact JSON identical to serde_json's serialization of this struct. */
+        fun toJson(): String {
+            val sb = StringBuilder()
+            sb.append('{')
+            sb.append("\"v\":").append(v.toString())
+            sb.append(",\"type\":"); Json.writeString(type, sb)
+            sb.append(",\"id\":"); Json.writeString(id, sb)
+            sb.append(",\"ts\":").append(ts.toString())
+            sb.append(",\"payload\":"); Json.write(payload, sb)
+            sb.append('}')
+            return sb.toString()
+        }
+
+        /** Envelope JSON as UTF-8 bytes (the control-frame payload). */
+        fun payloadBytes(): ByteArray = toJson().toByteArray(Charsets.UTF_8)
+
+        /** `u32 len | 0x01 | json` — the same bytes Rust's encode_bytes() yields. */
+        fun encodeBytes(): ByteArray = encodeFrame(KIND_CONTROL, payloadBytes())
+
+        companion object {
+            /** Parse an envelope from its JSON text; unknown types never throw. */
+            fun fromJson(text: String): Envelope {
+                val value = Json.parse(text)
+                if (value !is JsonValue.Obj) throw ProtocolException("envelope is not an object")
+                val members = value.members
+                val v = (members["v"] as? JsonValue.Num)?.literal?.toLongOrNull()
+                    ?: throw ProtocolException("envelope missing/invalid v")
+                val type = (members["type"] as? JsonValue.Str)?.value
+                    ?: throw ProtocolException("envelope missing/invalid type")
+                val id = (members["id"] as? JsonValue.Str)?.value
+                    ?: throw ProtocolException("envelope missing/invalid id")
+                val ts = (members["ts"] as? JsonValue.Num)?.literal?.toLongOrNull()
+                    ?: throw ProtocolException("envelope missing/invalid ts")
+                val payload = members["payload"] ?: JsonValue.JsonNull
+                return Envelope(v.toInt(), type, id, ts, payload)
+            }
+
+            /** Decode from a control frame's JSON bytes. */
+            fun fromFramePayload(json: ByteArray): Envelope =
+                fromJson(json.toString(Charsets.UTF_8))
+
+            /** Decode a single complete control frame (header + JSON). */
+            fun decodeBytes(bytes: ByteArray): Envelope {
+                val frame = decodeFrame(bytes)
+                if (frame.kind != KIND_CONTROL) throw ProtocolException("not a control frame")
+                return fromFramePayload(frame.payload)
+            }
+        }
+    }
+
+    /** Public JSON entry points used by the JVM parity tests to read shared vectors. */
+    fun parseJson(text: String): JsonValue = Json.parse(text)
+
+    fun writeJson(value: JsonValue): String {
+        val sb = StringBuilder()
+        Json.write(value, sb)
+        return sb.toString()
+    }
+
+    // ---------------------------------------------------------------------
+    // Canonical pairing transcript + identity-binding blob
+    // (crates/udb-proto/src/pairing.rs)
+    // ---------------------------------------------------------------------
+
+    /** Domain separator prefixing the pairing transcript hash (12 bytes). */
+    val PAIR_DOMAIN: ByteArray = "UDB/PAIR/v1\u0000".toByteArray(Charsets.UTF_8)
+
+    /** Domain separator prefixing the identity-binding blob (15 bytes). */
+    val ID_BIND_DOMAIN: ByteArray = "UDB/ID-BIND/v1\u0000".toByteArray(Charsets.UTF_8)
+
+    enum class PairRole(val tag: Int) {
+        Initiator(0x01),
+        Responder(0x02),
+        ;
+
+        companion object {
+            fun fromTag(v: Int): PairRole? = values().firstOrNull { it.tag == v }
+        }
+    }
+
+    /**
+     * Accumulates the exact framed bytes exchanged during pairing, in wire order,
+     * then hashes them with the TLS channel-binding exporter and both identity
+     * public keys. Byte-for-byte identical to Rust's `Transcript`.
+     */
+    class Transcript {
+        private val parts = ArrayList<Pair<Int, ByteArray>>()
+
+        fun pushFrame(role: PairRole, frame: ByteArray) {
+            parts.add(role.tag to frame)
+        }
+
+        fun hash(exporter: ByteArray, initiatorPk: ByteArray, responderPk: ByteArray): ByteArray {
+            val body = ArrayList<Byte>()
+            for (b in PAIR_DOMAIN) body.add(b)
+            for ((tag, frame) in parts) {
+                body.add(tag.toByte())
+                pushU32(body, frame.size)
+                for (b in frame) body.add(b)
+            }
+            for (b in "CB".toByteArray(Charsets.UTF_8)) body.add(b)
+            pushU32(body, exporter.size)
+            for (b in exporter) body.add(b)
+            for (b in "IDA".toByteArray(Charsets.UTF_8)) body.add(b)
+            body.add(initiatorPk.size.toByte())
+            for (b in initiatorPk) body.add(b)
+            for (b in "IDB".toByteArray(Charsets.UTF_8)) body.add(b)
+            body.add(responderPk.size.toByte())
+            for (b in responderPk) body.add(b)
+            val arr = ByteArray(body.size) { body[it] }
+            return sha256(arr)
+        }
+    }
+
+    /**
+     * The blob each device signs with its Ed25519 identity key. Ties the
+     * signature to this transcript, both identities and the one-time pairing
+     * session so it cannot be replayed elsewhere. Identical to Rust's
+     * `binding_blob`.
+     */
+    fun bindingBlob(transcript: ByteArray, ownPk: ByteArray, peerPk: ByteArray, sid: String): ByteArray {
+        val md = MessageDigest.getInstance("SHA-256")
+        md.update(ID_BIND_DOMAIN)
+        md.update(transcript)
+        md.update(byteArrayOf(ownPk.size.toByte()))
+        md.update(ownPk)
+        md.update(byteArrayOf(peerPk.size.toByte()))
+        md.update(peerPk)
+        md.update("SID".toByteArray(Charsets.UTF_8))
+        md.update(encodeU32(sid.toByteArray(Charsets.UTF_8).size))
+        md.update(sid.toByteArray(Charsets.UTF_8))
+        return md.digest()
+    }
+
+    private fun encodeU32(v: Int): ByteArray =
+        byteArrayOf((v ushr 24).toByte(), (v ushr 16).toByte(), (v ushr 8).toByte(), v.toByte())
+
+    private fun pushU32(out: ArrayList<Byte>, v: Int) {
+        out.add((v ushr 24).toByte())
+        out.add((v ushr 16).toByte())
+        out.add((v ushr 8).toByte())
+        out.add(v.toByte())
+    }
+
+    // ---------------------------------------------------------------------
+    // Data chunks (unchanged behaviour)
+    // ---------------------------------------------------------------------
 
     data class Chunk(
         val streamId: Long,
@@ -68,5 +378,228 @@ object Protocol {
         val data = ByteArray(buf.remaining())
         buf.get(data)
         return Chunk(streamId, seq, offset, final, sha, data)
+    }
+
+    // ---------------------------------------------------------------------
+    // Minimal deterministic JSON model + serde_json-compatible writer/reader.
+    // ---------------------------------------------------------------------
+
+    sealed class JsonValue {
+        object JsonNull : JsonValue()
+        data class Bool(val value: Boolean) : JsonValue()
+        /** Number stored as its canonical literal token for exact round-trips. */
+        data class Num(val literal: String) : JsonValue()
+        data class Str(val value: String) : JsonValue()
+        data class Arr(val items: List<JsonValue>) : JsonValue()
+        /** Members order is irrelevant on write: [Json.write] always sorts keys. */
+        data class Obj(val members: Map<String, JsonValue>) : JsonValue()
+
+        companion object {
+            fun of(v: Int): JsonValue = Num(v.toString())
+            fun of(v: Long): JsonValue = Num(v.toString())
+            fun of(v: String): JsonValue = Str(v)
+        }
+    }
+
+    /**
+     * Hand-written serializer/parser that reproduces serde_json's compact layout:
+     * object members emitted in sorted (UTF-8 byte) order, integers as bare
+     * tokens, and the serde string-escape set (control chars, `"` and `\`; no
+     * forward-slash or non-ASCII escaping).
+     */
+    private object Json {
+        private const val HEX = "0123456789abcdef"
+
+        fun write(v: JsonValue, out: StringBuilder) {
+            when (v) {
+                is JsonValue.JsonNull -> out.append("null")
+                is JsonValue.Bool -> out.append(if (v.value) "true" else "false")
+                is JsonValue.Num -> out.append(v.literal)
+                is JsonValue.Str -> writeString(v.value, out)
+                is JsonValue.Arr -> {
+                    out.append('[')
+                    v.items.forEachIndexed { i, item ->
+                        if (i > 0) out.append(',')
+                        write(item, out)
+                    }
+                    out.append(']')
+                }
+                is JsonValue.Obj -> {
+                    out.append('{')
+                    // serde_json (no preserve_order) sorts object keys by UTF-8 bytes.
+                    val keys = v.members.keys.sortedWith(KEY_ORDER)
+                    keys.forEachIndexed { i, key ->
+                        if (i > 0) out.append(',')
+                        writeString(key, out)
+                        out.append(':')
+                        write(v.members[key]!!, out)
+                    }
+                    out.append('}')
+                }
+            }
+        }
+
+        private val KEY_ORDER = Comparator<String> { a, b ->
+            val ba = a.toByteArray(Charsets.UTF_8)
+            val bb = b.toByteArray(Charsets.UTF_8)
+            val n = minOf(ba.size, bb.size)
+            for (k in 0 until n) {
+                val d = (ba[k].toInt() and 0xFF) - (bb[k].toInt() and 0xFF)
+                if (d != 0) return@Comparator d
+            }
+            ba.size - bb.size
+        }
+
+        fun writeString(s: String, out: StringBuilder) {
+            out.append('"')
+            for (ch in s) {
+                when (ch) {
+                    '"' -> out.append("\\\"")
+                    '\\' -> out.append("\\\\")
+                    '\b' -> out.append("\\b")
+                    '\n' -> out.append("\\n")
+                    '\r' -> out.append("\\r")
+                    '\t' -> out.append("\\t")
+                    '\u000C' -> out.append("\\f")
+                    else -> {
+                        val c = ch.code
+                        if (c < 0x20) {
+                            out.append("\\u00")
+                            out.append(HEX[(c shr 4) and 0xF])
+                            out.append(HEX[c and 0xF])
+                        } else {
+                            out.append(ch)
+                        }
+                    }
+                }
+            }
+            out.append('"')
+        }
+
+        fun parse(text: String): JsonValue {
+            val p = Parser(text)
+            p.skipWs()
+            val v = p.parseValue()
+            p.skipWs()
+            if (!p.eof()) throw ProtocolException("trailing JSON content")
+            return v
+        }
+        private class Parser(private val s: String) {
+            private var i = 0
+
+            fun eof(): Boolean = i >= s.length
+            private fun cur(): Char = s[i]
+
+            fun skipWs() {
+                while (i < s.length) {
+                    val c = s[i]
+                    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') i++ else break
+                }
+            }
+
+            fun parseValue(): JsonValue {
+                if (eof()) throw ProtocolException("unexpected end of JSON")
+                return when (val c = cur()) {
+                    '{' -> parseObject()
+                    '[' -> parseArray()
+                    '"' -> JsonValue.Str(parseString())
+                    't' -> expect("true").let { JsonValue.Bool(true) }
+                    'f' -> expect("false").let { JsonValue.Bool(false) }
+                    'n' -> expect("null").let { JsonValue.JsonNull }
+                    else -> if (c == '-' || c.isDigit()) parseNumber()
+                    else throw ProtocolException("invalid JSON token '$c'")
+                }
+            }
+
+            private fun expect(lit: String) {
+                if (!s.startsWith(lit, i)) throw ProtocolException("invalid JSON literal")
+                i += lit.length
+            }
+
+            private fun parseObject(): JsonValue.Obj {
+                expect("{")
+                val members = LinkedHashMap<String, JsonValue>()
+                skipWs()
+                if (!eof() && cur() == '}') { i++; return JsonValue.Obj(members) }
+                while (true) {
+                    skipWs()
+                    val key = parseString()
+                    skipWs()
+                    if (eof() || cur() != ':') throw ProtocolException("expected ':'")
+                    i++
+                    skipWs()
+                    members[key] = parseValue()
+                    skipWs()
+                    if (eof()) throw ProtocolException("unterminated object")
+                    when (cur()) {
+                        ',' -> { i++; continue }
+                        '}' -> { i++; return JsonValue.Obj(members) }
+                        else -> throw ProtocolException("expected ',' or '}'")
+                    }
+                }
+            }
+
+            private fun parseArray(): JsonValue.Arr {
+                expect("[")
+                val items = ArrayList<JsonValue>()
+                skipWs()
+                if (!eof() && cur() == ']') { i++; return JsonValue.Arr(items) }
+                while (true) {
+                    skipWs()
+                    items.add(parseValue())
+                    skipWs()
+                    if (eof()) throw ProtocolException("unterminated array")
+                    when (cur()) {
+                        ',' -> { i++; continue }
+                        ']' -> { i++; return JsonValue.Arr(items) }
+                        else -> throw ProtocolException("expected ',' or ']'")
+                    }
+                }
+            }
+
+            private fun parseNumber(): JsonValue.Num {
+                val start = i
+                if (!eof() && cur() == '-') i++
+                while (!eof() && (cur().isDigit() || cur() == '.' || cur() == 'e' ||
+                        cur() == 'E' || cur() == '+' || cur() == '-')) i++
+                val token = s.substring(start, i)
+                if (token.isEmpty() || token == "-") throw ProtocolException("invalid number")
+                return JsonValue.Num(token)
+            }
+
+            private fun parseString(): String {
+                if (eof() || cur() != '"') throw ProtocolException("expected '\"'")
+                i++
+                val sb = StringBuilder()
+                while (true) {
+                    if (eof()) throw ProtocolException("unterminated string")
+                    val c = cur()
+                    i++
+                    when {
+                        c == '"' -> return sb.toString()
+                        c != '\\' -> sb.append(c)
+                        eof() -> throw ProtocolException("bad escape")
+                        else -> {
+                            val e = cur(); i++
+                            when (e) {
+                                '"' -> sb.append('"')
+                                '\\' -> sb.append('\\')
+                                '/' -> sb.append('/')
+                                'b' -> sb.append('\b')
+                                'n' -> sb.append('\n')
+                                'r' -> sb.append('\r')
+                                't' -> sb.append('\t')
+                                'f' -> sb.append('\u000C')
+                                'u' -> {
+                                    val hex = s.substring(i, i + 4); i += 4
+                                    sb.append(hex.toInt(16).toChar())
+                                }
+                                else -> throw ProtocolException("unknown escape '\\$e'")
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

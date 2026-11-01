@@ -6,18 +6,64 @@
 - The device ID is the hex of the Ed25519 public key.
 
 ## Pairing
-- Out-of-band QR carries `{ device_id, ca_cert, host, port, one_time_token }`.
-- The token is proven with a PAKE (SPAKE2+) in Phase 1 so the first handshake is
-  authenticated even before the pin is trusted. Until then, treat pairing as
-  trusted-network only.
+- Out-of-band QR carries only bootstrap material: a one-time 256-bit secret, a
+  session id, an endpoint hint, the device id and the SHA-256 of the offered CA.
+  No private key material is in the QR (PROTOCOL.md fixes the format).
+- The secret is proven with **SPAKE2+** (RFC 9383, P-256/SHA-256 suite), so the
+  channel is authenticated before any pin is trusted. Roles are protocol-correct:
+  the device that showed the QR is the verifier and holds only `(w0, L)`; the
+  scanner is the prover.
+- Both users must approve, and the approvals are frames inside the frozen
+  SPAKE2+ context — consent is cryptographically bound, not merely displayed
+  (ADR 7).
+- The offer is single-use, expires after 120 s, and failed attempts are rate
+  limited per source address. The secret is zeroized on drop and redacted from
+  `Debug`, so it cannot reach a log.
+- The pairing handshake itself does **not** validate the server certificate; the
+  TLS exporter transcript is folded into the SPAKE2+ context instead, so a
+  substituted certificate or pin breaks key confirmation (ADR 6).
+
+## Cryptographic dependency, stated honestly
+- No publicly audited SPAKE2+ implementation exists, and there is no vetted
+  JVM/Kotlin one at all. We pin `pakery-spake2plus =0.6.2` exactly, re-run the
+  RFC 9383 Appendix C.1 vectors in this repo's own suite, and add negative tests.
+  It is **not audited**; its author is unaffiliated and its adoption is small
+  (ADR 5). Treat that as an accepted, documented risk, not as a solved problem.
+- Android runs the same Rust pairing code through a native `libudb_ffi.so`, so
+  the two platforms cannot disagree about the PAKE. This adds build output to the
+  APK, which is a supply-chain surface to keep in mind when releasing.
 
 ## Transport
-- TLS 1.3 (rustls / Conscrypt). The client trusts **only** paired CA
-  certificates, so an un-paired device fails the handshake — enforced and tested
-  (`wrong_pin_fails_handshake`).
-- Application-layer mutual auth binds the TLS channel to the Ed25519 identity by
-  signing the session transcript (nonces + peer cert), preventing a
-  pin-for-identity mixup.
+- TLS 1.3 (rustls / platform TLS). A paired client trusts **only** stored paired
+  CA certificates, so an un-paired device fails the handshake — enforced and
+  tested (`wrong_pin_fails_handshake`, `paired_devices_reconnect_over_pinned_tls`,
+  `an_unpaired_device_cannot_open_a_session`, `revoked_device_can_no_longer_reconnect`).
+- Application-layer identity binding signs the session transcript (both nonces +
+  channel binding + both keys), so a valid pin cannot be traded for a different
+  device's identity.
+- `Connected` requires all of: live socket, pinned TLS verified, identity
+  signature verified, heartbeat answered within 20 s.
+
+## Discovery
+- mDNS/NSD is never a trust signal. TXT data is validated and bounded, an entry
+  becomes `Available` only after a real TCP probe, and nothing discovered is
+  auto-paired or written to the store (ADR 8).
+
+## Storage
+- SQLite schema version 2 stores device id, public key, pin (CA DER) and hash,
+  trust status, first-paired / last-seen / last-connected, protocol version and
+  non-secret pairing provenance. There is deliberately **no** column that could
+  hold a pairing secret, password, token or private key, and a test asserts the
+  schema contains none of those names.
+- Unpairing removes the pin, so the device can no longer complete a TLS
+  handshake; revoking keeps history but drops every credential.
+- Migrations are versioned and run in transactions, and upgrading a Phase 0
+  database is covered by a test.
+- The desktop identity seed is stored in the OS-protected app data directory
+  (Phase 0 behaviour). It is a private key at rest in a user-readable file and is
+  the known weak point for production hardening in Phase 8; it should move to a
+  platform keystore/secure storage.
+- No telemetry, no mandatory cloud, no third-party transfer API.
 
 ## Data integrity
 - Every file chunk carries its own SHA-256; the receiver verifies each chunk and
@@ -35,7 +81,3 @@
   explicit per-device, per-capability grant stored locally and revocable.
 - Android notification access and media control use only the OS-sanctioned
   APIs and permissions; nothing is captured without the user granting it.
-
-## Storage
-- SQLite DB and the identity key live in the OS-protected app data directory.
-- No telemetry, no mandatory cloud, no third-party transfer API.

@@ -1,0 +1,645 @@
+//! Endpoint integration tests. These drive the real runtime glue on this
+//! machine: real mDNS advertise + browse, real TCP + TLS, the production
+//! `PairEngine` over both roles, and real heartbeat-backed session state.
+//!
+//! Discovery is genuinely exercised via the `mdns_sd` stack. On Windows the
+//! browser and the advertiser are separate daemons in the same process, and the
+//! advertisement is registered with `enable_addr_auto` so it carries this host's
+//! interface addresses; without addresses a peer cannot resolve it (the reason
+//! the endpoint registers directly instead of via `Discovery::advertise`).
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tokio::time::sleep;
+use udb_core::identity::KeyPair;
+use udb_core::store::Store;
+use udb_net::{
+    parse_qr_at, percent_decode, percent_encode, DeviceState, Endpoint, LocalNode, RuntimeEvent,
+    TlsIdentity, HEARTBEAT_INTERVAL_MS, HEARTBEAT_TIMEOUT_MS,
+};
+use udb_proto::messages::Platform;
+
+struct Node {
+    ep: Arc<Endpoint>,
+    device_id: String,
+    store: Arc<Mutex<Store>>,
+}
+
+impl Node {
+    fn new(name: &str, platform: Platform, host: &str) -> Node {
+        let keypair = Arc::new(KeyPair::generate());
+        let tls = TlsIdentity::generate().expect("tls identity");
+        let store = Arc::new(Mutex::new(Store::in_memory().expect("store")));
+        let node = LocalNode {
+            name: name.to_string(),
+            platform,
+            keypair: keypair.clone(),
+            ca_cert_der: tls.ca_der.clone(),
+            capabilities: vec!["pairing".into()],
+            store: store.clone(),
+        };
+        // port 0 lets the OS assign, so two endpoints coexist on one machine.
+        let ep = Endpoint::new(node, tls, host.to_string(), 0).expect("endpoint");
+        let device_id = hex::encode(keypair.public_key());
+        Node {
+            ep,
+            device_id,
+            store,
+        }
+    }
+
+    async fn started(name: &str, platform: Platform, host: &str) -> Node {
+        let n = Node::new(name, platform, host);
+        n.ep.start().await.expect("start");
+        n
+    }
+
+    fn state_of(&self, device_id: &str) -> Option<DeviceState> {
+        self.ep
+            .list_devices()
+            .into_iter()
+            .find(|d| d.device_id == device_id)
+            .map(|d| d.state)
+    }
+}
+
+async fn wait_until<F: FnMut() -> bool>(mut cond: F, secs: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if cond() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Poll `approve_current_pairing` until this endpoint actually has a pending
+/// pairing to approve, proving the UI approval is what unblocks the run.
+async fn approve_when_pending(ep: &Arc<Endpoint>) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if ep.approve_current_pairing().is_ok() {
+            return;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    panic!("no pending pairing became available to approve");
+}
+
+async fn pair_to_connected(desktop: &Node, phone: &Node, qr: &str) {
+    let phone_ep = phone.ep.clone();
+    let qr_owned = qr.to_string();
+    let claimant = tokio::spawn(async move { phone_ep.pair_with_qr(&qr_owned).await });
+
+    let d = desktop.ep.clone();
+    let p = phone.ep.clone();
+    let ad = tokio::spawn(async move { approve_when_pending(&d).await });
+    let ap = tokio::spawn(async move { approve_when_pending(&p).await });
+    ad.await.unwrap();
+    ap.await.unwrap();
+    claimant
+        .await
+        .expect("claimant task")
+        .expect("pairing over the QR endpoint must succeed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_endpoints_pair_over_real_network_and_reach_connected() {
+    let desktop = Node::started("desktop", Platform::Windows, "127.0.0.1").await;
+    let phone = Node::started("phone", Platform::Android, "127.0.0.1").await;
+
+    let offer = desktop.ep.start_pairing_offer(120).expect("offer");
+    assert_eq!(offer.device_id, desktop.device_id);
+    assert_eq!(offer.platform, "windows");
+    assert_eq!(offer.port, desktop.ep.bound_addr().unwrap().port());
+
+    pair_to_connected(&desktop, &phone, &offer.qr_text).await;
+
+    // Both sides reach Connected only because a live, authenticated session now
+    // exists for the peer on each.
+    let d_ok = wait_until(|| desktop.state_of(&phone.device_id) == Some(DeviceState::Connected), 10).await;
+    let p_ok = wait_until(|| phone.state_of(&desktop.device_id) == Some(DeviceState::Connected), 10).await;
+    assert!(d_ok, "desktop must show the phone Connected; got {:?}", desktop.state_of(&phone.device_id));
+    assert!(p_ok, "phone must show the desktop Connected; got {:?}", phone.state_of(&desktop.device_id));
+
+    // Disconnect one side; the other must leave Connected within the heartbeat
+    // window (well before the full timeout, since a clean `disconnect` frame is
+    // sent). We assert within the timeout as the spec's ceiling.
+    desktop.ep.disconnect(&phone.device_id);
+    let dropped = wait_until(
+        || phone.state_of(&desktop.device_id) != Some(DeviceState::Connected),
+        HEARTBEAT_TIMEOUT_MS / 1000 + 5,
+    )
+    .await;
+    assert!(
+        dropped,
+        "phone must stop showing the desktop as Connected after disconnect"
+    );
+
+    // Revocation drops the pin, so no reconnect is possible; assert the trust
+    // invariant from the endpoint's own view.
+    desktop.ep.revoke(&phone.device_id).expect("revoke");
+    assert_eq!(desktop.state_of(&phone.device_id), Some(DeviceState::Unpaired));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_alone_never_produces_connected() {
+    let desktop = Node::started("desk2", Platform::Windows, "127.0.0.1").await;
+    let phone = Node::started("phone2", Platform::Android, "127.0.0.1").await;
+
+    // Each must observe the other over the real mDNS stack, and be at most
+    // Available: no session, no pairing, therefore never Connected.
+    let seen = wait_until(
+        || {
+            matches!(
+                phone.state_of(&desktop.device_id),
+                Some(DeviceState::Available)
+            )
+        },
+        20,
+    )
+    .await;
+    assert!(
+        seen,
+        "genuine mDNS should surface the peer as Available; phone saw {:?}",
+        phone.state_of(&desktop.device_id)
+    );
+    assert_ne!(phone.state_of(&desktop.device_id), Some(DeviceState::Connected));
+    assert_ne!(desktop.state_of(&phone.device_id), Some(DeviceState::Connected));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replayed_qr_offer_is_refused() {
+    let desktop = Node::started("desk3", Platform::Windows, "127.0.0.1").await;
+    let phone = Node::started("phone3", Platform::Android, "127.0.0.1").await;
+
+    let offer = desktop.ep.start_pairing_offer(120).expect("offer");
+    pair_to_connected(&desktop, &phone, &offer.qr_text).await;
+
+    // The offer was consumed by the first pairing. A fresh, never-paired device
+    // replaying the captured QR string must be refused: the verifier no longer
+    // holds that one-time session.
+    let stranger = Node::started("stranger", Platform::Android, "127.0.0.1").await;
+    let replay = stranger.ep.pair_with_qr(&offer.qr_text).await;
+    assert!(
+        replay.is_err(),
+        "a replayed QR offer must be refused, got {:?}",
+        replay.map(|_| "paired")
+    );
+}
+
+/// The QR format is a cross-platform contract: `apps/android/.../PairQr.kt`
+/// asserts the same vector file. A change here that the Kotlin side cannot parse
+/// breaks pairing between the two apps, so the vectors are the arbiter.
+#[test]
+fn shared_qr_vectors_parse_and_reject() {
+    let raw = include_str!("../../../protocol/vectors/qr.json");
+    let doc: serde_json::Value = serde_json::from_str(raw).unwrap();
+
+    for v in doc["valid"].as_array().unwrap() {
+        let now = v["now"].as_u64().unwrap_or(1_700_000_000);
+        let parsed = parse_qr_at(v["text"].as_str().unwrap(), now)
+            .unwrap_or_else(|e| panic!("{} must parse: {e}", v["name"]));
+        let e = &v["expect"];
+        assert_eq!(parsed.sid, e["sid"].as_str().unwrap(), "{} sid", v["name"]);
+        assert_eq!(
+            b64url(&parsed.secret),
+            e["secret_b64"].as_str().unwrap(),
+            "{} secret bytes",
+            v["name"]
+        );
+        assert_eq!(parsed.host, e["host"].as_str().unwrap(), "{} host", v["name"]);
+        assert_eq!(
+            parsed.port,
+            e["port"].as_u64().unwrap() as u16,
+            "{} port",
+            v["name"]
+        );
+        assert_eq!(
+            parsed.device_id,
+            e["device_id"].as_str().unwrap(),
+            "{} device id",
+            v["name"]
+        );
+        assert_eq!(
+            parsed.pin_sha256,
+            e["pin_sha256"].as_str().unwrap(),
+            "{} pin",
+            v["name"]
+        );
+        assert_eq!(
+            parsed.expires_at,
+            e["expires_at"].as_u64().unwrap(),
+            "{} expiry",
+            v["name"]
+        );
+    }
+
+    for v in doc["invalid"].as_array().unwrap() {
+        let now = v["now"].as_u64().unwrap_or(1_700_000_000);
+        assert!(
+            parse_qr_at(v["text"].as_str().unwrap(), now).is_err(),
+            "{} must be rejected",
+            v["name"]
+        );
+    }
+}
+
+/// Percent-encoding of a device name must be identical on both platforms, since
+/// the name is shown on the approval screen and comes from user-editable text.
+#[test]
+fn percent_encoding_matches_the_kotlin_rule() {
+    assert_eq!(percent_encode("Living Room PC"), "Living%20Room%20PC");
+    assert_eq!(percent_encode("a-b.c_d~e"), "a-b.c_d~e");
+    assert_eq!(percent_encode("Rajesh's Phone"), "Rajesh%27s%20Phone");
+    assert_eq!(
+        percent_encode("桌面上的电脑"),
+        "%E6%A1%8C%E9%9D%A2%E4%B8%8A%E7%9A%84%E7%94%B5%E8%84%91"
+    );
+    assert_eq!(percent_encode("100%"), "100%25");
+    assert_eq!(percent_decode("Living%20Room%20PC").unwrap(), "Living Room PC");
+    assert_eq!(percent_decode("plain").unwrap(), "plain");
+    // Stray or truncated escapes are refused, not guessed.
+    assert!(percent_decode("bad%zz").is_none());
+    assert!(percent_decode("trailing%2").is_none());
+    assert!(percent_decode("plus+sign").is_none());
+    for name in ["Desktop", "A B C", "桌面上的电脑", "100% sure", "it's here"] {
+        assert_eq!(percent_decode(&percent_encode(name)).unwrap(), name);
+    }
+}
+
+/// An offer the desktop actually emits must parse back, and a closed window must
+/// be refused using this device's clock rather than the sender's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn emitted_offer_roundtrips_and_expiry_is_enforced() {
+    let n = Node::started("desk-qr", Platform::Windows, "127.0.0.1").await;
+    let offer = n.ep.start_pairing_offer(120).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let parsed = parse_qr_at(&offer.qr_text, now).unwrap();
+    assert_eq!(parsed.sid, offer.sid);
+    assert_eq!(parsed.device_id, offer.device_id);
+    assert_eq!(parsed.pin_sha256, offer.pin_sha256);
+    assert_eq!(parsed.host, offer.host);
+    assert_eq!(parsed.port, offer.port);
+    assert_eq!(
+        b64url(&parsed.secret),
+        offer.secret_b64,
+        "the secret must travel unchanged"
+    );
+    // A code whose window has closed cannot be dialed, even if the sender says so.
+    assert!(parse_qr_at(&offer.qr_text, now + 10_000).is_err());
+    // The version is carried in the prefix, and nothing else is accepted.
+    assert!(parse_qr_at(&offer.qr_text.replace("udb:1:", "udb:2:"), now).is_err());
+}
+
+fn b64url(bytes: &[u8]) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// The socket pairing completed on is the session: no new connection may be
+/// needed to keep it alive. Two full heartbeat cycles with no dial-back must
+/// leave both sides `Connected`, which is what the real apps failed to do while
+/// one platform dropped its pairing socket and tried to open a second one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paired_session_survives_heartbeats_on_the_pairing_socket() {
+    let desktop = Node::started("desk-hb", Platform::Windows, "127.0.0.1").await;
+    let phone = Node::started("phone-hb", Platform::Android, "127.0.0.1").await;
+    let offer = desktop.ep.start_pairing_offer(120).expect("offer");
+    pair_to_connected(&desktop, &phone, &offer.qr_text).await;
+
+    // Two intervals plus margin, and still inside the 20 s loss window.
+    let cycles = Duration::from_millis(HEARTBEAT_INTERVAL_MS * 2 + 1_500);
+    sleep(cycles).await;
+
+    assert_eq!(
+        desktop.state_of(&phone.device_id),
+        Some(DeviceState::Connected),
+        "the desktop must still hold the session it paired on"
+    );
+    assert_eq!(
+        phone.state_of(&desktop.device_id),
+        Some(DeviceState::Connected),
+        "the phone must still hold the same session"
+    );
+}
+
+/// A peer address learned from an *inbound* socket is only an observation: behind
+/// NAT it is routinely not dialable back, so it must not be stored as a reconnect
+/// endpoint. The address this side actually dialled may be.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_dialled_address_becomes_a_reconnect_endpoint() {
+    let desktop = Node::started("desk-ep", Platform::Windows, "127.0.0.1").await;
+    let phone = Node::started("phone-ep", Platform::Android, "127.0.0.1").await;
+    let offer = desktop.ep.start_pairing_offer(120).expect("offer");
+    pair_to_connected(&desktop, &phone, &offer.qr_text).await;
+
+    let inbound = desktop.store.lock().unwrap().get_device(&phone.device_id).unwrap();
+    assert_eq!(
+        inbound.last_endpoint, None,
+        "the verifier only ever saw the phone dial it, which proves nothing about dialling back"
+    );
+    let outbound = phone.store.lock().unwrap().get_device(&desktop.device_id).unwrap();
+    assert_eq!(
+        outbound.last_endpoint.as_deref(),
+        Some(format!("{}:{}", offer.host, offer.port).as_str()),
+        "the claimant dialled that address, so it is a verified endpoint - port included"
+    );
+}
+
+/// A peer that stops speaking is still declared lost: keeping a session alive
+/// must not come from loosening the liveness rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_peer_is_still_declared_lost() {
+    let desktop = Node::started("desk-silent", Platform::Windows, "127.0.0.1").await;
+    let phone = Node::started("phone-silent", Platform::Android, "127.0.0.1").await;
+    let offer = desktop.ep.start_pairing_offer(120).expect("offer");
+    pair_to_connected(&desktop, &phone, &offer.qr_text).await;
+
+    // Drop the phone's half without a `disconnect` frame: the desktop has to
+    // notice on its own clock.
+    phone.ep.disconnect(&desktop.device_id);
+    let gone = wait_until(
+        || desktop.state_of(&phone.device_id) != Some(DeviceState::Connected),
+        HEARTBEAT_TIMEOUT_MS / 1000 + 8,
+    )
+    .await;
+    assert!(gone, "a silent peer must not stay Connected");
+}
+
+/// Collect what a real endpoint published. `RuntimeEvent` is the only thing the
+/// app is allowed to see, so this is the honest way to assert that a failure is
+/// reported and that consent is never offered for an unvalidated peer.
+struct Recorder {
+    rx: tokio::sync::mpsc::UnboundedReceiver<RuntimeEvent>,
+}
+
+impl Recorder {
+    fn new(ep: &Arc<Endpoint>) -> Recorder {
+        Recorder { rx: ep.subscribe() }
+    }
+
+    fn drain(&mut self) -> Vec<RuntimeEvent> {
+        let mut out = Vec::new();
+        while let Ok(e) = self.rx.try_recv() {
+            out.push(e);
+        }
+        out
+    }
+
+    /// Drain until `want` is satisfied or the budget runs out: events are
+    /// published by the endpoint's own tasks, so a single drain can race them.
+    async fn wait_for<F: Fn(&[RuntimeEvent]) -> bool>(&mut self, want: F) -> Vec<RuntimeEvent> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let seen = self.drain();
+            if want(&seen) || Instant::now() >= deadline {
+                return seen;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+fn pairing_failures(events: &[RuntimeEvent]) -> Vec<(String, String, String, String, Option<String>)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            RuntimeEvent::PairingFailed {
+                session_id,
+                device_id,
+                phase,
+                message_type,
+                code,
+            } => Some((
+                session_id.clone(),
+                phase.clone(),
+                message_type.clone(),
+                code.clone(),
+                device_id.clone(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A claimant that gets as far as `pair_begin` and then lies about who it is.
+/// This is the transition that used to fail with nothing published, which is why
+/// the desktop showed no dialog and gave no reason.
+async fn forged_offer_attempt(desktop: &Node, sid: &str, forged_device_id: &str) {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use tokio::net::TcpStream;
+    use udb_net::{
+        channel_binding_client, pairing_client_config, tokio_rustls, PeerCertCapture, Session,
+        EXPORTER_LABEL,
+    };
+    use udb_proto::messages::{IdentityOfferPayload, PairBeginPayload};
+    use udb_proto::{Envelope, MessageType};
+
+    let port = desktop.ep.bound_addr().unwrap().port();
+    let capture = PeerCertCapture::new();
+    let connector =
+        tokio_rustls::TlsConnector::from(pairing_client_config(capture).expect("pairing config"));
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+    let stream = connector
+        .connect(udb_net::server_name(), tcp)
+        .await
+        .expect("pairing handshake");
+    let _cb = channel_binding_client(stream.get_ref().1, EXPORTER_LABEL, sid, 32).expect("exporter");
+    let mut session = Session::new(stream);
+
+    session
+        .send_envelope(&Envelope::new(
+            MessageType::PairBegin,
+            "pair_begin",
+            0,
+            serde_json::to_value(PairBeginPayload {
+                sid: sid.to_string(),
+                name: "phone".into(),
+                platform: Platform::Android,
+                min_version: 1,
+                max_version: 1,
+            })
+            .unwrap(),
+        ))
+        .await
+        .expect("send pair_begin");
+    // The honest answer to `pair_begin` is the verifier's own offer, so a
+    // claimant must read it before sending theirs. Check it is self-consistent:
+    // its advertised id is its key, and its hash is over the bytes it sent.
+    let own = tokio::time::timeout(Duration::from_secs(20), session.next_envelope())
+        .await
+        .expect("offer reply")
+        .expect("offer frame");
+    assert_eq!(own.kind, MessageType::IdentityOffer, "got {own:?}");
+    let own_offer: IdentityOfferPayload = serde_json::from_value(own.payload.clone()).unwrap();
+    let own_pk = STANDARD.decode(&own_offer.identity_pubkey_b64).unwrap();
+    assert_eq!(own_pk.len(), 32, "an ed25519 public key is 32 bytes");
+    assert_eq!(own_offer.device_id, hex::encode(&own_pk), "the id is the key");
+    let own_ca = STANDARD.decode(&own_offer.ca_cert_b64).unwrap();
+    assert_eq!(own_offer.ca_cert_sha256, sha256_hex(&own_ca), "the pin is over the CA");
+    assert_eq!(own_offer.protocol_version, 1);
+    assert_eq!(own_offer.name, "desk-fail");
+    // An otherwise well-formed offer whose device id is not its identity key.
+    session
+        .send_envelope(&Envelope::new(
+            MessageType::IdentityOffer,
+            "identity_offer",
+            0,
+            serde_json::to_value(IdentityOfferPayload {
+                device_id: forged_device_id.to_string(),
+                identity_pubkey_b64: base64_std(&[9u8; 32]),
+                ca_cert_b64: base64_std(b"a-ca"),
+                ca_cert_sha256: sha256_hex(b"a-ca"),
+                name: "phone".into(),
+                platform: Platform::Android,
+                protocol_version: 1,
+                capabilities: vec!["pairing".into()],
+            })
+            .unwrap(),
+        ))
+        .await
+        .expect("send forged offer");
+    // The endpoint must answer with an auth_failure naming the same code.
+    let reply = tokio::time::timeout(Duration::from_secs(20), session.next_envelope())
+        .await
+        .expect("a reply")
+        .expect("a frame");
+    assert_eq!(reply.kind, MessageType::AuthFailure, "got {:?}", reply);
+}
+
+fn base64_std(bytes: &[u8]) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    STANDARD.encode(bytes)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(bytes))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forged_peer_identity_publishes_exactly_one_failure_and_no_consent() {
+    let desktop = Node::started("desk-fail", Platform::Windows, "127.0.0.1").await;
+    let offer = desktop.ep.start_pairing_offer(120).expect("offer");
+    let mut rec = Recorder::new(&desktop.ep);
+
+    forged_offer_attempt(&desktop, &offer.sid, "deadbeef").await;
+
+    let events = rec.wait_for(|e| !pairing_failures(e).is_empty()).await;
+
+    let failures = pairing_failures(&events);
+    assert_eq!(
+        failures.len(),
+        1,
+        "one failed transition must publish exactly one failure event, got {failures:?}"
+    );
+    let (session_id, phase, message_type, code, device_id) = &failures[0];
+    assert_eq!(session_id, &offer.sid, "the event must name the pairing session");
+    assert_eq!(phase, "await_peer_offer", "and the state the engine was in");
+    assert_eq!(message_type, "identity_offer", "and the frame that broke it");
+    assert_eq!(code, "identity_mismatch", "with the coarse code");
+    assert_eq!(
+        device_id,
+        &None,
+        "a peer whose identity did not validate must not be reported as known"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, RuntimeEvent::PairingRequested { .. })),
+        "failed validation must never produce a consent request"
+    );
+    // The pending pairing must be gone, so the UI has nothing left to approve.
+    assert!(
+        desktop.ep.approve_current_pairing().is_err(),
+        "a refused pairing must not leave a pending approval behind"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replayed_offer_publishes_one_failure_on_each_side() {
+    let desktop = Node::started("desk-replay", Platform::Windows, "127.0.0.1").await;
+    let phone = Node::started("phone-replay", Platform::Android, "127.0.0.1").await;
+    let offer = desktop.ep.start_pairing_offer(120).expect("offer");
+    pair_to_connected(&desktop, &phone, &offer.qr_text).await;
+
+    // A third device replays the consumed QR string.
+    let stranger = Node::started("stranger-replay", Platform::Android, "127.0.0.1").await;
+    let mut d_rec = Recorder::new(&desktop.ep);
+    let mut s_rec = Recorder::new(&stranger.ep);
+
+    let res = stranger.ep.pair_with_qr(&offer.qr_text).await;
+    assert!(res.is_err(), "a consumed offer must be refused: {res:?}");
+
+    let stranger_events = s_rec.wait_for(|e| !pairing_failures(e).is_empty()).await;
+    let desktop_events = d_rec.drain();
+
+    let d_codes = pairing_failures(&desktop_events)
+        .into_iter()
+        .map(|f| f.3)
+        .collect::<Vec<_>>();
+    assert_eq!(d_codes.len(), 1, "the verifier must publish one failure: {d_codes:?}");
+    assert_eq!(d_codes[0], "no_active_offer", "and name why: {d_codes:?}");
+
+    let s_codes = pairing_failures(&stranger_events)
+        .into_iter()
+        .map(|f| f.3)
+        .collect::<Vec<_>>();
+    assert_eq!(s_codes.len(), 1, "the claimant must publish one failure: {s_codes:?}");
+    assert_eq!(
+        udb_net::runtime::pairing_failure::category(&s_codes[0]),
+        udb_net::runtime::pairing_failure::REJECTED,
+        "the peer refused, which is a rejection, not a silent stall"
+    );
+}
+
+/// The UI has to render five different sentences, so the classifier must give
+/// five different answers and never invent a benign one for an unknown code.
+#[test]
+fn every_failure_category_is_distinguishable() {
+    use udb_net::runtime::pairing_failure as pf;
+    let cases = [
+        ("peer_rejected", pf::REJECTED),
+        ("rejected_locally", pf::REJECTED),
+        ("consent_timeout", pf::REJECTED),
+        ("pin_mismatch", pf::IDENTITY),
+        ("identity_mismatch", pf::IDENTITY),
+        ("transcript_mismatch", pf::IDENTITY),
+        ("version_mismatch", pf::PROTOCOL),
+        ("invalid_transition", pf::PROTOCOL),
+        ("timeout", pf::CONNECTION),
+        ("connection_lost", pf::CONNECTION),
+        ("peer_disconnected", pf::CONNECTION),
+        ("internal_error", pf::INTERNAL),
+        ("something_nobody_predicted", pf::INTERNAL),
+    ];
+    for (code, want) in cases {
+        assert_eq!(pf::category(code), want, "code {code}");
+    }
+    let distinct: std::collections::HashSet<&str> =
+        [pf::REJECTED, pf::IDENTITY, pf::PROTOCOL, pf::CONNECTION, pf::INTERNAL].into_iter().collect();
+    assert_eq!(distinct.len(), 5, "the five outcomes must be five distinct labels");
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn firewall_diagnostic_is_reported_never_silent_on_windows() {
+    let n = Node::started("desk4", Platform::Windows, "127.0.0.1").await;
+    // On Windows the check runs a real netsh query; it returns either concrete
+    // guidance or `None` when inbound is already permitted. It must never panic.
+    if cfg!(windows) {
+        if let Some(note) = n.ep.firewall_note() {
+            assert!(note.contains("netsh advfirewall"), "note must carry a real command");
+        }
+    } else {
+        assert!(n.ep.firewall_note().is_none());
+    }
+}

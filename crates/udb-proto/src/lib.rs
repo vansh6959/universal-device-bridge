@@ -8,8 +8,10 @@ pub mod envelope;
 pub mod error;
 pub mod frame;
 pub mod messages;
+pub mod pairing;
 
 pub use chunk::Chunk;
 pub use envelope::{Envelope, MessageType, PROTOCOL_VERSION};
 pub use error::ProtoError;
 pub use frame::{Frame, FrameDecoder, FrameKind, MAX_CONTROL_FRAME, MAX_DATA_FRAME};
+pub use pairing::{binding_blob, PairRole, Transcript, ID_BIND_DOMAIN, PAIR_DOMAIN};

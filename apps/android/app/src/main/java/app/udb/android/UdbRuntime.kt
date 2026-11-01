@@ -1,0 +1,714 @@
+package app.udb.android
+
+import android.content.Context
+import android.util.Log
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import java.io.InterruptedIOException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
+
+/** A nearby device as seen by NSD only. Never carries a state above `AVAILABLE`. */
+data class NearbyDevice(
+    val deviceId: String,
+    val name: String,
+    val platform: String,
+    val endpoint: String?,
+    val capabilities: List<String>,
+    val protocolVersion: Int,
+    val isPaired: Boolean,
+)
+
+/** What the pairing screen shows while a run is in flight. */
+data class PairingProgress(
+    /** The real phase, rendered as a step, never a fake percentage. */
+    val phase: String,
+    val state: DeviceState,
+    val peer: PeerInfo? = null,
+    val awaitingApproval: Boolean = false,
+    val error: String? = null,
+    val finished: Boolean = false,
+)
+
+/** The whole screen state, assembled from real sources only. */
+data class RuntimeSnapshot(
+    val paired: List<DeviceView> = emptyList(),
+    val nearby: List<NearbyDevice> = emptyList(),
+    val discoveryActive: Boolean = false,
+    val pairing: PairingProgress? = null,
+    val identityDeviceId: String = "",
+    val pairingCryptoAvailable: Boolean = false,
+    val pairingCryptoReason: String? = null,
+    val message: String? = null,
+)
+
+/**
+ * The runtime the UI reads. It owns the identity, the trust store, discovery and the
+ * live sessions, and it is the only place device states are decided.
+ *
+ * Two rules it exists to enforce:
+ *  - a state can only be raised by the thing that proves it. Discovery yields
+ *    `AVAILABLE`; a completed, persisted pairing yields `CONNECTED` only after
+ *    [SessionConnection] has a verified pinned TLS channel plus a successful
+ *    identity binding plus a live heartbeat;
+ *  - nothing here blocks the UI thread. Every socket operation runs on [io].
+ */
+class UdbRuntime(private val context: Context) {
+    private val appContext = context.applicationContext
+
+    val identity: IdentityKeyPair = IdentityKeyPair.loadOrCreate(appContext.filesDir)
+    val store: TrustStore = TrustStore.open(appContext)
+    val certificate: Tls.DeviceCertificate = loadOrCreateCertificate()
+
+    private val io: ExecutorService = Executors.newCachedThreadPool { runnable ->
+        Thread(runnable, "udb-io").apply { isDaemon = true }
+    }
+    private val scheduler: ScheduledExecutorService =
+        Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "udb-heartbeat").apply { isDaemon = true }
+        }
+
+    private val states = java.util.concurrent.ConcurrentHashMap<String, DeviceState>()
+    private val notes = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val endpoints = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val live = java.util.concurrent.ConcurrentHashMap<String, SessionConnection>()
+    private val runners = java.util.concurrent.ConcurrentHashMap<String, PairingRunner>()
+    private val approvals = java.util.concurrent.ConcurrentHashMap<String, PairDecision>()
+
+    private val snapshotBuilder = MutableStateFlow(
+        RuntimeSnapshot(
+            pairingCryptoAvailable = FfiSpake2Provider.isAvailable(),
+            pairingCryptoReason = FfiSpake2Provider.unavailableReason(),
+        ),
+    )
+    val snapshot: StateFlow<RuntimeSnapshot> = snapshotBuilder
+
+    private var discovery: Discovery? = null
+
+    val capabilities: List<String> = listOf("pairing", "clipboard", "files")
+
+    fun start() {
+        publish()
+        startDiscovery()
+    }
+
+    fun shutdown() {
+        discovery?.shutdown()
+        discovery = null
+        live.values.forEach { it.close() }
+        live.clear()
+        runners.values.forEach { it.stop() }
+        runners.clear()
+        store.close()
+        io.shutdownNow()
+        scheduler.shutdownNow()
+    }
+
+    /** Advertise this device and browse for peers, once the permissions allow it. */
+    fun startDiscovery() {
+        if (discovery != null) return
+        val listener = Discovery(appContext) { event -> onDiscoveryEvent(event) }
+        discovery = listener
+        listener.startBrowse()
+        listener.advertise(
+            serviceName = identity.deviceId.take(12),
+            host = localAddress() ?: "127.0.0.1",
+            port = DEFAULT_PORT,
+            attributes = txtRecord(
+                protocolVersion = PairingEngine.PROTOCOL_VERSION,
+                deviceId = identity.deviceId,
+                name = deviceName(),
+                platform = Platform.ANDROID.wire,
+                capabilities = capabilities,
+                port = DEFAULT_PORT,
+            ),
+        )
+        scheduler.scheduleAtFixedRate({
+            discovery?.prune(System.currentTimeMillis())
+            publish()
+        }, STALE_SWEEP_SECONDS, STALE_SWEEP_SECONDS, TimeUnit.SECONDS)
+        publish()
+    }
+
+    fun stopDiscovery() {
+        discovery?.stopBrowse()
+        publish()
+    }
+
+    val isDiscovering: Boolean get() = discovery?.isBrowsing == true
+
+    fun requiredPermissions(): List<String> =
+        discovery?.requiredPermissions() ?: emptyList()
+
+    fun nearbyDevices(): List<NearbyDevice> =
+        (discovery?.seen() ?: emptyList()).map { record ->
+            NearbyDevice(
+                deviceId = record.deviceId,
+                name = record.name,
+                platform = record.platform,
+                endpoint = record.endpoint()?.let { "${it.first}:${it.second}" },
+                capabilities = record.capabilities,
+                protocolVersion = record.protocolVersion,
+                isPaired = store.getDevice(record.deviceId)?.trustStatus == TrustStatus.TRUSTED,
+            )
+        }.sortedBy { it.name }
+
+    /**
+     * Begins pairing from a scanned or pasted `udb:` payload. This side is the
+     * claimant: it holds the QR secret only as given and drives message 1.
+     */
+    fun pairWithQr(text: String) {
+        val offer = try {
+            PairQr.parse(text)
+        } catch (e: PairQr.Invalid) {
+            setMessage("That pairing code is not usable: ${e.message}")
+            return
+        }
+        if (!FfiSpake2Provider.isAvailable()) {
+            setMessage(FfiSpake2Provider.unavailableReason() ?: "pairing crypto unavailable")
+            return
+        }
+        io.submit {
+            runClaimantPairing(offer)
+        }
+    }
+
+    /**
+     * Publishes a pairing offer for another device to scan: this side is the
+     * verifier and waits for an inbound claimant on [DEFAULT_PORT].
+     */
+    fun publishPairingOffer(): PairQr.Offer? {
+        val host = localAddress() ?: run {
+            setMessage("No usable Wi-Fi address to advertise, so no pairing offer can be published")
+            return null
+        }
+        val (text, offer) = PairQr.generateNow(
+            host = host,
+            port = DEFAULT_PORT,
+            deviceId = identity.deviceId,
+            pinSha256 = certificate.pinSha256,
+            name = deviceName(),
+            platform = Platform.ANDROID.wire,
+        )
+        lastOfferText = text
+        lastOffer = offer
+        setMessage("Pairing offer ready. Connect to $host:$DEFAULT_PORT and present this code.")
+        publish()
+        return offer
+    }
+
+    var lastOfferText: String? = null
+        private set
+    var lastOffer: PairQr.Offer? = null
+        private set
+
+    /** Accepts an inbound claimant and runs the verifier half of the exchange. */
+    fun awaitInboundPairing(timeoutMillis: Long = 60_000L) {
+        val offer = lastOffer
+        if (offer == null) {
+            setMessage("Publish a pairing offer first")
+            return
+        }
+        io.submit { runInboundPairing(offer, timeoutMillis) }
+    }
+
+    private fun runInboundPairing(offer: PairQr.Offer, timeoutMillis: Long) {
+        try {
+            val serverContext = Tls.serverContext(certificate)
+            java.net.ServerSocket(DEFAULT_PORT).use { server ->
+                server.soTimeout = timeoutMillis.toInt()
+                val raw = try {
+                    server.accept()
+                } catch (e: InterruptedIOException) {
+                    setMessage("No device connected to the pairing endpoint in time")
+                    return
+                }
+                val socket = serverContext.socketFactory
+                    .createSocket(raw, null, raw.port, true) as javax.net.ssl.SSLSocket
+                socket.startHandshake()
+                val binding = Tls.channelBinding(socket, offer.sid)
+                val local = LocalMaterial(
+                    identityPublicKey = identity.publicKey,
+                    name = deviceName(),
+                    platform = Platform.ANDROID,
+                    caCertDer = certificate.caDer,
+                    capabilities = capabilities,
+                    pairingSecret = offer.secret,
+                    sid = offer.sid,
+                    channelBinding = binding,
+                    nowEpochSecs = System.currentTimeMillis() / 1000L,
+                    expiresAtEpochSecs = offer.expiresAt,
+                )
+                val engine = try {
+                    PairingEngine.verifier(local, identity, FfiSpake2Provider.create())
+                } catch (e: Spake2Unavailable) {
+                    setMessage(e.message)
+                    socket.close()
+                    return
+                }
+                drive("inbound", engine, SocketPipe(socket), "inbound", verifiedEndpoint = null)
+            }
+        } catch (e: Tls.TlsProviderUnavailable) {
+            setMessage(e.message)
+        } catch (e: Exception) {
+            setMessage("Inbound pairing failed: ${e.javaClass.simpleName}")
+        }
+    }
+
+    private fun runClaimantPairing(offer: PairQr.Offer) {
+        try {
+            val capture = Tls.CapturingTrustManager()
+            val socket = stage("tcp+tls connect to {offer.host}:${offer.port}") {
+                Tls.connectPairing(offer.host, offer.port, capture)
+            }
+            val binding = stage("tls exporter channel binding") {
+                Tls.channelBinding(socket, offer.sid)
+            }
+            val local = LocalMaterial(
+                identityPublicKey = identity.publicKey,
+                name = deviceName(),
+                platform = Platform.ANDROID,
+                caCertDer = certificate.caDer,
+                capabilities = capabilities,
+                pairingSecret = offer.secret,
+                sid = offer.sid,
+                channelBinding = binding,
+                nowEpochSecs = System.currentTimeMillis() / 1000L,
+                expiresAtEpochSecs = offer.expiresAt,
+            )
+            val engine = try {
+                stage("spake2+ claimant setup") {
+                    PairingEngine.claimant(local, identity, FfiSpake2Provider.create())
+                }
+            } catch (e: Spake2Unavailable) {
+                setMessage(e.message)
+                socket.close()
+                return
+            }
+            stage("pairing exchange") { drive(offer.deviceId, engine, SocketPipe(socket), "outbound", verifiedEndpoint = "${offer.host}:${offer.port}") }
+        } catch (e: Exception) {
+            // The trace is already in logcat from stage(); the label the user
+            // sees distinguishes "your network" from "our bug".
+            val label = if (isExpectedNetworkFailure(e)) "Unreachable" else "Pairing failed"
+            states[offer.deviceId] = DeviceState.CONNECTION_FAILED
+            notes[offer.deviceId] = describe(e)
+            setPairing(PairingProgress(label, DeviceState.CONNECTION_FAILED, error = describe(e), finished = true))
+            publish()
+        }
+    }
+
+    private fun drive(
+        deviceKey: String,
+        engine: PairingEngine,
+        pipe: MessagePipe,
+        direction: String,
+        /** The address this device actually reached, for the claimant only. An
+         * inbound run proves nothing about dialling back, so it passes null
+         * rather than the observed (often NAT-private) peer address. */
+        verifiedEndpoint: String?,
+    ) {
+        val trace = SessionTrace(engine.pairingSid, identity.deviceId, deviceKey, direction)
+        trace.emit("pair_start")
+        val runner = PairingRunner(
+            engine = engine,
+            pipe = pipe,
+            commit = { outcome, now -> store.commitPaired(outcome, now) },
+            onState = { state, note ->
+                states[deviceKey] = state
+                if (note != null) notes[deviceKey] = note
+                setPairing(
+                    PairingProgress(
+                        phase = phaseLabel(engine.phase),
+                        state = state,
+                        peer = engine.peerInfo(),
+                        awaitingApproval = state == DeviceState.AWAITING_APPROVAL,
+                        error = note,
+                        finished = state == DeviceState.CONNECTED || state == DeviceState.CONNECTION_FAILED ||
+                            state == DeviceState.UNPAIRED,
+                    ),
+                )
+                publish()
+            },
+            onApprovalRequired = { peer ->
+                setPairing(
+                    PairingProgress(
+                        phase = phaseLabel(engine.phase),
+                        state = DeviceState.AWAITING_APPROVAL,
+                        peer = peer,
+                        awaitingApproval = true,
+                    ),
+                )
+                publish()
+            },
+            onCompleted = { outcome ->
+                // The peer's identity proof verified and its row is stored. The
+                // socket this run spoke on *is* the session now: adopt it instead
+                // of dialling a second connection, because the peer is keeping its
+                // half of this same socket alive and pinging it.
+                val peerId = outcome.peer.id
+                val connection = SessionConnection.adopted(
+                    pipe = pipe,
+                    peerDeviceId = peerId,
+                    sessionId = outcome.sessionId,
+                    trace = trace,
+                )
+                connection.onStateChanged { state, note ->
+                    states[peerId] = state
+                    if (note != null) notes[peerId] = note else notes.remove(peerId)
+                    publish()
+                }
+                live[peerId] = connection
+                states[peerId] = DeviceState.CONNECTED
+                notes.remove(peerId)
+                // Only an address this device actually reached counts as a
+                // verified reconnect endpoint. An inbound run proves nothing about
+                // dialling back - behind NAT the observed peer address is routinely
+                // unreachable - so it is left unrecorded rather than guessed at.
+                verifiedEndpoint?.let { ep ->
+                    endpoints[peerId] = ep
+                    store.markConnected(peerId, System.currentTimeMillis() / 1000L, ep)
+                }
+                io.submit { connection.readLoop() }
+                io.submit { connection.heartbeatLoop { live[peerId] !== connection } }
+                setPairing(null)
+                publish()
+            },
+            onFailed = { code ->
+                trace.closeReasonOf(code)
+                trace.emit("pair_failed")
+                setPairing(PairingProgress("Failed", DeviceState.CONNECTION_FAILED, error = code, finished = true))
+                publish()
+            },
+            trace = trace,
+        )
+        runners[deviceKey] = runner
+        runner.run { peer -> waitForDecision(peer) }
+        runners.remove(deviceKey)
+        if (engine.isDone && engine.peerInfo() != null) {
+            val peerId = engine.peerInfo()!!.deviceId
+            setPairing(PairingProgress(phaseLabel(engine.phase), DeviceState.CONNECTED, finished = true))
+            if (peerId != deviceKey) states.remove(deviceKey)
+        }    }
+
+    /**
+     * The approval screen blocks the runner until the user has decided. There is no
+     * default: an unanswered prompt ends the run as a rejection, because a pairing
+     * that nobody approved is not one that was approved.
+     */
+    private fun waitForDecision(peer: PeerInfo): PairDecision {
+        val existing = approvals.remove(peer.deviceId)
+        if (existing != null) return existing
+        val deadline = System.currentTimeMillis() + APPROVAL_TIMEOUT_MS
+        while (System.currentTimeMillis() < deadline) {
+            val decision = approvals.remove(peer.deviceId)
+            if (decision != null) return decision
+            try {
+                Thread.sleep(120)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return PairDecision.REJECT("cancelled")
+            }
+        }
+        return PairDecision.REJECT("no answer")
+    }
+
+    fun approvePeer(deviceId: String) {
+        approvals[deviceId] = PairDecision.APPROVE
+    }
+
+    fun rejectPeer(deviceId: String, reason: String = "user declined") {
+        approvals[deviceId] = PairDecision.REJECT(reason)
+    }
+
+    fun cancelPairing() {
+        runners.values.forEach { it.stop() }
+        setPairing(null)
+        publish()
+    }
+
+    /** Opens a real, pinned, identity-bound session to a trusted device. */
+    fun connect(deviceId: String) {
+        val record = store.getDevice(deviceId) ?: run {
+            setMessage("That device is not paired, so no trusted session can be opened")
+            return
+        }
+        if (record.trustStatus != TrustStatus.TRUSTED) {
+            states[deviceId] = DeviceState.UNPAIRED
+            notes[deviceId] = "not trusted"
+            publish()
+            return
+        }
+        if (live.containsKey(deviceId)) return
+        states[deviceId] = DeviceState.RECONNECTING
+        publish()
+        io.submit { openSession(record) }
+    }
+
+    private fun openSession(record: DeviceRecord) {
+        val endpoint = endpoints[record.id] ?: record.reconnectEndpoint
+        if (endpoint == null) {
+            states[record.id] = DeviceState.OFFLINE
+            notes[record.id] = "no known endpoint"
+            publish()
+            return
+        }
+        val parts = endpoint.split(':')
+        if (parts.size != 2) {
+            states[record.id] = DeviceState.CONNECTION_FAILED
+            notes[record.id] = "bad stored endpoint"
+            publish()
+            return
+        }
+        try {
+            val connection = SessionConnection.open(
+                host = parts[0],
+                port = parts[1].toIntOrNull() ?: DEFAULT_PORT,
+                peer = record,
+                identity = identity,
+                localName = deviceName(),
+                capabilities = capabilities,
+            )
+            connection.onStateChanged { state, note ->
+                states[record.id] = state
+                if (note != null) notes[record.id] = note else notes.remove(record.id)
+                publish()
+            }
+            live[record.id] = connection
+            states[record.id] = DeviceState.CONNECTED
+            notes.remove(record.id)
+            store.markConnected(record.id, System.currentTimeMillis() / 1000L, endpoint)
+            io.submit { connection.readLoop() }
+            io.submit { connection.heartbeatLoop { live[record.id] !== connection } }
+        } catch (e: Exception) {
+            states[record.id] = DeviceState.CONNECTION_FAILED
+            notes[record.id] = describe(e)
+        }
+        publish()
+    }
+
+    /** Called when pairing finished, so the session starts on the same verified pin. */
+    private fun startSession(deviceId: String) {
+        val record = store.getDevice(deviceId) ?: return
+        if (record.lastEndpoint == null) {
+            val offer = lastOffer
+            val discovered = discovery?.seen()?.firstOrNull { it.deviceId == deviceId }?.endpoint()
+            val fromPairing = discovered?.let { "${it.first}:${it.second}" }
+                ?: offer?.let { "${it.host}:${it.port}" }
+            if (fromPairing != null) {
+                store.touchDevice(deviceId, System.currentTimeMillis() / 1000L, fromPairing)
+                endpoints[deviceId] = fromPairing
+            }
+        } else {
+            endpoints[deviceId] = record.lastEndpoint
+        }
+        io.submit { openSession(store.getDevice(deviceId) ?: record) }
+    }
+
+    fun disconnect(deviceId: String) {
+        live.remove(deviceId)?.disconnectGracefully()
+        states[deviceId] = DeviceState.OFFLINE
+        publish()
+    }
+
+    fun forget(deviceId: String) {
+        live.remove(deviceId)?.close()
+        store.removeDevice(deviceId)
+        states.remove(deviceId)
+        notes.remove(deviceId)
+        endpoints.remove(deviceId)
+        discovery?.forget(deviceId)
+        publish()
+    }
+
+    /** Keeps the row for history, drops the pin: it can never reconnect as trusted. */
+    fun revoke(deviceId: String) {
+        live.remove(deviceId)?.close()
+        store.revokeDevice(deviceId, System.currentTimeMillis() / 1000L)
+        states[deviceId] = DeviceState.UNPAIRED
+        notes[deviceId] = "trust revoked"
+        publish()
+    }
+
+    fun rename(deviceId: String, name: String) {
+        store.renameDevice(deviceId, name)
+        publish()
+    }
+
+    fun retry(deviceId: String) = connect(deviceId)
+
+    private fun onDiscoveryEvent(event: DiscoveryEvent) {
+        when (event) {
+            is DiscoveryEvent.Seen -> {
+                // Discovery can only ever make a device Available. Trust is a property
+                // of the store, not of having been seen.
+                val record = store.getDevice(event.record.deviceId)
+                if (record == null || record.trustStatus != TrustStatus.TRUSTED) {
+                    states.putIfAbsent(event.record.deviceId, DeviceState.AVAILABLE)
+                } else {
+                    states[record.id] = record.stateOf()
+                }
+                event.record.endpoint()?.let { endpoints[event.record.deviceId] = "${it.first}:${it.second}" }
+            }
+            is DiscoveryEvent.Lost -> {
+                if (live[event.deviceId] == null) {
+                    states[event.deviceId] = DeviceState.OFFLINE
+                }
+            }
+        }
+        publish()
+    }
+
+    private fun DeviceRecord.stateOf(): DeviceState = when (trustStatus) {
+        TrustStatus.TRUSTED -> states[id] ?: DeviceState.OFFLINE
+        TrustStatus.REVOKED -> DeviceState.UNPAIRED
+        TrustStatus.PENDING -> DeviceState.PAIRING
+        TrustStatus.UNPAIRED -> DeviceState.UNPAIRED
+    }
+
+    private fun publish() {
+        val paired = store.listDevices().map { record ->
+            DeviceView(
+                deviceId = record.id,
+                name = record.name,
+                platform = record.platform,
+                state = states[record.id] ?: record.stateOf(),
+                endpoint = endpoints[record.id] ?: record.lastEndpoint,
+                lastSeen = record.lastSeen,
+                lastConnectedAt = record.lastConnectedAt,
+                capabilities = record.capabilities,
+                protocolVersion = record.protocolVersion,
+                note = notes[record.id],
+            )
+        }.sortedWith(compareBy({ it.name.lowercase() }))
+
+        snapshotBuilder.value = snapshotBuilder.value.copy(
+            paired = paired,
+            nearby = nearbyDevices(),
+            discoveryActive = isDiscovering,
+            identityDeviceId = identity.deviceId,
+            pairingCryptoAvailable = FfiSpake2Provider.isAvailable(),
+            pairingCryptoReason = FfiSpake2Provider.unavailableReason(),
+        )
+    }
+
+    private fun setPairing(progress: PairingProgress?) {
+        snapshotBuilder.value = snapshotBuilder.value.copy(pairing = progress)
+    }
+
+    private fun setMessage(text: String?) {
+        snapshotBuilder.value = snapshotBuilder.value.copy(message = text)
+    }
+
+    private fun loadOrCreateCertificate(): Tls.DeviceCertificate {
+        val file = java.io.File(appContext.filesDir, CERT_FILE)
+        if (file.exists()) {
+            try {
+                val lines = file.readText().split('\n')
+                val ca = B64.decodeStd(lines[0]) ?: error("bad ca")
+                val leaf = B64.decodeStd(lines[1]) ?: error("bad leaf")
+                val key = B64.decodeStd(lines[2]) ?: error("bad key")
+                return Tls.DeviceCertificate(
+                    caDer = ca,
+                    leafDer = leaf,
+                    leafKeyPkcs8 = key,
+                    caCert = Tls.parseCertificate(ca),
+                    leafCert = Tls.parseCertificate(leaf),
+                    leafKey = java.security.KeyFactory.getInstance("EC")
+                        .generatePrivate(java.security.spec.PKCS8EncodedKeySpec(key)),
+                )
+            } catch (e: Exception) {
+                // A corrupt certificate file is regenerated rather than half-trusted:
+                // the old pin would no longer match anything on disk anyway.
+            }
+        }
+        val fresh = Tls.generateDeviceCertificate()
+        file.writeText(
+            listOf(B64.encodeStd(fresh.caDer), B64.encodeStd(fresh.leafDer), B64.encodeStd(fresh.leafKeyPkcs8))
+                .joinToString("\n"),
+        )
+        return fresh
+    }
+
+    private fun deviceName(): String = android.os.Build.MODEL ?: "Android device"
+
+    /** The Wi-Fi address NSD advertises and pairing offers point at. */
+    private fun localAddress(): String? {
+        val wifi = appContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
+        val ip = wifi?.connectionInfo?.ipAddress ?: 0
+        if (ip != 0) {
+            return "%d.%d.%d.%d".format(ip and 0xFF, (ip shr 8) and 0xFF, (ip shr 16) and 0xFF, (ip shr 24) and 0xFF)
+        }
+        return try {
+            java.net.NetworkInterface.getNetworkInterfaces().asSequence()
+                .filter { it.isUp && !it.isLoopback }
+                .flatMap { it.inetAddresses.asSequence() }
+                .filter { it is java.net.Inet4Address && !it.isLoopbackAddress }
+                .map { it.hostAddress }
+                .firstOrNull()
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Failures the network can legitimately produce, and which the UI should
+     * therefore describe as a connectivity problem. Anything else is a bug, and
+     * reporting it as "unreachable" would send the reader hunting for a network
+     * fault that does not exist.
+     */
+    private fun isExpectedNetworkFailure(e: Throwable): Boolean =
+        e is java.net.SocketException ||
+            e is java.io.IOException ||
+            e is javax.net.ssl.SSLException ||
+            e is InterruptedIOException
+
+    /** Log where a pairing run actually died, with the stack, then rethrow. */
+    private fun <R> stage(name: String, block: () -> R): R =
+        try {
+            block()
+        } catch (e: Exception) {
+            if (isExpectedNetworkFailure(e)) {
+                Log.w(TAG, "pairing stage '$name' failed: " + e.javaClass.simpleName, e)
+            } else {
+                Log.e(TAG, "pairing stage '$name' failed unexpectedly: " + e.javaClass.name, e)
+            }
+            throw e
+        }
+
+    private fun describe(e: Throwable): String = when (e) {
+        is Tls.PinMismatchException -> "the peer did not present the certificate we paired with"
+        is Tls.TlsProviderUnavailable -> e.message ?: "TLS provider unavailable"
+        is Spake2Unavailable -> e.message ?: "pairing crypto unavailable"
+        is InterruptedIOException -> "the peer stopped responding"
+        is java.net.ConnectException -> "no route to that address"
+        is java.net.SocketTimeoutException -> "the peer did not answer in time"
+        is java.net.UnknownHostException -> "unknown address"
+        else -> "internal error (${e.javaClass.simpleName}); see logcat for the trace"
+    }
+
+            companion object {
+        private const val TAG = "UdbRuntime"
+        private const val CERT_FILE = "udb-device-cert.txt"
+        private const val APPROVAL_TIMEOUT_MS = 120_000L
+        private const val STALE_SWEEP_SECONDS = 15L
+
+        fun phaseLabel(phase: PairPhase): String = when (phase) {
+            PairPhase.START -> "Ready"
+            PairPhase.AWAIT_BEGIN -> "Waiting for the other device"
+            PairPhase.AWAIT_OFFER -> "Exchanging identities"
+            PairPhase.AWAIT_PEER_OFFER -> "Exchanging identities"
+            PairPhase.AWAIT_PEER_APPROVE -> "Waiting for approval"
+            PairPhase.AWAIT_PEER_APPROVE_B -> "Waiting for approval"
+            PairPhase.AWAIT_CHALLENGE -> "Proving the pairing secret"
+            PairPhase.AWAIT_RESPONSE -> "Proving the pairing secret"
+            PairPhase.AWAIT_CONFIRM -> "Confirming keys"
+            PairPhase.AWAIT_IDENTITY_AUTH -> "Binding identities"
+            PairPhase.AWAIT_SESSION_OPEN -> "Opening session"
+            PairPhase.AWAIT_SESSION_READY -> "Opening session"
+            PairPhase.DONE -> "Paired"
+            PairPhase.FAILED -> "Failed"
+        }
+    }
+}

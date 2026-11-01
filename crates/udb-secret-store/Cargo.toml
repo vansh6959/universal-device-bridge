@@ -1,0 +1,21 @@
+[package]
+name = "udb-secret-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DPAPI-backed secret storage for the UDB desktop identity key."
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
+] }
+
+[dependencies]
+zeroize = { workspace = true }
+thiserror = { workspace = true }
+rand = { workspace = true }
+
+[dev-dependencies]
+hex = "0.4"

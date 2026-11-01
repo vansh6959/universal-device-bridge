@@ -1,0 +1,21 @@
+[package]
+name = "udb-pair-vectors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "RFC 9383 SPAKE2+ known-answer vectors re-run in the UDB test suite."
+publish = false
+
+[dependencies]
+# The deterministic-scalar entry points are only ever built for this test-only
+# crate, so `test-utils` never reaches an app build.
+pakery-spake2plus = { version = "=0.6.2", default-features = false, features = ["std", "test-utils"] }
+pakery-crypto = { version = "=0.6.2", default-features = false, features = ["p256"] }
+pakery-core = { version = "=0.6.2", default-features = false, features = ["std"] }
+p256 = { version = "0.14", default-features = false, features = ["arithmetic", "group-digest"] }
+hex = { workspace = true }
+rand_core = "0.10"
+getrandom = { version = "0.4", features = ["sys_rng"] }
+
+
+

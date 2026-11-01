@@ -8,6 +8,9 @@ description = "UDB networking: discovery, authenticated transport and transfer e
 [dependencies]
 udb-proto = { path = "../udb-proto" }
 udb-core = { path = "../udb-core" }
+udb-pair = { path = "../udb-pair" }
+base64 = { workspace = true }
+rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

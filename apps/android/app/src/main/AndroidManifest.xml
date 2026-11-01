@@ -1,8 +1,37 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Socket sessions to a paired device on the LAN. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+
+    <!--
+      Multicast lock: mDNS service replies arrive on a multicast group that the
+      Wi-Fi driver filters out unless a lock is held, so without this NSD browsing
+      simply returns nothing. Held only while discovery is running.
+    -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+
+    <!--
+      NSD discovery is folded into "nearby devices" by the platform. Before API 33
+      that surface was ACCESS_FINE_LOCATION (the OS treats who-is-on-my-LAN as a
+      proxy for where-you-are); API 33 split it out into NEARBY_WIFI_DEVICES. Each
+      is therefore declared only for the release range that needs it, and UDB never
+      reads a location.
+    -->
+    <uses-permission
+        android:name="android.permission.ACCESS_FINE_LOCATION"
+        android:maxSdkVersion="32" />
+    <uses-permission
+        android:name="android.permission.NEARBY_WIFI_DEVICES"
+        android:minSdkVersion="33" />
+
+    <!-- Camera QR scanning. The link/paste entry point works without it. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
 
     <application
         android:allowBackup="true"
@@ -11,10 +40,22 @@
         android:theme="@style/Theme.UDB">
         <activity
             android:name=".MainActivity"
-            android:exported="true">
+            android:exported="true"
+            android:launchMode="singleTop">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!--
+              The `udb:1:sid=...&s=...` payload as a deep link: the same validated
+              pairing offer a camera would have produced, delivered by intent. The UI
+              labels this path the link/paste entry point, never a scan.
+            -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="udb" />
             </intent-filter>
         </activity>
     </application>

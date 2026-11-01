@@ -12,13 +12,18 @@
       "enum": [
         "hello", "hello_ok", "capabilities", "device_info",
         "pair_start", "pair_commit",
+        "discover_meta", "pair_begin", "pair_challenge", "pair_response",
+        "pair_confirm", "pair_approve", "pair_reject",
+        "identity_offer", "identity_auth",
+        "session_open", "session_ready", "disconnect", "auth_failure",
         "clipboard_set", "clipboard_get",
         "notify_push", "notify_action",
         "media_command", "media_state",
         "fs_list", "fs_get",
         "transfer_begin", "transfer_complete", "transfer_resume", "transfer_cancel",
         "ack", "error", "ping", "pong"
-      ]
+      ],
+      "description": "Unknown types must decode as forward-compatible placeholders, never as an error that drops the session."
     },
     "id": { "type": "string", "minLength": 1 },
     "ts": { "type": "integer", "minimum": 0 },

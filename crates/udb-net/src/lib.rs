@@ -1,16 +1,40 @@
 //! UDB networking: authenticated transport, framing session, resumable file
-//! transfer and LAN discovery.
+//! transfer, LAN discovery and the QR/SPAKE2+ pairing state machine.
 
 pub mod discovery;
+pub mod endpoint;
 pub mod error;
+pub mod pair;
+pub mod runtime;
 pub mod session;
 pub mod tls;
 pub mod transfer;
 
-pub use discovery::{Discovery, SERVICE_TYPE};
+pub use discovery::{
+    Discovery, DiscoveryEvent, DiscoveryRoster, ServiceRecord, SERVICE_TYPE, STALE_AFTER_SECS,
+    TXT_CAPS, TXT_DEVICE_ID, TXT_NAME, TXT_PLATFORM, TXT_PORT, TXT_VERSION, parse_service,
+    probe_reachable,
+};
+pub use endpoint::{
+    detect_primary_ipv4, parse_qr, parse_qr_at, percent_decode, percent_encode, Endpoint, ParsedQr,
+    QrOffer, QR_PREFIX, QR_VERSION, SESSION_CB_CONTEXT,
+};
 pub use error::{NetError, Result};
+pub use pair::{
+    auth_failure_envelope, commit_paired, disconnect_envelope, LocalMaterial, PairedOutcome,
+    PeerInfo, PairEngine, Phase, Role, Step, EXPORTER_LABEL, MIN_SUPPORTED_VERSION,
+};
+pub use runtime::{
+    accept_session, bind, coarse_auth_failure, open_session, session_binding, DeviceState,
+    DeviceView, EventBus, Heartbeat, LocalNode, LiveSession, RuntimeEvent, SessionTable,
+    CHANNEL_BINDING_LEN, DEFAULT_PORT, HEARTBEAT_INTERVAL_MS, HEARTBEAT_TIMEOUT_MS,
+    PAIRING_TIMEOUT_MS,
+};
 pub use session::Session;
-pub use tls::{client_config, server_config, server_name, TlsIdentity, TLS_SERVER_NAME};
+pub use tls::{
+    channel_binding_client, channel_binding_server, client_config, pairing_client_config,
+    peer_leaf, server_config, server_name, PeerCertCapture, TlsIdentity, TLS_SERVER_NAME,
+};
 pub use transfer::{receive_file, send_file, sha256_hex, Received, DEFAULT_CHUNK_SIZE};
 
 pub use tokio_rustls;

@@ -1,0 +1,31 @@
+[package]
+name = "udb-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "JSON-in/JSON-out C ABI + JNI shim over udb-pair SPAKE2+ (RFC 9383) pairing."
+publish = false
+
+[lib]
+# cdylib for the Android .so / host test DLL, rlib so the Rust contract test can
+# call the same `#[no_mangle]` symbols in-process.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+udb-pair = { path = "../udb-pair" }
+base64 = { workspace = true }
+serde_json = { workspace = true }
+hex = { workspace = true }
+zeroize = { workspace = true }
+# JNI adapters only; no `unsafe` vtable hand-rolling.
+jni = "0.21"
+# Same exact pins as udb-pair: the known-answer self-test must exercise the very
+# build that ships, not a second resolution of the crypto tree.
+pakery-spake2plus = { version = "=0.6.2", default-features = false, features = ["std", "test-utils"] }
+pakery-crypto = { version = "=0.6.2", default-features = false, features = ["p256"] }
+pakery-core = { version = "=0.6.2", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+base64 = { workspace = true }
+serde_json = { workspace = true }
+udb-pair = { path = "../udb-pair" }

@@ -23,10 +23,13 @@ tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 udb-core = { path = "../../../crates/udb-core" }
+udb-secret-store = { path = "../../../crates/udb-secret-store" }
+zeroize = { version = "1", features = ["alloc"] }
 udb-net = { path = "../../../crates/udb-net" }
 udb-proto = { path = "../../../crates/udb-proto" }
 sha2 = "0.10"
 hex = "0.4"
+base64 = "0.22"
 tokio = { version = "1", features = ["io-util", "rt", "macros", "fs"] }
 
 

@@ -1,0 +1,577 @@
+package app.udb.android
+
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.google.mlkit.vision.barcode.BarcodeScannerOptions
+import com.google.mlkit.vision.barcode.BarcodeScanning
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.common.InputImage
+import java.util.concurrent.Executors
+
+/** The existing dark palette, extended rather than replaced. */
+object Palette {
+    val Background = Color(0xFF06070A)
+    val Foreground = Color(0xFFE8EDE9)
+    val Muted = Color(0xFF8A94A0)
+    val Good = Color(0xFF8DF0AD)
+    val Bad = Color(0xFFF472B6)
+    val Warn = Color(0xFFF5D08F)
+    val Field = Color(0xFF11151C)
+    val Line = Color(0xFF1C2230)
+}
+
+/**
+ * Colour carries meaning, never decoration: connected is green, anything awaiting
+ * the user is amber, failures are pink, and a merely-discovered peer stays muted so
+ * it cannot be mistaken for a live session.
+ */
+private fun stateColor(state: DeviceState): Color = when (state) {
+    DeviceState.CONNECTED -> Palette.Good
+    DeviceState.PAIRING, DeviceState.AWAITING_APPROVAL, DeviceState.AUTHENTICATING, DeviceState.RECONNECTING ->
+        Palette.Warn
+    DeviceState.CONNECTION_FAILED -> Palette.Bad
+    DeviceState.OFFLINE, DeviceState.UNPAIRED, DeviceState.DISCOVERING, DeviceState.AVAILABLE -> Palette.Muted
+}
+
+@Composable
+fun UdbScreen(runtime: UdbRuntime) {
+    val snapshot by runtime.snapshot.collectAsState()
+    var showAddDevice by remember { mutableStateOf(false) }
+    var showScanner by remember { mutableStateOf(false) }
+    var pasted by remember { mutableStateOf("") }
+    var diagnostics by remember { mutableStateOf("Not run yet") }
+
+    Surface(modifier = Modifier.fillMaxSize(), color = Palette.Background) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Header(snapshot.identityDeviceId)
+            PermissionRow(runtime)
+            CryptoAvailabilityRow(snapshot)
+            PairingSection(runtime, snapshot)
+            ActionRow(
+                onAdd = { showAddDevice = !showAddDevice },
+                onPublishOffer = { runtime.publishPairingOffer(); showAddDevice = true },
+                onAwaitInbound = { runtime.awaitInboundPairing() },
+            )
+            if (showAddDevice) {
+                AddDeviceSection(
+                    scannerVisible = showScanner,
+                    onScan = { showScanner = !showScanner },
+                    pasted = pasted,
+                    onPastedChange = { pasted = it },
+                    onUsePayload = {
+                        runtime.pairWithQr(pasted)
+                        pasted = ""
+                        showAddDevice = false
+                    },
+                )
+            }
+            if (showScanner) {
+                QrScanner { text ->
+                    showScanner = false
+                    if (text != null) runtime.pairWithQr(text)
+                }
+            }
+            PairedSection(
+                runtime = runtime,
+                devices = snapshot.paired,
+                diagnostics = diagnostics,
+                onRunDiagnostics = { diagnostics = runDiagnostics().joinToString("\n") },
+            )
+            NearbySection(devices = snapshot.nearby, discovering = snapshot.discoveryActive)
+            snapshot.message?.let { MessageLine(it) }
+        }
+    }
+}
+
+@Composable
+private fun Header(deviceId: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("Universal Device Bridge", color = Palette.Foreground, style = MaterialTheme.typography.headlineMedium)
+        Text(
+            "Android ⇄ Windows over local Wi-Fi and direct peer links.",
+            color = Palette.Muted,
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        LabeledValue("This device", deviceId)
+    }
+}
+
+@Composable
+private fun SectionTitle(text: String) {
+    Text(text, color = Palette.Foreground, style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 6.dp))
+}
+
+@Composable
+private fun Chip(text: String, color: Color) {
+    Box(
+        modifier = Modifier
+            .background(Palette.Field, MaterialTheme.shapes.small)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+    ) {
+        Text(text, color = color, style = MaterialTheme.typography.labelMedium)
+    }
+}
+
+@Composable
+private fun MessageLine(text: String) {
+    Text(text, color = Palette.Warn, style = MaterialTheme.typography.bodyMedium)
+}
+
+@Composable
+private fun PermissionRow(runtime: UdbRuntime) {
+    val context = LocalContext.current
+    val required = requiredDiscoveryPermissions()
+    val missing = required.filter {
+        ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+    }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        runtime.startDiscovery()
+    }
+    if (missing.isNotEmpty()) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                "Discovery needs: ${missing.joinToString(", ") { readablePermission(it) }}",
+                color = Palette.Warn,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            Text(permissionRationale(missing), color = Palette.Muted, style = MaterialTheme.typography.bodySmall)
+            Button(onClick = { launcher.launch(missing.toTypedArray()) }) {
+                Text("Allow discovery", color = Palette.Background)
+            }
+        }
+    }
+}
+
+private fun readablePermission(permission: String): String = when (permission) {
+    Manifest.permission.ACCESS_FINE_LOCATION -> "nearby devices (Android folds LAN visibility into location before API 33)"
+    Manifest.permission.NEARBY_WIFI_DEVICES -> "nearby devices"
+    Manifest.permission.CHANGE_WIFI_MULTICAST_STATE -> "multicast (so mDNS replies are not filtered by the Wi-Fi driver)"
+    Manifest.permission.CAMERA -> "camera"
+    else -> permission.substringAfterLast('.')
+}
+
+private fun permissionRationale(permissions: List<String>): String = when {
+    permissions.contains(Manifest.permission.NEARBY_WIFI_DEVICES) ||
+        permissions.contains(Manifest.permission.ACCESS_FINE_LOCATION) ->
+        "Android only delivers multicast service records to an app that may see nearby devices. UDB never reads your position."
+
+    permissions.contains(Manifest.permission.CHANGE_WIFI_MULTICAST_STATE) ->
+        "A multicast lock keeps mDNS replies reachable while discovery runs, and is released when it stops."
+
+    else -> "Needed for local-network discovery only."
+}
+
+/**
+ * Honest capability reporting: if the Rust pairing library is not reachable in this
+ * build, pairing cannot complete, so the app says so up front rather than letting a
+ * run die at the identity-binding step with an unexplained error.
+ */
+@Composable
+private fun CryptoAvailabilityRow(snapshot: RuntimeSnapshot) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Chip(
+            if (snapshot.pairingCryptoAvailable) "Pairing crypto: present" else "Pairing crypto: unavailable",
+            if (snapshot.pairingCryptoAvailable) Palette.Good else Palette.Bad,
+        )
+        if (!snapshot.pairingCryptoAvailable) {
+            Text(
+                snapshot.pairingCryptoReason ?: "",
+                color = Palette.Muted,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun PairingSection(runtime: UdbRuntime, snapshot: RuntimeSnapshot) {
+    val progress = snapshot.pairing ?: return
+    SectionTitle("Pairing")
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(progress.phase, color = stateColor(progress.state), style = MaterialTheme.typography.titleSmall)
+        progress.peer?.let { peer ->
+            ApprovalCard(
+                peer = peer,
+                onApprove = { runtime.approvePeer(peer.deviceId) },
+                onReject = { runtime.rejectPeer(peer.deviceId) },
+            )
+        }
+        progress.error?.let { Text(it, color = Palette.Bad, style = MaterialTheme.typography.bodyMedium) }
+        if (!progress.finished) {
+            OutlinedButton(onClick = { runtime.cancelPairing() }) { Text("Cancel", color = Palette.Foreground) }
+        }
+    }
+}
+
+/**
+ * The approval screen: what the peer *claims*. The pin hash is the SHA-256 of the CA
+ * it offered, shown so a user comparing two screens would notice a substitution.
+ * Nothing is trusted until the identity proof over this channel verifies, which is
+ * why the copy says "claims".
+ */
+@Composable
+private fun ApprovalCard(peer: PeerInfo, onApprove: () -> Unit, onReject: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Palette.Field, MaterialTheme.shapes.medium)
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text("Pair with this device?", color = Palette.Foreground, style = MaterialTheme.typography.titleSmall)
+        LabeledValue("Claimed name", peer.name)
+        LabeledValue("Platform", peer.platform.wire)
+        LabeledValue("Device id", peer.deviceId)
+        LabeledValue("Pin hash", peer.pinSha256)
+        LabeledValue("Protocol", peer.protocolVersion.toString())
+        LabeledValue("Capabilities", if (peer.capabilities.isEmpty()) "none advertised" else peer.capabilities.joinToString(", "))
+        Text(
+            "Approving lets this device pair with yours. Its certificate becomes trusted only after it proves it owns the identity key above.",
+            color = Palette.Muted,
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(top = 4.dp)) {
+            Button(onClick = onApprove) { Text("Approve", color = Palette.Background) }
+            OutlinedButton(onClick = onReject) { Text("Reject", color = Palette.Foreground) }
+        }
+    }
+}
+
+@Composable
+private fun LabeledValue(label: String, value: String) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(label, color = Palette.Muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.width(104.dp))
+        Text(value, color = Palette.Foreground, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+    }
+}
+
+@Composable
+private fun ActionRow(onAdd: () -> Unit, onPublishOffer: () -> Unit, onAwaitInbound: () -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Button(onClick = onAdd) { Text("Add device", color = Palette.Background) }
+            OutlinedButton(onClick = onPublishOffer) { Text("Show pairing code", color = Palette.Foreground) }
+        }
+        OutlinedButton(onClick = onAwaitInbound) { Text("Listen for an inbound pairing", color = Palette.Foreground) }
+    }
+}
+
+/**
+ * Two entry points, labelled differently on purpose. The camera scanner is a scan.
+ * The text field is the link/paste entry point - the same payload delivered by the
+ * `udb:` deep link or typed in - and is never presented as a scan, because on a
+ * device with no real camera scene that would be a lie.
+ */
+@Composable
+private fun AddDeviceSection(
+    scannerVisible: Boolean,
+    onScan: () -> Unit,
+    pasted: String,
+    onPastedChange: (String) -> Unit,
+    onUsePayload: () -> Unit,
+) {
+    SectionTitle("Add a device")
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(
+            "Scan the pairing code shown by the other device, or use the link entry point below.",
+            color = Palette.Muted,
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        OutlinedButton(onClick = onScan) {
+            Text(if (scannerVisible) "Hide camera" else "Open camera scanner", color = Palette.Foreground)
+        }
+        OutlinedTextField(
+            value = pasted,
+            onValueChange = onPastedChange,
+            label = { Text("Link / paste entry point (udb:1:...)", color = Palette.Muted) },
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 96.dp),
+            textStyle = MaterialTheme.typography.bodySmall,
+            maxLines = 4,
+        )
+        Button(onClick = onUsePayload, enabled = pasted.isNotBlank()) {
+            Text("Pair with this code", color = Palette.Background)
+        }
+    }
+}
+
+/** Real CameraX + ML Kit scanning. The camera permission is asked for, not assumed. */
+@Composable
+private fun QrScanner(onResult: (String?) -> Unit) {
+    val context = LocalContext.current
+    var granted by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED,
+        )
+    }
+    var refused by remember { mutableStateOf(false) }
+    val request = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        granted = allowed
+        refused = !allowed
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (!granted) {
+            Button(onClick = { request.launch(Manifest.permission.CAMERA) }) {
+                Text("Allow camera", color = Palette.Background)
+            }
+            if (refused) {
+                Text("Camera permission was refused. Use the link entry point instead.", color = Palette.Bad,
+                    style = MaterialTheme.typography.bodySmall)
+            }
+        } else {
+            CameraQrView(onResult)
+        }
+    }
+}
+
+@Composable
+private fun CameraQrView(onResult: (String?) -> Unit) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val previewView = remember { PreviewView(context) }
+    val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+    var failure by remember { mutableStateOf<String?>(null) }
+    val scanner = remember {
+        BarcodeScanning.getClient(BarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build())
+    }
+
+    DisposableEffect(Unit) {
+        val providerFuture = ProcessCameraProvider.getInstance(context)
+        providerFuture.addListener({
+            val provider = try {
+                providerFuture.get()
+            } catch (e: Exception) {
+                failure = "The camera could not be opened: ${e.javaClass.simpleName}"
+                return@addListener
+            }
+            try {
+                val preview = Preview.Builder().build()
+                    .also { it.setSurfaceProvider(previewView.surfaceProvider) }
+                val analysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build()
+                    .also { reader ->
+                        reader.setAnalyzer(analysisExecutor) { image ->
+                            val mediaImage = image.image
+                            if (mediaImage == null) {
+                                image.close()
+                            } else {
+                                // ML Kit decodes the YUV planes itself from android.media.Image,
+                                // so no hand-rolled NV21 conversion is needed here.
+                                scanner.process(InputImage.fromMediaImage(mediaImage, image.imageInfo.rotationDegrees))
+                                    .addOnSuccessListener { codes ->
+                                        codes.firstOrNull { !it.rawValue.isNullOrBlank() }?.rawValue?.let(onResult)
+                                    }
+                                image.close()
+                            }
+                        }
+                    }
+                provider.unbindAll()
+                provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
+            } catch (e: Exception) {
+                failure = "Camera binding failed: ${e.javaClass.simpleName}"
+            }
+        }, ContextCompat.getMainExecutor(context))
+        onDispose {
+            scanner.close()
+            analysisExecutor.shutdown()
+            try {
+                if (providerFuture.isDone) providerFuture.get().unbindAll()
+            } catch (e: Exception) {
+                // Teardown of an already-released camera is not worth reporting.
+            }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(300.dp),
+    ) {
+        AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
+        failure?.let {
+            Text(it, color = Palette.Bad, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(8.dp))
+        }
+    }
+}
+
+@Composable
+private fun PairedSection(
+    runtime: UdbRuntime,
+    devices: List<DeviceView>,
+    diagnostics: String,
+    onRunDiagnostics: () -> Unit,
+) {
+    SectionTitle("Your devices")
+    if (devices.isEmpty()) {
+        Text(
+            "Nothing is paired yet. Every device listed here has completed a pairing run whose identity proof verified.",
+            color = Palette.Muted,
+            style = MaterialTheme.typography.bodyMedium,
+        )
+    } else {
+        // The whole list renders in the screen's own scroll container: no truncation,
+        // no "and 3 more".
+        devices.forEach { device ->
+            DeviceCard(
+                device = device,
+                onConnect = { runtime.connect(device.deviceId) },
+                onDisconnect = { runtime.disconnect(device.deviceId) },
+                onRevoke = { runtime.revoke(device.deviceId) },
+                onForget = { runtime.forget(device.deviceId) },
+                onRetry = { runtime.retry(device.deviceId) },
+            )
+        }
+    }
+
+    SectionTitle("Diagnostics")
+    HorizontalDivider(color = Palette.Line)
+    TextButton(onClick = onRunDiagnostics) { Text("Run protocol diagnostics", color = Palette.Foreground) }
+    Text(diagnostics, color = Palette.Muted, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+}
+
+@Composable
+private fun DeviceCard(
+    device: DeviceView,
+    onConnect: () -> Unit,
+    onDisconnect: () -> Unit,
+    onRevoke: () -> Unit,
+    onForget: () -> Unit,
+    onRetry: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Palette.Field, MaterialTheme.shapes.medium)
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(device.name, color = Palette.Foreground, style = MaterialTheme.typography.titleSmall)
+            Chip(device.state.label, stateColor(device.state))
+        }
+        LabeledValue("Platform", device.platform)
+        LabeledValue("Device id", device.deviceId)
+        device.endpoint?.let { LabeledValue("Endpoint", it) }
+        LabeledValue("Last connected", formatEpoch(device.lastConnectedAt))
+        LabeledValue("Seen", formatEpoch(device.lastSeen))
+        LabeledValue("Capabilities", if (device.capabilities.isEmpty()) "none advertised" else device.capabilities.joinToString(", "))
+        LabeledValue("Protocol", device.protocolVersion.toString())
+        device.note?.let { Text(it, color = Palette.Bad, style = MaterialTheme.typography.bodySmall) }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 4.dp)) {
+            when {
+                device.state.isConnected -> OutlinedButton(onClick = onDisconnect) {
+                    Text("Disconnect", color = Palette.Foreground)
+                }
+                device.state == DeviceState.CONNECTION_FAILED -> Button(onClick = onRetry) {
+                    Text("Retry", color = Palette.Background)
+                }
+                else -> Button(onClick = onConnect) { Text("Connect", color = Palette.Background) }
+            }
+            OutlinedButton(onClick = onRevoke) { Text("Revoke", color = Palette.Foreground) }
+            OutlinedButton(onClick = onForget) { Text("Forget", color = Palette.Foreground) }
+        }
+    }
+}
+
+/**
+ * Fed only by real NSD results. Nothing here can make a peer look trusted, paired or
+ * connected: an advertisement is not an identity.
+ */
+@Composable
+private fun NearbySection(devices: List<NearbyDevice>, discovering: Boolean) {
+    SectionTitle(if (discovering) "Nearby devices" else "Nearby devices (discovery stopped)")
+    if (devices.isEmpty()) {
+        Text(
+            "No UDB service seen on this network. An advertisement here proves presence only, never trust.",
+            color = Palette.Muted,
+            style = MaterialTheme.typography.bodyMedium,
+        )
+    } else {
+        devices.forEach { device ->
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Palette.Field, MaterialTheme.shapes.medium)
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(device.name, color = Palette.Foreground, style = MaterialTheme.typography.titleSmall)
+                    Chip(if (device.isPaired) "Paired" else "Available", Palette.Muted)
+                }
+                LabeledValue("Platform", device.platform)
+                LabeledValue("Device id", device.deviceId)
+                device.endpoint?.let { LabeledValue("Endpoint", it) }
+                LabeledValue("Capabilities", if (device.capabilities.isEmpty()) "none advertised" else device.capabilities.joinToString(", "))
+                LabeledValue("Protocol", device.protocolVersion.toString())
+            }
+        }
+    }
+}
+
+private fun formatEpoch(seconds: Long): String {
+    if (seconds <= 0L) return "never"
+    return java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US)
+        .format(java.util.Date(seconds * 1000L))
+}

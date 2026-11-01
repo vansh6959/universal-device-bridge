@@ -1,0 +1,23 @@
+[package]
+name = "udb-pair"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "UDB pairing: SPAKE2+ (RFC 9383) with UDB-specific identity and channel binding."
+
+[dependencies]
+udb-proto = { path = "../udb-proto" }
+udb-core = { path = "../udb-core" }
+thiserror = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+base64 = { workspace = true }
+zeroize = { workspace = true }
+hkdf = "0.12"
+# Pinned exactly: the pairing crypto must never move under us. See
+# docs/adr/0005-spake2plus.md for the provenance and verification record.
+pakery-spake2plus = { version = "=0.6.2", default-features = false, features = ["std"] }
+pakery-crypto = { version = "=0.6.2", default-features = false, features = ["p256"] }
+pakery-core = { version = "=0.6.2", default-features = false, features = ["std"] }
+rand_core = "0.10"
+getrandom = { version = "0.4", features = ["sys_rng"] }
