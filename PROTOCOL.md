@@ -90,6 +90,43 @@ and no byte is requested, before it says yes.
 `transfer_resume` and resume semantics are not offered by either receiver: Android and
 Windows both refuse `resume_from != 0`. Restart recovery is a later milestone.
 
+## Flow control
+
+Steps 5 and 6 above are paced, not fired. The acceptance names a window:
+
+```json
+{ "stream_id": 7, "accepted": true, "reason": null, "window_chunks": 16 }
+```
+
+`window_chunks` is how many chunks the receiver can hold without having written them
+yet, and it is **equal to that side's own buffer depth** - 16 on both platforms - so a
+sender that respects it cannot overflow the buffer it describes. The worst case a
+session can hold is therefore `window_chunks × the 1 MiB chunk ceiling` = 16 MiB per
+direction, and the typical case at the default 64 KiB chunk is 1 MiB.
+
+As the receiver writes chunks out it returns room:
+
+```json
+{ "stream_id": 7, "chunks": 4 }
+```
+
+on the `transfer_credit` type, one grant per quarter of the window. A sender at its
+window waits for the next grant instead of pushing more; a grant that never arrives
+fails the transfer within the same bound every other wait uses, and a
+`transfer_cancel` or `transfer_result` heard while waiting releases it immediately.
+`window_chunks` of 0 or absent means the peer predates flow control and the sender
+streams as it did in M1 and M2.
+
+Dropping a chunk is not part of this design. A chunk that arrives with a window the
+peer never granted is a protocol breach, counted and traced as one - and a chunk
+belonging to a *different* stream, which is what a sender that gave up leaves behind,
+is ignored rather than allowed to fail the transfer that came after it.
+
+The direction of the numbers matters for what is being measured. Emulator figures
+include the Android network path and the app's own disk; the loopback figures are the
+engine over real TLS on one machine. They are labelled separately in `diary.md` and
+never mixed in one claim.
+
 The lifecycle is the same in both directions and runs over the one Phase 1 session.
 Windows → Android writes into the Android app's private `files/received` directory;
 Android → Windows writes into the directory the Windows user chose in the native

@@ -257,10 +257,23 @@ struct TransferUpdate {
     /// Bytes this side has written to its own disk, for a receiving transfer.
     bytes_received: u64,
     total_bytes: u64,
+    /// Milliseconds since this transfer started, so the page can turn real byte
+    /// counts into a rate and an estimate instead of inventing one.
+    elapsed_ms: u64,
     sha256: String,
     peer_sha256: String,
     verified: bool,
     message: String,
+}
+
+/// How often a transfer may report itself to the screen. The data path is never
+/// slowed by this: an update per chunk would measure the emit, not the transfer.
+const UI_REFRESH: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Whether this progress moment deserves its own event: a throttled tick, a stage
+/// change, or the first and last byte of the transfer.
+fn worth_emitting(since_last: Option<std::time::Duration>, first_or_last: bool) -> bool {
+    first_or_last || since_last.map(|d| d >= UI_REFRESH).unwrap_or(true)
 }
 
 fn stage_name(stage: udb_net::TransferStage) -> &'static str {
@@ -272,6 +285,15 @@ fn stage_name(stage: udb_net::TransferStage) -> &'static str {
         S::AwaitingResult => "awaiting result",
         S::Done => "done",
     }
+}
+
+/// Wall-clock milliseconds, so a transfer line correlates with the peer's own
+/// `udb-transfer` log and with the session trace in the same file.
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Send one real file to a paired, connected device over the existing
@@ -333,6 +355,7 @@ async fn send_file_to_device(
         bytes_sent: 0,
         bytes_received: 0,
         total_bytes: total,
+        elapsed_ms: 0,
         sha256: String::new(),
         peer_sha256: String::new(),
         verified: false,
@@ -340,9 +363,41 @@ async fn send_file_to_device(
     };
     let req = TransferRequest::new(stream_id, source, udb_net::DEFAULT_CHUNK_SIZE);
     let emit_app = app.clone();
+    // One line per stage change, never per chunk: the phases are what a benchmark
+    // needs to separate hashing from streaming from verification, and a log line per
+    // chunk would measure the logging instead of the transfer.
+    let mut last_stage = "";
+    let mut first_byte = false;
+    let mut last_emit: Option<std::time::Instant> = None;
     let mut progress = |p: &udb_net::TransferProgress| {
-        base.stage = stage_name(p.stage);
-        base.bytes_sent = p.bytes_sent;
+        let stage = stage_name(p.stage);
+        let elapsed = started.elapsed();
+        let sent = p.bytes_sent;
+        if stage != last_stage {
+            last_stage = stage;
+            eprintln!(
+                "udb-transfer ts={} peer={device_id} stream={stream_id} ev=stage stage={stage} \
+                 bytes={sent} ms={}",
+                wall_ms(),
+                elapsed.as_millis()
+            );
+        }
+        if !first_byte && sent > 0 {
+            first_byte = true;
+            eprintln!(
+                "udb-transfer ts={} peer={device_id} stream={stream_id} ev=first_byte ms={}",
+                wall_ms(),
+                elapsed.as_millis()
+            );
+        }
+        let edge = stage != "streaming" || sent == 0 || sent >= p.total_bytes;
+        if !worth_emitting(last_emit.map(|t| t.elapsed()), edge) {
+            return;
+        }
+        last_emit = Some(std::time::Instant::now());
+        base.stage = stage;
+        base.bytes_sent = sent;
+        base.elapsed_ms = elapsed.as_millis() as u64;
         let _ = emit_app.emit("udb-transfer", base.clone());
     };
     let result = send_transfer(&mut io, &req, &mut progress).await;
@@ -358,6 +413,7 @@ async fn send_file_to_device(
                 bytes_sent: report.bytes_sent,
                 bytes_received: 0,
                 total_bytes: report.size,
+                elapsed_ms: took_ms,
                 sha256: report.sha256.clone(),
                 peer_sha256: report.received_sha256.clone(),
                 verified: report.verified,
@@ -371,6 +427,18 @@ async fn send_file_to_device(
                 ),
             };
             let _ = app.emit("udb-transfer", update.clone());
+            eprintln!(
+                "udb-transfer ts={} peer={} stream={stream_id} ev={} name={} bytes={} sha={} \
+                 peer_sha={} ms={}",
+                wall_ms(),
+                update.device_id,
+                if update.verified { "verified" } else { "unverified" },
+                update.name,
+                update.bytes_sent,
+                update.sha256,
+                update.peer_sha256,
+                took_ms,
+            );
             Ok(update)
         }
         Err(e) => {
@@ -382,12 +450,23 @@ async fn send_file_to_device(
                 bytes_sent: base.bytes_sent,
                 bytes_received: 0,
                 total_bytes: total,
+                elapsed_ms: started.elapsed().as_millis() as u64,
                 sha256: base.sha256.clone(),
                 peer_sha256: String::new(),
                 verified: false,
                 message: e.to_string(),
             };
             let _ = app.emit("udb-transfer", update.clone());
+            eprintln!(
+                "udb-transfer ts={} peer={} stream={stream_id} ev=failed name={} bytes={} ms={} \
+                 reason={}",
+                wall_ms(),
+                update.device_id,
+                update.name,
+                update.bytes_sent,
+                started.elapsed().as_millis(),
+                update.message,
+            );
             Err(e.to_string())
         }
     }
@@ -465,14 +544,37 @@ async fn accept_incoming_transfer(
         bytes_sent: 0,
         bytes_received: 0,
         total_bytes: total,
+        elapsed_ms: 0,
         sha256: begin.file_sha256.clone(),
         peer_sha256: String::new(),
         verified: false,
         message: String::new(),
     };
     let emit_app = app.clone();
+    // Same discipline as the sending side: a line when the first byte lands and a
+    // line at the verdict, nothing in between. The receive phase split is what the
+    // benchmark needs, and the peer's own log supplies the rest.
+    let mut first_byte = false;
+    let mut last_emit: Option<std::time::Instant> = None;
     let mut progress = |done: u64| {
+        let elapsed = started.elapsed();
+        if !first_byte && done > 0 {
+            first_byte = true;
+            eprintln!(
+                "udb-transfer ts={} peer={device_id} stream={stream_id} ev=first_byte ms={} \
+                 declared={}",
+                wall_ms(),
+                elapsed.as_millis(),
+                begin.size,
+            );
+        }
+        let edge = done == 0 || done >= total;
+        if !worth_emitting(last_emit.map(|t| t.elapsed()), edge) {
+            return;
+        }
+        last_emit = Some(std::time::Instant::now());
         base.bytes_received = done;
+        base.elapsed_ms = elapsed.as_millis() as u64;
         let _ = emit_app.emit("udb-transfer", base.clone());
     };
     let result = receive_announced_file(
@@ -496,6 +598,7 @@ async fn accept_incoming_transfer(
                 bytes_sent: 0,
                 bytes_received: received.size,
                 total_bytes: received.size,
+                elapsed_ms: took_ms,
                 sha256: begin.file_sha256.clone(),
                 peer_sha256: received.sha256.clone(),
                 verified: true,
@@ -510,6 +613,18 @@ async fn accept_incoming_transfer(
                 ),
             };
             let _ = app.emit("udb-transfer", update.clone());
+            eprintln!(
+                "udb-transfer ts={} peer={} stream={stream_id} ev=verified name={} bytes={} \
+                 sha={} peer_sha={} ms={} path={}",
+                wall_ms(),
+                update.device_id,
+                update.name,
+                update.bytes_received,
+                update.sha256,
+                update.peer_sha256,
+                took_ms,
+                received.path.display(),
+            );
             Ok(update)
         }
         Err(e) => {
@@ -521,12 +636,23 @@ async fn accept_incoming_transfer(
                 bytes_sent: 0,
                 bytes_received: base.bytes_received,
                 total_bytes: total,
+                elapsed_ms: started.elapsed().as_millis() as u64,
                 sha256: begin.file_sha256.clone(),
                 peer_sha256: String::new(),
                 verified: false,
                 message: e.to_string(),
             };
             let _ = app.emit("udb-transfer", update.clone());
+            eprintln!(
+                "udb-transfer ts={} peer={} stream={stream_id} ev=failed name={} bytes={} ms={} \
+                 reason={}",
+                wall_ms(),
+                update.device_id,
+                update.name,
+                update.bytes_received,
+                started.elapsed().as_millis(),
+                update.message,
+            );
             Err(e.to_string())
         }
     }

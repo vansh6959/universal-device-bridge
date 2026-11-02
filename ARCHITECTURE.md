@@ -116,6 +116,21 @@ handshake, no separate trust path.
 - **Bounded by construction.** One 64 KiB buffer for the sender's digest pass, one
   for its chunk pass, and a receiver that writes each chunk before asking for the
   next. A 32 MiB file measured +1.6 MB of working set on the sender.
+- **Flow control is named, not assumed.** The acceptance carries
+  `window_chunks`, equal to the receiving side's own buffer depth, and the receiver
+  returns room on `transfer_credit` as it consumes. The sender stops at its window
+  instead of filling a buffer and making the receiver throw bytes away: before this,
+  a stalled Android write dropped chunks past the 16-deep hand-off queue, and the
+  gap surfaced as a corrupt file. Memory per direction stays
+  `window_chunks × MAX_ROUTED_CHUNK_BYTES` = 16 MiB worst case, ~1 MiB at the
+  default chunk size. A window of 0 (an M1/M2 peer) means no pacing, so the field
+  cannot break an older counterpart.
+- **A dead transfer cannot poison the next one.** A chunk whose stream id is not the
+  accepted one is counted and ignored rather than failed: that is the residue of a
+  send the peer abandoned, and treating it as corruption made every later transfer on
+  the same session fail behind it. Cancellation and a returned verdict also release a
+  sender that is parked on the window, so a blocked producer cannot sit out its whole
+  timeout.
 - **Publish-on-verify.** Bytes go to `<name>.part`; only a matching independently
   computed SHA-256 renames it. Refusals write nothing.
 - Android's receiver lives in `TransferReceiver.kt` (pure JVM, no Android imports, so

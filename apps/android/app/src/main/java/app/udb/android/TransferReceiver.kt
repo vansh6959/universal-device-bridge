@@ -34,6 +34,16 @@ const val MAX_CHUNK_BYTES: Int = 1 shl 20
 const val DEFAULT_IDLE_TIMEOUT_MS: Long = 15_000L
 
 /**
+ * Chunks this side can hold un-consumed, and therefore how far ahead a sender may
+ * get. Equal to the reader's own buffer depth (`MAX_HANDED_DATA`), so a sender that
+ * respects the window cannot overflow it. Mirrors Rust's `TRANSFER_WINDOW_CHUNKS`.
+ */
+const val TRANSFER_WINDOW_CHUNKS: Int = 16
+
+/** Chunks consumed before this side grants more room: a quarter of the window. */
+const val CREDIT_GRANT_CHUNKS: Long = (TRANSFER_WINDOW_CHUNKS / 4).toLong()
+
+/**
  * Reduce a sender-supplied filename to something that cannot escape a directory.
  *
  * The path part is dropped first, so `../../etc/passwd` becomes `passwd`; then
@@ -142,6 +152,27 @@ class TransferReceiver(private val directory: File) {
                     "stream_id" to Protocol.JsonValue.of(offer.streamId),
                     "accepted" to Protocol.JsonValue.Bool(accepted),
                     "reason" to (reason?.let { Protocol.JsonValue.of(it) } ?: Protocol.JsonValue.JsonNull),
+                    // This side's own bound, in chunks. A sender that honours it can
+                    // never put more into the buffer than the buffer can hold, so the
+                    // queue stops being the place where a slow disk loses bytes.
+                    "window_chunks" to Protocol.JsonValue.of(
+                        if (accepted) TRANSFER_WINDOW_CHUNKS.toLong() else 0L
+                    ),
+                )
+            ),
+        )
+
+    /** Receiver -> sender: this many chunks have left this side's buffer. */
+    fun creditEnvelope(streamId: Long, chunks: Long): Protocol.Envelope =
+        Protocol.Envelope(
+            PairingEngine.PROTOCOL_VERSION,
+            Protocol.TYPE_TRANSFER_CREDIT,
+            "credit-$streamId-$chunks",
+            System.currentTimeMillis(),
+            Protocol.JsonValue.Obj(
+                mapOf(
+                    "stream_id" to Protocol.JsonValue.of(streamId),
+                    "chunks" to Protocol.JsonValue.of(chunks),
                 )
             ),
         )
@@ -209,6 +240,8 @@ class TransferReceiver(private val directory: File) {
         val digest = MessageDigest.getInstance("SHA-256")
         var written = 0L
         var failure: String? = null
+        var sinceGrant = 0L
+        var ignoredForeign = 0L
 
         try {
             staged.outputStream().buffered(CHUNK_BUFFER_BYTES).use { sink ->
@@ -217,11 +250,28 @@ class TransferReceiver(private val directory: File) {
                         failure = "cancelled by sender"
                         break
                     }
-                    val chunk = poll(idleTimeoutMillis)
-                    if (chunk == null) {
+                    val polled = poll(idleTimeoutMillis)
+                    if (polled == null) {
                         failure = "no chunk received within ${idleTimeoutMillis / 1000}s"
                         break
                     }
+                    val chunk =
+                        if (polled.streamId == offer.streamId) {
+                            polled
+                        } else {
+                            // Another transfer's chunk, still draining from a send
+                            // that was abandoned. It is not part of this file and
+                            // cannot be allowed to fail it: earlier milestones did
+                            // exactly that, and every later transfer on the same
+                            // session then failed behind it.
+                            ignoredForeign++
+                            SessionLog.line(
+                                "udb-transfer ts=${System.currentTimeMillis()} " +
+                                    "stream=${offer.streamId} ev=ignored_chunk " +
+                                    "foreign=${polled.streamId}",
+                            )
+                            continue
+                        }
                     failure = verifyChunk(chunk, offer, written)
                     if (failure != null) break
                     sink.write(chunk.data)
@@ -232,6 +282,12 @@ class TransferReceiver(private val directory: File) {
                             failure = "declared ${offer.size} bytes, received $written"
                         }
                         break
+                    }
+                    // Room has been made, so the sender may fill it.
+                    sinceGrant++
+                    if (sinceGrant >= CREDIT_GRANT_CHUNKS) {
+                        out(creditEnvelope(offer.streamId, sinceGrant))
+                        sinceGrant = 0L
                     }
                 }
             }
@@ -259,9 +315,6 @@ class TransferReceiver(private val directory: File) {
     }
 
     private fun verifyChunk(chunk: Protocol.Chunk, offer: TransferOffer, written: Long): String? {
-        if (chunk.streamId != offer.streamId) {
-            return "chunk carries stream ${chunk.streamId}, not the accepted ${offer.streamId}"
-        }
         if (chunk.data.size > MAX_CHUNK_BYTES) {
             return "chunk of ${chunk.data.size} bytes exceeds the $MAX_CHUNK_BYTES byte bound"
         }

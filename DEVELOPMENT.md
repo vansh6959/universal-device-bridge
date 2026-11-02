@@ -98,11 +98,15 @@ adb logcat -d -s UdbSession:I                        # Android
 Events: `pair_start`, `ready_sent`, `ready_recv`, `pair_done` (rekeys the pairing
 sid onto the session id), `register`, `serve_start`, `ping_sent`, `ping_recv`,
 `pong_sent`, `pong_recv`, `data_recv`, `data_malformed`, `data_dropped_no_consumer`,
-`data_dropped_too_large`, `data_dropped_queue_full`, `transfer_begin`,
-`transfer_offer_dropped`, `transfer_accept`, `transfer_result`,
+`data_dropped_too_large`, `data_dropped_queue_full`,
+`data_dropped_window_violation`, `transfer_begin`, `transfer_offer_dropped`,
+`transfer_accept`, `transfer_result`, `transfer_credit`, `transfer_credit_dropped`,
 `transfer_reply_dropped`, `transfer_cancel_recv`, `hb_summary`,
 `disconnect_recv`, `closed`. They carry
 ids, frame names, counters and timestamps only — never a secret.
+`data_dropped_window_violation` is the Android reader saying the peer sent past the
+window this side named; with a conforming sender it cannot happen, and it is a breach
+to count, not a flow-control mechanism to rely on.
 
 ### Reading a transfer across both logs
 
@@ -148,6 +152,32 @@ Windows stages the same way (`<name>.part` in the destination directory, renamed
 after its own digest matches) and never overwrites: a name that already exists there
 takes a numbered suffix. A decline, a disconnect mid-file, or a digest mismatch leaves
 no published file.
+
+### Measuring throughput
+
+Two instruments, and they answer different questions.
+
+```bash
+cargo run -p udb-net --example bench_transfer -- --size 33554432 --chunk 65536 --runs 3
+```
+
+This is the real transfer engine over rustls on a loopback TCP socket with real files,
+so it measures the engine: hashing, chunking, flow control, disk writes, verification.
+Each run prints one line with `hash_ms`, `ttfb_ms`, `stream_ms`, `verify_ms`,
+throughput, the time each side spent blocked on the other, the longest gap between two
+chunks, process CPU milliseconds and the peak working set. `--stall-ms 200
+--stall-every 4` inserts a slow consumer, which is how backpressure is shown to work
+rather than asserted. It is repeatable enough to compare a change against a baseline
+without a human in the loop; it is not a substitute for the apps, because it removes
+the Android network path and the consent step.
+
+For those, the apps are the instrument: the desktop writes `udb-transfer` lines into
+`apps/desktop/…/tauri-dev.log` (`ev=stage` per phase, `ev=first_byte`, `ev=verified`,
+`ev=ignored_chunk`), and the phone writes the same tag into `adb logcat`. The sender's
+`ms=` includes the time it waited for the other side to answer, so a raw throughput
+claim should come from `stream_ms`-equivalent numbers - the receiving side's own
+`ev=verified ms=`, or the sender's first byte to last byte - never from a wall clock
+that contains a person choosing a destination.
 
 ## Phase plan
 

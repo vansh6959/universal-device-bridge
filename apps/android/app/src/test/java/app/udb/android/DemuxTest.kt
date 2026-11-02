@@ -155,10 +155,10 @@ class DemuxTest {
         )
         assertTrue(
             "the refusal reason must be in the log: $lines",
-            lines.any { it.contains("ev=data_dropped_queue_full") },
+            lines.any { it.contains("ev=data_dropped_window_violation") },
         )
         assertEquals(
-            "a full buffer is backpressure, not a protocol error",
+            "an overrun is a peer ignoring the window, not a protocol error on this side",
             DeviceState.CONNECTED,
             conn.state,
         )

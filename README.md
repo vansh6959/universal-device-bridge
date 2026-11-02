@@ -30,19 +30,24 @@ Phase 1 (device ecosystem) is complete and Phase 2 is underway: QR pairing with 
 
 ### Verified builds (this machine, 2026-11-02)
 
-- **Rust workspace** — `cargo test --workspace`: **163 tests pass, 0 fail**,
+- **Rust workspace** — `cargo test --workspace`: **168 tests pass, 0 fail**,
   including a real TLS handshake with certificate pinning, a wrong-pin rejection
   test, the pairing transcript, live-session frame demultiplexing, and transfer
-  tests that cover both directions, the accept gate, corrupted and reordered
-  chunks, and every refusal path.
+  tests that cover both directions, the accept gate, window-based flow control,
+  corrupted and reordered chunks, and every refusal path.
 - **Desktop** — `npm run build` (tsc + Vite) succeeds; `cargo build` produces
   `apps/desktop/src-tauri/target/debug/desktop.exe`.
 - **Android** — `./gradlew assembleDebug testDebugUnitTest` is **BUILD
-  SUCCESSFUL**: `app-debug.apk` (~33 MB) and 135 JVM tests pass, including the
+  SUCCESSFUL**: `app-debug.apk` (~33 MB) and 143 JVM tests pass, including the
   shared framing vector `00000002016869` proving the Kotlin mirror matches Rust.
-- **Between the two real apps** — text, 1 MiB and 32 MiB files verified in both
-  directions with matching SHA-256 on each side, checked afterwards by
-  `Get-FileHash` and by the device's own `sha256sum`, not by the apps.
+- **Between the two real apps** — transfers verified in both directions with
+  matching SHA-256 computed independently at each end, checked afterwards by
+  `Get-FileHash` and by the device's own `sha256sum`, not by the apps. A 32 MiB
+  Windows → Android transfer, which failed three runs out of three before flow
+  control, now completes three out of three with `data_dropped=0` across 1,536
+  chunks. Engine throughput over real TLS on loopback reached 25.7–26.0 MiB/s at
+  1 GiB; through the emulator the same files move at 2.3–3.7 MB/s, which is the
+  emulator's network path, not the engine. See `diary.md` for the labelled numbers.
 
 
 ## Build prerequisites

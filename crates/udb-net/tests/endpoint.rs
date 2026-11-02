@@ -1055,6 +1055,9 @@ async fn peer_receives(
         } else {
             Some(decline_reason.to_string())
         },
+        // A peer in these tests is an M1/M2 device: it does not do flow control,
+        // so the sender must not wait for credit that will never come.
+        window_chunks: 0,
     };
     peer.send_envelope(&Envelope::new(
         MessageType::TransferAccept,
@@ -1453,6 +1456,10 @@ async fn peer_read_result(
         match env.kind {
             MessageType::Ping => pong_back(peer, env.id.clone()).await,
             MessageType::Pong => {}
+            // Flow control: the receiver is saying how many chunks it has consumed.
+            // A peer that sends a file has to be ready to hear this while it waits
+            // for the verdict, exactly as it is ready to hear a ping.
+            MessageType::TransferCredit => {}
             MessageType::TransferResult => {
                 let p: udb_proto::messages::TransferResultPayload =
                     serde_json::from_value(env.payload).unwrap();

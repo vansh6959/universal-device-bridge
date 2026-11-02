@@ -38,8 +38,8 @@ pub use tls::{
 };
 pub use transfer::{
     receive_announced_file, receive_file, sanitize_transfer_name, send_file, send_transfer,
-    sha256_hex, DEFAULT_CHUNK_SIZE, DEFAULT_IDLE_TIMEOUT, Received, TransferIo, TransferProgress,
-    TransferReport, TransferRequest, TransferStage,
+    sha256_hex, DEFAULT_CHUNK_SIZE, DEFAULT_IDLE_TIMEOUT, TRANSFER_WINDOW_CHUNKS, Received,
+    TransferIo, TransferProgress, TransferReport, TransferRequest, TransferStage,
 };
 
 pub use tokio_rustls;

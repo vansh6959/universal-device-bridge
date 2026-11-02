@@ -41,6 +41,11 @@ pub enum MessageType {
     /// an unsolicited incoming file impossible.
     TransferAccept,
     TransferComplete,
+    /// Receiver -> sender: this many more chunks may still be in flight. The
+    /// receiver grants credit as it consumes bytes, so a sender never queues more
+    /// than the receiver's bounded buffer can hold. Flow control by loss is not a
+    /// design: a chunk that has no credit is simply not sent yet.
+    TransferCredit,
     /// Receiver -> sender: the file's own SHA-256 and the verdict on it. Nothing
     /// counts as delivered until this says the digest matched.
     TransferResult,

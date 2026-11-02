@@ -661,6 +661,18 @@ class SessionConnection private constructor(
         transferReplies.poll(timeoutMillis, java.util.concurrent.TimeUnit.MILLISECONDS)
 
     /**
+     * Flow-control grants waiting to be read by the sender. Deep because credit
+     * arrives through a whole transfer, and small because a grant is a handful of
+     * bytes: the reader must never block to park one, and never needs to.
+     */
+    private val transferCredits =
+        java.util.concurrent.ArrayBlockingQueue<Protocol.Envelope>(64)
+
+    /** The peer's next credit grant, or null after the wait. */
+    fun takeTransferCredit(timeoutMillis: Long): Protocol.Envelope? =
+        transferCredits.poll(timeoutMillis, java.util.concurrent.TimeUnit.MILLISECONDS)
+
+    /**
      * Put one file chunk on the session as a data frame. It goes through the same
      * serialized writer as every other frame, so a chunk cannot splice into the
      * middle of a ping or a pong.
@@ -736,6 +748,11 @@ class SessionConnection private constructor(
                     if (!transferReplies.offer(envelope)) trace.emit("transfer_reply_dropped")
                 }
                 Protocol.TYPE_TRANSFER_COMPLETE -> Unit
+                Protocol.TYPE_TRANSFER_CREDIT -> {
+                    // Room the receiver has made for a transfer this side is sending.
+                    trace.emit("transfer_credit")
+                    if (!transferCredits.offer(envelope)) trace.emit("transfer_credit_dropped")
+                }
                 Protocol.TYPE_DISCONNECT -> {
                     trace.emit("disconnect_recv")
                     transition(DeviceState.OFFLINE, "peer disconnected")
@@ -763,11 +780,13 @@ class SessionConnection private constructor(
             }
             lastBeatMillis = System.currentTimeMillis()
             if (!dataQueue.offer(chunk)) {
-                // The consumer has fallen behind. Counted and traced, never
-                // silently dropped; M1 replaces this with real flow control.
+                // Only reachable if the peer ignored the window this side named, so
+                // it is a protocol breach rather than flow control. The byte is lost
+                // and the receiver's own offset check will fail the transfer loudly;
+                // a conforming sender cannot get here.
                 dataQueueDropped++
                 trace.dataDropped = dataQueueDropped
-                trace.emit("data_dropped_queue_full")
+                trace.emit("data_dropped_window_violation")
             } else {
                 val before = trace.dataRecv
                 trace.dataRecv = before + 1

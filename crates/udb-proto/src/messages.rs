@@ -60,6 +60,22 @@ pub struct TransferAcceptPayload {
     /// Why a refusal happened, for the sender's user. Never contains file content.
     #[serde(default)]
     pub reason: Option<String>,
+    /// How many chunks the receiver is willing to hold un-consumed at once. A
+    /// sender that sees a non-zero value stops at that many in flight and waits
+    /// for `transfer_credit`. Zero means the peer does not do flow control, which
+    /// is what an M1 or M2 receiver sends, and the sender then behaves as before.
+    #[serde(default)]
+    pub window_chunks: u64,
+}
+
+/// Receiver -> sender: this many chunks have left the receiver's buffer, so the
+/// sender may put that many more on the wire. Counted in chunks rather than bytes
+/// because a hostile `chunk_size` in the announcement cannot then grow the
+/// receiver's worst-case memory beyond `window_chunks * the chunk ceiling`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferCreditPayload {
+    pub stream_id: u64,
+    pub chunks: u64,
 }
 
 /// Receiver -> sender, after hashing the bytes it actually received.

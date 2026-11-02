@@ -83,7 +83,12 @@ data class SendingProgress(
     val size: Long,
     val bytesSent: Long,
     val stage: String,
+    /** Measured over the last couple of seconds, not since the transfer began. */
     val rateKiBps: Long,
+    /** Measured across the whole transfer so far. */
+    val avgKiBps: Long,
+    /** Null until there are enough real bytes to base an estimate on. */
+    val etaSeconds: Long?,
     val sha256: String,
     val error: String?,
 ) {
@@ -789,7 +794,18 @@ class UdbRuntime(private val context: Context) {
             stream.use { TransferSender.digestOf(it) }
         } catch (e: Exception) {
             transferNote = "Could not read $safeName: ${e.message}"
-            sending = SendingProgress(deviceId, safeName, 0L, 0L, "failed", 0L, "", e.message)
+            sending = SendingProgress(
+                deviceId = deviceId,
+                name = safeName,
+                size = 0L,
+                bytesSent = 0L,
+                stage = "failed",
+                rateKiBps = 0L,
+                avgKiBps = 0L,
+                etaSeconds = null,
+                sha256 = "",
+                error = e.message,
+            )
             sendingStreamId = null
             publish()
             return
@@ -802,6 +818,8 @@ class UdbRuntime(private val context: Context) {
             bytesSent = 0L,
             stage = "awaiting accept",
             rateKiBps = 0L,
+            avgKiBps = 0L,
+            etaSeconds = null,
             sha256 = read.sha256,
             error = null,
         )
@@ -814,6 +832,9 @@ class UdbRuntime(private val context: Context) {
 
         val startedAt = System.currentTimeMillis()
         var lastPublishedAt = 0L
+        var firstByteAt = 0L
+        // (wall ms, bytes) samples kept only long enough to measure a rolling rate.
+        val pace = ArrayDeque<Pair<Long, Long>>()
         val outcome = TransferSender.send(
             streamId = streamId,
             name = safeName,
@@ -828,21 +849,40 @@ class UdbRuntime(private val context: Context) {
             dataOut = { connection.sendTransferChunk(it) },
             awaitAccept = { wait -> awaitAnswer(connection, streamId, Protocol.TYPE_TRANSFER_ACCEPT, wait) },
             awaitResult = { wait -> awaitAnswer(connection, streamId, Protocol.TYPE_TRANSFER_RESULT, wait) },
+            awaitCredit = { wait -> waitForCredit(connection, streamId, wait) },
             cancelled = {
                 cancels.remove(streamId) || connection.state != DeviceState.CONNECTED
             },
             progress = { done ->
                 val now = System.currentTimeMillis()
+                if (firstByteAt == 0L && done > 0L) firstByteAt = now
+                pace.addLast(now to done)
+                while (pace.size > 2 && pace.first().first < now - ROLLING_WINDOW_MS) pace.removeFirst()
                 if (now - lastPublishedAt >= 250L || done == read.bytes) {
                     lastPublishedAt = now
-                    val ms = (now - startedAt).coerceAtLeast(1L)
+                    // Rolling rate over the last couple of seconds, average over the
+                    // transfer itself, and an estimate only once both exist to
+                    // support one. Time spent waiting for the other side to accept is
+                    // deliberately left out of all three.
+                    val span = now - pace.first().first
+                    val windowBytes = done - pace.first().second
+                    val rolling = if (span > 100L) windowBytes * 1000 / 1024 / span else 0L
+                    val ms = (now - firstByteAt).coerceAtLeast(1L)
+                    val avg = done * 1000 / 1024 / ms
+                    val eta = if (ms >= 1000L && done > 0L && done < read.bytes) {
+                        ((read.bytes - done) * ms / done / 1000L).coerceAtMost(36_000L)
+                    } else {
+                        null
+                    }
                     sending = SendingProgress(
                         deviceId = deviceId,
                         name = safeName,
                         size = read.bytes,
                         bytesSent = done,
                         stage = "streaming",
-                        rateKiBps = done * 1000 / 1024 / ms,
+                        rateKiBps = rolling,
+                        avgKiBps = avg,
+                        etaSeconds = eta,
                         sha256 = read.sha256,
                         error = null,
                     )
@@ -854,10 +894,18 @@ class UdbRuntime(private val context: Context) {
         val ms = System.currentTimeMillis() - startedAt
         when (outcome) {
             is SendOutcome.Verified -> {
+                val avg = if (ms > 0) outcome.bytes * 1000 / 1024 / ms else 0L
                 sending = SendingProgress(
-                    deviceId, safeName, outcome.bytes, outcome.bytes, "verified",
-                    if (ms > 0) outcome.bytes * 1000 / 1024 / ms else 0L,
-                    outcome.sha256, null,
+                    deviceId = deviceId,
+                    name = safeName,
+                    size = outcome.bytes,
+                    bytesSent = outcome.bytes,
+                    stage = "verified",
+                    rateKiBps = avg,
+                    avgKiBps = avg,
+                    etaSeconds = null,
+                    sha256 = outcome.sha256,
+                    error = null,
                 )
                 transferNote =
                     "Sent $safeName: ${outcome.bytes} bytes verified by the other device in $ms ms."
@@ -870,7 +918,16 @@ class UdbRuntime(private val context: Context) {
 
             is SendOutcome.Declined -> {
                 sending = SendingProgress(
-                    deviceId, safeName, read.bytes, 0L, "declined", 0L, read.sha256, outcome.reason,
+                    deviceId = deviceId,
+                    name = safeName,
+                    size = read.bytes,
+                    bytesSent = 0L,
+                    stage = "declined",
+                    rateKiBps = 0L,
+                    avgKiBps = 0L,
+                    etaSeconds = null,
+                    sha256 = read.sha256,
+                    error = outcome.reason,
                 )
                 transferNote = "The other device declined $safeName: ${outcome.reason}"
                 SessionLog.line(
@@ -881,8 +938,16 @@ class UdbRuntime(private val context: Context) {
 
             is SendOutcome.Failed -> {
                 sending = SendingProgress(
-                    deviceId, safeName, read.bytes, outcome.bytesSent, "failed", 0L,
-                    read.sha256, outcome.reason,
+                    deviceId = deviceId,
+                    name = safeName,
+                    size = read.bytes,
+                    bytesSent = outcome.bytesSent,
+                    stage = "failed",
+                    rateKiBps = 0L,
+                    avgKiBps = 0L,
+                    etaSeconds = null,
+                    sha256 = read.sha256,
+                    error = outcome.reason,
                 )
                 transferNote = "Send failed: ${outcome.reason}"
                 SessionLog.line(
@@ -914,6 +979,32 @@ class UdbRuntime(private val context: Context) {
      * an answer: a transfer must never be called delivered on someone else's
      * verdict.
      */
+    /**
+     * Room to keep sending, in chunks: 0 if none arrived in [waitMillis], and a
+     * negative number if the user cancelled or the session went away in the middle.
+     *
+     * It waits in short slices rather than one long block precisely so that a
+     * cancelled or dead transfer releases the sender instead of leaving it parked
+     * for the whole timeout.
+     */
+    private fun waitForCredit(
+        connection: SessionConnection,
+        streamId: Long,
+        waitMillis: Long,
+    ): Long {
+        val deadline = System.currentTimeMillis() + waitMillis
+        while (true) {
+            if (cancels.contains(streamId) || connection.state != DeviceState.CONNECTED) return -1L
+            val left = deadline - System.currentTimeMillis()
+            if (left <= 0L) return 0L
+            val grant = connection.takeTransferCredit(minOf(left, 500L))
+            if (grant != null) {
+                val chunks = TransferSender.parseCredit(grant, streamId)
+                if (chunks > 0L) return chunks
+            }
+        }
+    }
+
     private fun awaitAnswer(
         connection: SessionConnection,
         streamId: Long,
@@ -1154,6 +1245,9 @@ class UdbRuntime(private val context: Context) {
 
         /** Chunk size for outgoing files, matching the desktop's default. */
         private const val DEFAULT_SEND_CHUNK = 64 * 1024
+        /** How far back the displayed "current rate" looks. A shorter window spikes,
+         * a longer one is just the average under another name. */
+        private const val ROLLING_WINDOW_MS = 2000L
 
         fun phaseLabel(phase: PairPhase): String = when (phase) {
             PairPhase.START -> "Ready"

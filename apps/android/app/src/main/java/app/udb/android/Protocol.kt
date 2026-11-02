@@ -61,6 +61,10 @@ object Protocol {
     const val TYPE_TRANSFER_ACCEPT = "transfer_accept"
     const val TYPE_TRANSFER_COMPLETE = "transfer_complete"
     const val TYPE_TRANSFER_RESULT = "transfer_result"
+    /** Receiver -> sender: this many more chunks may be in flight. Mirrors Rust's
+     * `MessageType::TransferCredit`, and is what stops a slow write from turning
+     * into a dropped chunk. */
+    const val TYPE_TRANSFER_CREDIT = "transfer_credit"
     const val TYPE_TRANSFER_RESUME = "transfer_resume"
     const val TYPE_TRANSFER_CANCEL = "transfer_cancel"
     const val TYPE_ACK = "ack"
@@ -85,6 +89,7 @@ object Protocol {
         TYPE_CLIPBOARD_GET, TYPE_NOTIFY_PUSH, TYPE_NOTIFY_ACTION, TYPE_MEDIA_COMMAND,
         TYPE_MEDIA_STATE, TYPE_FS_LIST, TYPE_FS_GET, TYPE_TRANSFER_BEGIN,
         TYPE_TRANSFER_ACCEPT, TYPE_TRANSFER_COMPLETE, TYPE_TRANSFER_RESULT,
+        TYPE_TRANSFER_CREDIT,
         TYPE_TRANSFER_RESUME, TYPE_TRANSFER_CANCEL,
         TYPE_ACK, TYPE_ERROR, TYPE_PING, TYPE_PONG,
     )

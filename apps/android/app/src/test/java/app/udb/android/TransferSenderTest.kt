@@ -3,6 +3,7 @@ package app.udb.android
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -53,7 +54,12 @@ class TransferSenderTest {
 
     private fun streamOf(bytes: ByteArray): InputStream = ByteArrayInputStream(bytes)
 
-    private fun acceptEnvelope(streamId: Long, accepted: Boolean, reason: String?) =
+    private fun acceptEnvelope(
+        streamId: Long,
+        accepted: Boolean,
+        reason: String?,
+        windowChunks: Long = 0L,
+    ) =
         Protocol.Envelope(
             1,
             Protocol.TYPE_TRANSFER_ACCEPT,
@@ -64,6 +70,21 @@ class TransferSenderTest {
                     "stream_id" to Protocol.JsonValue.of(streamId),
                     "accepted" to Protocol.JsonValue.Bool(accepted),
                     "reason" to (reason?.let { Protocol.JsonValue.of(it) } ?: Protocol.JsonValue.JsonNull),
+                    "window_chunks" to Protocol.JsonValue.of(windowChunks),
+                )
+            ),
+        )
+
+    private fun creditEnvelope(streamId: Long, chunks: Long) =
+        Protocol.Envelope(
+            1,
+            Protocol.TYPE_TRANSFER_CREDIT,
+            "credit-$streamId-$chunks",
+            0L,
+            Protocol.JsonValue.Obj(
+                mapOf(
+                    "stream_id" to Protocol.JsonValue.of(streamId),
+                    "chunks" to Protocol.JsonValue.of(chunks),
                 )
             ),
         )
@@ -95,9 +116,12 @@ class TransferSenderTest {
         result: Protocol.Envelope? = null,
         open: (() -> InputStream)? = null,
         cancelled: () -> Boolean = { false },
+        windowChunks: Long = 0L,
+        credits: List<Long> = emptyList(),
         rec: Recorder = Recorder(),
     ): Pair<SendOutcome, Recorder> {
         val sha = TransferSender.digestOf(streamOf(payload)).sha256
+        val owed = java.util.concurrent.atomic.AtomicInteger(0)
         val outcome = TransferSender.send(
             streamId = streamId,
             name = name,
@@ -107,10 +131,20 @@ class TransferSenderTest {
             open = open ?: { streamOf(payload) },
             out = rec::sendEnvelope,
             dataOut = rec::sendData,
-            awaitAccept = { _ -> accept ?: acceptEnvelope(streamId, true, null) },
+            awaitAccept = { _ ->
+                accept ?: acceptEnvelope(streamId, true, null, windowChunks)
+            },
             awaitResult = { _ -> result ?: resultEnvelope(streamId, true, sha, payload.size.toLong()) },
+            awaitCredit = { _ ->
+                // Each call hands out the next scheduled grant, and never more than
+                // the sender is short on: the test can therefore see whether the
+                // sender stopped at the window at all.
+                val at = owed.getAndIncrement()
+                if (at < credits.size) credits[at] else 0L
+            },
             cancelled = cancelled,
             progress = {},
+            creditWaitMillis = 200L,
         )
         return outcome to rec
     }
@@ -171,6 +205,7 @@ class TransferSenderTest {
             // The peer says nothing at all.
             awaitAccept = { _ -> null },
             awaitResult = { _ -> null },
+            awaitCredit = { 0L },
             cancelled = { false },
             progress = {},
         )
@@ -249,6 +284,7 @@ class TransferSenderTest {
             dataOut = rec::sendData,
             awaitAccept = { _ -> acceptEnvelope(6161, true, null) },
             awaitResult = { _ -> resultEnvelope(6161, true, shaHex(payload), size.toLong()) },
+            awaitCredit = { 0L },
             cancelled = { false },
             progress = { done -> seen.add(done) },
         )
@@ -284,6 +320,7 @@ class TransferSenderTest {
             dataOut = rec::sendData,
             awaitAccept = { _ -> acceptEnvelope(7171, true, null) },
             awaitResult = { _ -> null },
+            awaitCredit = { 0L },
             cancelled = { false },
             progress = {},
         )
@@ -311,6 +348,7 @@ class TransferSenderTest {
             dataOut = { bytes -> produced++; rec.sendData(bytes) },
             awaitAccept = { _ -> acceptEnvelope(8181, true, null) },
             awaitResult = { _ -> null },
+            awaitCredit = { 0L },
             // The user cancels once two chunks have gone out.
             cancelled = { produced >= 2 },
             progress = {},
@@ -349,6 +387,7 @@ class TransferSenderTest {
             awaitAccept = { _ -> acceptEnvelope(9191, true, null) },
             // The receiver goes silent after taking the file.
             awaitResult = { _ -> null },
+            awaitCredit = { 0L },
             cancelled = { false },
             progress = {},
         )
@@ -391,10 +430,76 @@ class TransferSenderTest {
             dataOut = rec::sendData,
             awaitAccept = { _ -> acceptEnvelope(1010, true, null) },
             awaitResult = { _ -> resultEnvelope(1010, true, shaHex(payload), 1L) },
+            awaitCredit = { 0L },
             cancelled = { false },
             progress = {},
         )
         val members = (rec.envelopes.first().payload as Protocol.JsonValue.Obj).members
         assertEquals("holiday photo.jpg", (members["name"] as Protocol.JsonValue.Str).value)
+    }
+
+    @Test
+    fun aSenderStopsAtTheWindowUntilTheReceiverGrantsRoom() {
+        val payload = ByteArray(48) { (it % 251).toByte() }
+        val (outcome, rec) = run(
+            payload,
+            chunkSize = 8,
+            windowChunks = 2,
+            credits = listOf(2, 2),
+        )
+        assertTrue("the paced send must finish: ", outcome is SendOutcome.Verified)
+        assertEquals(6, rec.chunks().size)
+        // Nothing beyond the window was ever handed over: two, then two more after
+        // each grant.
+        assertEquals(0L, rec.chunks()[0].offset)
+        assertEquals(40L, rec.chunks().last().offset)
+    }
+
+    @Test
+    fun aSenderThatIsGrantedNothingStopsInsteadOfFillingThePipe() {
+        val payload = ByteArray(48) { (it % 251).toByte() }
+        val (outcome, rec) = run(payload, chunkSize = 8, windowChunks = 2, credits = emptyList())
+        val failed = outcome as? SendOutcome.Failed
+        assertNotNull("a receiver that stops making room must fail the transfer", failed)
+        assertTrue(failed!!.reason, failed.reason.contains("room"))
+        assertEquals(
+            "exactly the window crossed, and not the whole file",
+            2,
+            rec.chunks().size,
+        )
+        // The receiver was told, so it is not left waiting for bytes that will not come.
+        assertEquals(
+            Protocol.TYPE_TRANSFER_CANCEL,
+            rec.envelopes.last().normalizedType(),
+        )
+    }
+
+    @Test
+    fun anAcceptanceWithoutAWindowStillStreamsTheWholeFile() {
+        // The compatibility path: an M1/M2 receiver names no window, and the
+        // sender must not sit waiting for credit that will never be sent.
+        val payload = ByteArray(48) { (it % 251).toByte() }
+        val (outcome, rec) = run(payload, chunkSize = 8)
+        assertTrue("outcome=$outcome", outcome is SendOutcome.Verified)
+        assertEquals(6, rec.chunks().size)
+    }
+
+    @Test
+    fun aNegativeGrantEndsTheSendWithoutWaitingOutTheClock() {
+        // The caller signals "stop asking" with a negative grant: a cancellation or a
+        // lost session must release a blocked sender immediately, not at the timeout.
+        val payload = ByteArray(48) { (it % 251).toByte() }
+        val (outcome, rec) = run(payload, chunkSize = 8, windowChunks = 2, credits = listOf(-1L))
+        val failed = outcome as? SendOutcome.Failed
+        assertNotNull("a cancelled wait must end the send", failed)
+        assertTrue(failed!!.reason, failed.reason.contains("cancelled"))
+        assertEquals(2, rec.chunks().size)
+    }
+
+    @Test
+    fun creditForAnotherStreamIsNotCountedAsRoom() {
+        assertEquals(0L, TransferSender.parseCredit(creditEnvelope(7, 3), 8))
+        assertEquals(3L, TransferSender.parseCredit(creditEnvelope(7, 3), 7))
+        assertNull(TransferSender.parseAccept(creditEnvelope(7, 3)))
     }
 }

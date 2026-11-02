@@ -20,7 +20,8 @@ use udb_net::{
     MAX_ROUTED_CHUNK_BYTES,
 };
 use udb_proto::messages::{
-    TransferAcceptPayload, TransferBeginPayload, TransferCompletePayload, TransferResultPayload,
+    TransferAcceptPayload, TransferBeginPayload, TransferCompletePayload, TransferCreditPayload,
+    TransferResultPayload,
 };
 use udb_proto::{Chunk, Envelope, MessageType};
 
@@ -104,11 +105,23 @@ fn begin_frame(
     )
 }
 
+/// A legacy peer's acceptance: no window, so the sender streams everything it has
+/// and flow control is not in play. This is what an M1 or M2 receiver answers.
 fn accept_frame(stream_id: u64, accepted: bool, reason: Option<&str>) -> Envelope {
+    accept_frame_window(stream_id, accepted, reason, 0)
+}
+
+fn accept_frame_window(
+    stream_id: u64,
+    accepted: bool,
+    reason: Option<&str>,
+    window_chunks: u64,
+) -> Envelope {
     let p = TransferAcceptPayload {
         stream_id,
         accepted,
         reason: reason.map(str::to_string),
+        window_chunks,
     };
     Envelope::new(
         MessageType::TransferAccept,
@@ -493,7 +506,7 @@ async fn an_announced_file_whose_sender_vanished_stops_waiting_and_publishes_not
 }
 
 #[tokio::test]
-async fn an_announced_transfer_refuses_a_chunk_from_another_stream() {
+async fn a_chunk_from_another_stream_is_ignored_and_never_written() {
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("crossed.bin");
     let payload = b"1234".to_vec();
@@ -512,11 +525,19 @@ async fn an_announced_transfer_refuses_a_chunk_from_another_stream() {
     let mut drop_note = |_done: u64| {};
     let (_, recv_res) = tokio::join!(
         async {
-            // A chunk belonging to a different stream, arriving on this session.
+            // A chunk belonging to a different stream, arriving on this session:
+            // the leftover of a transfer the sender gave up on. Failing the
+            // accepted stream over it used to poison every later transfer on the
+            // same session, so it is dropped and counted instead.
             client
-                .send_chunk(&Chunk::new(99, 0, 0, payload.clone(), true))
+                .send_chunk(&Chunk::new(99, 0, 0, b"XXXX".to_vec(), true))
                 .await
                 .unwrap();
+            client
+                .send_chunk(&Chunk::new(62, 0, 0, payload.clone(), true))
+                .await
+                .unwrap();
+            client.send_envelope(&complete_frame(62, &sha)).await.unwrap();
         },
         receive_announced_file(
             &mut server,
@@ -526,17 +547,10 @@ async fn an_announced_transfer_refuses_a_chunk_from_another_stream() {
             &mut drop_note,
         ),
     );
-    let err = recv_res.unwrap_err();
-    assert!(matches!(err, NetError::Integrity), "got {err:?}");
-    assert_eq!(
-        dir.path()
-            .read_dir()
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .count(),
-        0,
-        "a refused stream must leave nothing behind"
-    );
+    let received = recv_res.expect("a foreign chunk must not fail this transfer");
+    assert_eq!(received.size, 4, "only the accepted stream's bytes are kept");
+    assert_eq!(received.sha256, sha);
+    assert_eq!(std::fs::read(&received.path).unwrap(), payload);
 }
 
 #[tokio::test]
@@ -808,7 +822,7 @@ async fn a_wrong_offset_is_refused() {
 }
 
 #[tokio::test]
-async fn an_unexpected_stream_id_is_refused() {
+async fn a_stray_chunk_from_another_stream_does_not_poison_the_transfer() {
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("wrongstream.bin");
     let payload = vec![9u8; 4];
@@ -828,17 +842,22 @@ async fn an_unexpected_stream_id_is_refused() {
                 .await
                 .unwrap();
             read_accept(&mut client).await;
-            // Another transfer's stream on this session.
+            // Another transfer's stream on this session, then this one's own byte.
             client
                 .send_chunk(&Chunk::new(999, 0, 0, payload.clone(), true))
                 .await
                 .unwrap();
+            client
+                .send_chunk(&Chunk::new(25, 0, 0, payload.clone(), true))
+                .await
+                .unwrap();
+            client.send_envelope(&complete_frame(25, &sha)).await.unwrap();
         },
         receive_file(&mut server, &dest),
     );
-    let err = recv_res.unwrap_err();
-    assert!(matches!(err, NetError::Integrity), "got {err:?}");
-    assert_left_nothing(dir.path(), "wrongstream.bin");
+    let received = recv_res.expect("a foreign stream must not end this transfer");
+    assert_eq!(received.sha256, sha);
+    assert_eq!(std::fs::read(&received.path).unwrap(), payload);
 }
 
 #[tokio::test]
@@ -1214,4 +1233,208 @@ async fn a_failed_transfer_leaves_the_session_usable_for_the_next_one() {
     assert!(report.verified);
     assert_eq!(received.sha256, report.sha256);
     assert_eq!(std::fs::read(&received.path).unwrap(), payload);
+}
+
+// ---------------------------------------------------------------------------
+// M3 flow control: the receiver decides how far ahead the sender may get, and
+// a byte is never dropped to make room for another one.
+// ---------------------------------------------------------------------------
+
+fn credit_frame(stream_id: u64, chunks: u64) -> Envelope {
+    Envelope::new(
+        MessageType::TransferCredit,
+        format!("credit-{stream_id}-{chunks}"),
+        0,
+        serde_json::to_value(TransferCreditPayload { stream_id, chunks }).unwrap(),
+    )
+}
+
+fn cancel_frame(stream_id: u64) -> Envelope {
+    Envelope::new(
+        MessageType::TransferCancel,
+        format!("cancel-{stream_id}"),
+        0,
+        serde_json::json!({ "stream_id": stream_id }),
+    )
+}
+
+async fn next_chunk(s: &mut Server) -> Chunk {
+    match s.next_inbound().await.unwrap() {
+        Inbound::Data(c) => c,
+        Inbound::Control(e) => panic!("expected a chunk, got {:?}", e.kind),
+    }
+}
+
+#[tokio::test]
+async fn a_sender_holds_at_the_window_until_the_receiver_grants_credit() {
+    let dir = tempfile::tempdir().unwrap();
+    // Six chunks with a window of two: the receiver must never be handed a third
+    // before it has said it made room.
+    let payload = binary_payload(48);
+    let sha = sha256_hex(&payload);
+    let src = write_temp(dir.path(), "paced.bin", &payload);
+    let (mut client, mut server) = tls_pair().await;
+
+    let send = {
+        let r = request(70, &src, 8);
+        tokio::spawn(async move { send_transfer(&mut client, &r, &mut silent).await })
+    };
+    read_begin(&mut server).await;
+    server.send_envelope(&accept_frame_window(70, true, None, 2)).await.unwrap();
+
+    assert_eq!(next_chunk(&mut server).await.seq, 0);
+    assert_eq!(next_chunk(&mut server).await.seq, 1);
+    assert_no_chunk(&mut server, Duration::from_millis(300)).await;
+
+    // Room made releases exactly that much, and no more.
+    server.send_envelope(&credit_frame(70, 2)).await.unwrap();
+    assert_eq!(next_chunk(&mut server).await.seq, 2);
+    assert_eq!(next_chunk(&mut server).await.seq, 3);
+    assert_no_chunk(&mut server, Duration::from_millis(300)).await;
+
+    server.send_envelope(&credit_frame(70, 2)).await.unwrap();
+    assert_eq!(next_chunk(&mut server).await.seq, 4);
+    assert_eq!(next_chunk(&mut server).await.seq, 5);
+    let done = match server.next_inbound().await.unwrap() {
+        Inbound::Control(e) => e,
+        Inbound::Data(_) => panic!("completion expected, another chunk arrived"),
+    };
+    assert_eq!(done.kind, MessageType::TransferComplete);
+    server.send_envelope(&result_frame(70, true, &sha, 48)).await.unwrap();
+
+    let report = send.await.unwrap().expect("the paced transfer must finish");
+    assert!(report.verified);
+    assert_eq!(report.bytes_sent, 48);
+}
+
+#[tokio::test]
+async fn a_sender_that_gets_no_credit_fails_instead_of_hanging() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(64);
+    let src = write_temp(dir.path(), "stalled.bin", &payload);
+    let (mut client, mut server) = tls_pair().await;
+
+    let r = {
+        let mut r = request(71, &src, 8);
+        // The credit wait is bounded like every other wait in a transfer.
+        r.result_timeout = SHORT;
+        r
+    };
+    let send = tokio::spawn(async move { send_transfer(&mut client, &r, &mut silent).await });
+    read_begin(&mut server).await;
+    server.send_envelope(&accept_frame_window(71, true, None, 1)).await.unwrap();
+    // The window is taken by the first chunk and never released.
+    next_chunk(&mut server).await;
+
+    let err = send.await.unwrap().unwrap_err();
+    assert!(matches!(err, NetError::Timeout), "expected a timeout, got {err:?}");
+}
+
+#[tokio::test]
+async fn a_cancellation_releases_a_sender_waiting_for_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(64);
+    let src = write_temp(dir.path(), "cancelled-while-blocked.bin", &payload);
+    let (mut client, mut server) = tls_pair().await;
+
+    let r = {
+        let mut r = request(73, &src, 8);
+        // Long on purpose: the test passes only if cancellation, not the clock, ends it.
+        r.result_timeout = LONG;
+        r
+    };
+    let send = tokio::spawn(async move { send_transfer(&mut client, &r, &mut silent).await });
+    read_begin(&mut server).await;
+    server.send_envelope(&accept_frame_window(73, true, None, 1)).await.unwrap();
+    next_chunk(&mut server).await;
+    server.send_envelope(&cancel_frame(73)).await.unwrap();
+
+    let text = send.await.unwrap().unwrap_err().to_string();
+    assert!(text.contains("cancelled"), "the cancel must reach the sender: {text}");
+}
+
+#[tokio::test]
+async fn a_dead_socket_releases_a_sender_waiting_for_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(64);
+    let src = write_temp(dir.path(), "peer-went-away.bin", &payload);
+    let (mut client, mut server) = tls_pair().await;
+
+    let r = {
+        let mut r = request(74, &src, 8);
+        r.result_timeout = LONG;
+        r
+    };
+    let send = tokio::spawn(async move { send_transfer(&mut client, &r, &mut silent).await });
+    read_begin(&mut server).await;
+    server.send_envelope(&accept_frame_window(74, true, None, 1)).await.unwrap();
+    next_chunk(&mut server).await;
+    // The peer vanishes while this side is blocked on the window. Nothing may keep
+    // the transfer alive past that.
+    drop(server);
+
+    let err = send.await.unwrap().unwrap_err();
+    assert!(!matches!(err, NetError::Timeout), "must not sit in the wait: {err:?}");
+}
+
+#[tokio::test]
+async fn the_receiver_grants_credit_as_it_consumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("granting.bin");
+    // More chunks than the grant threshold, so the receiver has to speak up.
+    let payload = binary_payload(8 * (udb_net::transfer::CREDIT_GRANT_CHUNKS as usize + 1));
+    let sha = sha256_hex(&payload);
+    let (mut client, mut server) = tls_pair().await;
+
+    let mut note = |_done: u64| {};
+    let begin = udb_proto::messages::TransferBeginPayload {
+        stream_id: 72,
+        name: "granting.bin".into(),
+        size: payload.len() as u64,
+        chunk_size: 8,
+        file_sha256: sha.clone(),
+        resume_from: 0,
+        mime: None,
+    };
+    let (_, recv_res) = tokio::join!(
+        async {
+            let accepted = read_accept(&mut client).await;
+            assert!(
+                accepted.window_chunks > 0,
+                "an accepting receiver must name its window"
+            );
+            for (seq, piece) in payload.chunks(8).enumerate() {
+                let last = seq * 8 + piece.len() >= payload.len();
+                client
+                    .send_chunk(&Chunk::new(72, seq as u64, (seq * 8) as u64, piece.to_vec(), last))
+                    .await
+                    .unwrap();
+            }
+            client.send_envelope(&complete_frame(72, &sha)).await.unwrap();
+        },
+        receive_announced_file(&mut server, &begin, &dest, udb_net::DEFAULT_IDLE_TIMEOUT, &mut note),
+    );
+    let received = recv_res.expect("the file must arrive");
+    assert_eq!(received.sha256, sha);
+
+    // The receiver announced a window and then paid credit for what it consumed.
+    let mut granted = 0u64;
+    for _ in 0..6 {
+        match client.next_inbound().await.unwrap() {
+            Inbound::Control(e) if e.kind == MessageType::TransferCredit => {
+                granted += serde_json::from_value::<TransferCreditPayload>(e.payload)
+                    .unwrap()
+                    .chunks;
+            }
+            Inbound::Control(other) => panic!("expected credit, got {:?}", other.kind),
+            Inbound::Data(_) => continue,
+        }
+        if granted > 0 {
+            break;
+        }
+    }
+    assert_eq!(
+        granted, udb_net::transfer::CREDIT_GRANT_CHUNKS,
+        "a quarter of the window must come back as credit once consumed"
+    );
 }

@@ -30,6 +30,9 @@ object TransferSender {
     const val ACCEPT_WAIT_MS: Long = 130_000L
     /** How long to wait for the peer's digest of what it wrote. */
     const val RESULT_WAIT_MS: Long = 60_000L
+    /** How long to wait for the receiver to make room before giving up. Matches the
+     * receiver's own idle bound, so both sides call the same transfer dead. */
+    const val CREDIT_WAIT_MS: Long = 15_000L
 
     private const val READ_BUFFER = 64 * 1024
 
@@ -103,7 +106,7 @@ object TransferSender {
         Protocol.JsonValue.Obj(mapOf("stream_id" to Protocol.JsonValue.of(streamId))),
     )
 
-    data class PeerAccept(val accepted: Boolean, val reason: String?)
+    data class PeerAccept(val accepted: Boolean, val reason: String?, val windowChunks: Long)
     data class PeerVerdict(
         val verified: Boolean,
         val actualSha256: String,
@@ -117,7 +120,18 @@ object TransferSender {
         val members = (envelope.payload as? Protocol.JsonValue.Obj)?.members ?: return null
         val accepted = (members["accepted"] as? Protocol.JsonValue.Bool)?.value ?: return null
         val reason = (members["reason"] as? Protocol.JsonValue.Str)?.value
-        return PeerAccept(accepted, reason)
+        // Absent means an M1/M2 receiver: no flow control, send as before.
+        val window = (members["window_chunks"] as? Protocol.JsonValue.Num)?.literal?.toLongOrNull() ?: 0L
+        return PeerAccept(accepted, reason, window)
+    }
+
+    /** Chunks the peer has released, or 0 if none arrived in [waitMillis]. */
+    fun parseCredit(envelope: Protocol.Envelope?, streamId: Long): Long {
+        if (envelope == null || envelope.normalizedType() != Protocol.TYPE_TRANSFER_CREDIT) return 0L
+        val members = (envelope.payload as? Protocol.JsonValue.Obj)?.members ?: return 0L
+        val forStream = (members["stream_id"] as? Protocol.JsonValue.Num)?.literal?.toLongOrNull()
+        if (forStream != streamId) return 0L
+        return (members["chunks"] as? Protocol.JsonValue.Num)?.literal?.toLongOrNull() ?: 0L
     }
 
     /** The peer's own digest of the bytes it wrote, and its verdict on them. */
@@ -146,8 +160,13 @@ object TransferSender {
         dataOut: (ByteArray) -> Unit,
         awaitAccept: (Long) -> Protocol.Envelope?,
         awaitResult: (Long) -> Protocol.Envelope?,
+        /** Blocks up to the given millis for room to send. Returns the chunks the
+         * peer granted, 0 if none arrived, and a negative number if this side should
+         * stop waiting because the user or the session ended the transfer. */
+        awaitCredit: (Long) -> Long,
         cancelled: () -> Boolean,
         progress: (Long) -> Unit,
+        creditWaitMillis: Long = CREDIT_WAIT_MS,
     ): SendOutcome {
         val startedAt = System.currentTimeMillis()
         val pieces = chunkSize.coerceIn(1, MAX_CHUNK_BYTES)
@@ -163,6 +182,12 @@ object TransferSender {
         }
 
         var sent = 0L
+        // Flow control: the receiver named how many chunks it can hold, and this
+        // side never gets more than that far ahead of its consumption. A window of
+        // zero is a receiver that predates flow control, and the transfer proceeds
+        // exactly as it always did.
+        val window = accept.windowChunks
+        var inFlight = 0L
         val stream: InputStream = try {
             open()
         } catch (e: Exception) {
@@ -187,7 +212,29 @@ object TransferSender {
                 }
                 offset = sent
                 val isFinal = sent + filled >= size
+                // Wait for room rather than filling a buffer the receiver has not
+                // read yet. This is what turns a slow disk into a slower sender
+                // instead of a lost chunk.
+                while (window > 0L && inFlight >= window) {
+                    val granted = awaitCredit(creditWaitMillis)
+                    if (granted < 0L) {
+                        // The user cancelled, or the session went away, while this
+                        // side was waiting for room. A blocked sender must still be
+                        // able to stop.
+                        abandon(streamId, out, "cancelled while waiting for room")
+                        return SendOutcome.Failed("cancelled while waiting for room", sent)
+                    }
+                    if (granted <= 0L) {
+                        abandon(streamId, out, "the receiver stopped making room")
+                        return SendOutcome.Failed(
+                            "the receiver granted no room within ${creditWaitMillis / 1000}s",
+                            sent,
+                        )
+                    }
+                    inFlight = (inFlight - granted).coerceAtLeast(0L)
+                }
                 dataOut(Protocol.encodeChunk(streamId, seq, offset, isFinal, buffer.copyOf(filled)))
+                inFlight++
                 sent += filled
                 seq += 1
                 progress(sent)

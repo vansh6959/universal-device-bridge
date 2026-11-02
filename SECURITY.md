@@ -118,6 +118,13 @@ formatting a real emitted offer cannot contain its own secret.
   reserved characters are removed, surrounding dots and spaces are trimmed, the name
   is capped, and an empty result becomes a placeholder. Existing files are never
   overwritten — a collision takes a numbered name.
+- Flow control changes pacing, not permission. `window_chunks` in an acceptance and
+  the `transfer_credit` that follows it are written by the receiver after its own user
+  agreed; a peer cannot use them to make this side accept or write anything, and a
+  sender that ignores the window is met with a counted violation rather than a bigger
+  buffer. The bound is explicit: `window_chunks × MAX_ROUTED_CHUNK_BYTES` per direction
+  (16 MiB worst case, ~1 MiB at the default 64 KiB chunk), so a fast peer and a slow
+  disk cannot grow a process's memory without limit.
 - Android writes to app-private storage (`files/received`, mode `0600`) and requests
   no storage permission. Received files are not opened, executed, or media-scanned.
 - Both directions are covered by the same rules: Windows is now also a receiver, and

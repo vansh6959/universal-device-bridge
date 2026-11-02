@@ -133,14 +133,34 @@ type TransferUpdate = {
   bytes_sent: number;
   bytes_received: number;
   total_bytes: number;
+  elapsed_ms: number;
   sha256: string;
   peer_sha256: string;
   verified: boolean;
   message: string;
 };
 
-const STATE_LABELS: Record<DeviceState, string> = {
-  offline: "Offline",
+/** Bytes per second over the most recent `windowMs` of samples. With too few
+ * samples to measure a window, the overall rate is the honest answer. */
+function recentRate(samples: Array<{ ms: number; bytes: number }>, windowMs: number) {
+  if (samples.length < 2) return 0;
+  const end = samples[samples.length - 1];
+  const start =
+    [...samples].reverse().find((s) => end.ms - s.ms >= windowMs) ?? samples[0];
+  const elapsed = end.ms - start.ms;
+  if (elapsed <= 0) return 0;
+  return ((end.bytes - start.bytes) / elapsed) * 1000;
+}
+
+/** A finish estimate, and only once there are enough real bytes to base one on. */
+function etaSeconds(t: TransferUpdate, bytes: number) {
+  if (t.elapsed_ms < 1000 || bytes <= 0 || t.total_bytes <= bytes) return null;
+  const avg = bytes / t.elapsed_ms;
+  if (avg <= 0) return null;
+  return Math.round((t.total_bytes - bytes) / avg / 1000);
+}
+
+const STATE_LABELS: Record<DeviceState, string> = {  offline: "Offline",
   discovering: "Discovering",
   available: "Available",
   pairing: "Pairing",
@@ -179,6 +199,9 @@ export default function App() {
   const [selftestResult, setSelftestResult] = useState<string | null>(null);
 
   const [transfer, setTransfer] = useState<TransferUpdate | null>(null);
+  // The transfer's own (elapsed ms, bytes) history. Every number in the rate and
+  // the estimate is measured from these and from real byte counts.
+  const paceRef = useRef<Array<{ ms: number; bytes: number; total: number }>>([]);
   const [transferBusy, setTransferBusy] = useState(false);
   const [transferError, setTransferError] = useState<string | null>(null);
   const [incoming, setIncoming] = useState<IncomingOffer | null>(null);
@@ -363,7 +386,16 @@ export default function App() {
     let unlisten: UnlistenFn | null = null;
     let cancelled = false;
     listen<TransferUpdate>("udb-transfer", (e) => {
-      if (!cancelled) setTransfer(e.payload);
+      if (cancelled) return;
+      const t = e.payload;
+      const bytes = t.direction === "from_android" ? t.bytes_received : t.bytes_sent;
+      const last = paceRef.current[paceRef.current.length - 1];
+      // Bytes going backwards, or a finished count, means a new transfer started.
+      if (!last || bytes < last.bytes || last.bytes === last.total) {
+        paceRef.current = [];
+      }
+      paceRef.current.push({ ms: t.elapsed_ms, bytes, total: t.total_bytes });
+      setTransfer(t);
     }).then((fn) => {
       if (cancelled) fn();
       else unlisten = fn;
@@ -560,6 +592,31 @@ export default function App() {
                 / {transfer.total_bytes.toLocaleString()} bytes
               </span>
             )}
+            {transfer &&
+              (() => {
+                const bytes =
+                  transfer.direction === "from_android"
+                    ? transfer.bytes_received
+                    : transfer.bytes_sent;
+                const live =
+                  transfer.stage !== "done" && transfer.stage !== "failed";
+                const avg =
+                  transfer.elapsed_ms > 0
+                    ? bytes / transfer.elapsed_ms / 1024
+                    : 0;
+                const eta = etaSeconds(transfer, bytes);
+                const now =
+                  recentRate(paceRef.current, 2000) / (1024 * 1024) || avg;
+                if (!live || bytes === 0) return null;
+                return (
+                  <span className="muted mono">
+                    {" · "}
+                    {`${now.toFixed(1)} MiB/s now`}
+                    {avg > 0 ? ` · ${avg.toFixed(1)} MiB/s average` : ""}
+                    {eta !== null ? ` · ${eta}s left` : ""}
+                  </span>
+                );
+              })()}
             <span className={`status ${transfer?.verified ? "ok" : "err"}`}>
               {transferBusy || receiveBusy
                 ? `${transfer?.stage ?? "receiving"}…`

@@ -2628,6 +2628,7 @@ impl SessionIo {
                 stream_id,
                 accepted: false,
                 reason: Some(reason.to_string()),
+                window_chunks: 0,
             })
             .map_err(NetError::Json)?,
         );

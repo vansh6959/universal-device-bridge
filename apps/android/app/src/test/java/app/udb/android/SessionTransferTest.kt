@@ -341,6 +341,7 @@ class SessionTransferTest {
             dataOut = { conn.sendTransferChunk(it) },
             awaitAccept = { wait -> conn.takeTransferReply(wait) },
             awaitResult = { wait -> conn.takeTransferReply(wait) },
+            awaitCredit = { 0L },
             cancelled = { conn.state != DeviceState.CONNECTED },
             progress = {},
         )
@@ -384,6 +385,7 @@ class SessionTransferTest {
             dataOut = { conn.sendTransferChunk(it) },
             awaitAccept = { wait -> conn.takeTransferReply(wait) },
             awaitResult = { wait -> conn.takeTransferReply(wait) },
+            awaitCredit = { 0L },
             cancelled = { conn.state != DeviceState.CONNECTED },
             progress = {},
         )
@@ -412,6 +414,7 @@ class SessionTransferTest {
             dataOut = { conn.sendTransferChunk(it) },
             awaitAccept = { wait -> conn.takeTransferReply(wait) },
             awaitResult = { wait -> conn.takeTransferReply(wait) },
+            awaitCredit = { 0L },
             // The socket is pulled out from under the transfer after the first
             // chunk has gone out.
             cancelled = { conn.state != DeviceState.CONNECTED },
@@ -445,6 +448,7 @@ class SessionTransferTest {
             dataOut = { conn.sendTransferChunk(it) },
             awaitAccept = { conn.takeTransferReply(it) },
             awaitResult = { conn.takeTransferReply(it) },
+            awaitCredit = { 0L },
             cancelled = { false },
             progress = {},
         )

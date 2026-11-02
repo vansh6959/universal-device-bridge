@@ -395,4 +395,77 @@ class TransferReceiverTest {
         assertNull(receiver.check(o))
         assertEquals(emptyList<String>(), directory.list()?.sorted())
     }
+
+    // ------------------------------------------------------------- flow control
+
+    @Test
+    fun acceptanceNamesItsWindowAndRefusalNamesNone() {
+        val receiver = TransferReceiver(dir())
+        val o = offer(size = 8, sha = "b".repeat(64))
+        val accepted = (receiver.acceptEnvelope(o, true, null).payload as Protocol.JsonValue.Obj)
+            .members
+        assertEquals(
+            "a yes must say how much this side can hold",
+            TRANSFER_WINDOW_CHUNKS.toLong(),
+            (accepted["window_chunks"] as Protocol.JsonValue.Num).literal.toLong(),
+        )
+        val refused = (receiver.acceptEnvelope(o, false, "no").payload as Protocol.JsonValue.Obj)
+            .members
+        assertEquals(0L, (refused["window_chunks"] as Protocol.JsonValue.Num).literal.toLong())
+    }
+
+    @Test
+    fun theReceiverGrantsCreditAsItConsumesChunks() {
+        val payload = ByteArray(32) { (it % 7).toByte() }
+        val pieces = payload.toList().chunked(4).map { it.toByteArray() }
+        val queue = ArrayDeque<Protocol.Chunk>()
+        pieces.forEachIndexed { i, piece ->
+            queue.add(
+                Protocol.decodeChunk(
+                    Protocol.encodeChunk(7, i.toLong(), (i * 4).toLong(), i == pieces.size - 1, piece)
+                )
+            )
+        }
+        val sent = java.util.concurrent.CopyOnWriteArrayList<Protocol.Envelope>()
+        val outcome = TransferReceiver(dir()).receiveChunks(
+            offer(size = 32, chunkSize = 4, sha = shaHex(payload)),
+            poll = { queue.removeFirstOrNull() },
+            cancelled = { false },
+            out = { sent.add(it) },
+        )
+        assertTrue("the file must arrive: $outcome", outcome is TransferOutcome.Verified)
+        val credits = sent.filter { it.normalizedType() == Protocol.TYPE_TRANSFER_CREDIT }
+        assertEquals("one grant per  consumed chunks", 1, credits.size)
+        val members = (credits.first().payload as Protocol.JsonValue.Obj).members
+        assertEquals(7L, (members["stream_id"] as Protocol.JsonValue.Num).literal.toLong())
+        assertEquals(
+            CREDIT_GRANT_CHUNKS,
+            (members["chunks"] as Protocol.JsonValue.Num).literal.toLong(),
+        )
+    }
+
+    @Test
+    fun aChunkFromAnotherStreamIsIgnoredAndTheFileStillCompletes() {
+        val payload = ByteArray(8) { it.toByte() }
+        val queue = ArrayDeque<Protocol.Chunk>()
+        // A leftover from a transfer the sender abandoned, then this stream's bytes.
+        queue.add(Protocol.decodeChunk(Protocol.encodeChunk(99, 0, 0, true, "XXXX".toByteArray())))
+        payload.toList().chunked(4).map { it.toByteArray() }.forEachIndexed { i, piece ->
+            queue.add(
+                Protocol.decodeChunk(
+                    Protocol.encodeChunk(7, i.toLong(), (i * 4).toLong(), i == 1, piece)
+                )
+            )
+        }
+        val directory = dir()
+        val outcome = TransferReceiver(directory).receiveChunks(
+            offer(name = "kept.bin", size = 8, chunkSize = 4, sha = shaHex(payload)),
+            poll = { queue.removeFirstOrNull() },
+            cancelled = { false },
+            out = {},
+        )
+        val verified = outcome as? TransferOutcome.Verified
+        assertNotNull("a foreign chunk must not fail this file: $outcome", verified)
+        assertArrayEquals(payload, File(directory, "kept.bin").readBytes())
+    }
 }

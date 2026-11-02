@@ -662,6 +662,15 @@ private fun TransfersSection(runtime: UdbRuntime, snapshot: RuntimeSnapshot) {
                 if (s.rateKiBps > 0L) {
                     LabeledValue("Rate", "${s.rateKiBps} KiB/s")
                 }
+                if (s.avgKiBps > 0L) {
+                    LabeledValue("Average", "${s.avgKiBps} KiB/s")
+                }
+                s.etaSeconds?.let {
+                    LabeledValue(
+                        "Remaining",
+                        if (it >= 60) "${it / 60}m ${it % 60}s" else "${it}s",
+                    )
+                }
                 LabeledValue("Digest", s.sha256)
                 Text(
                     s.error?.let { "${s.stage}: $it" } ?: s.stage,

@@ -28,7 +28,8 @@ use std::time::Duration;
 use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use udb_proto::messages::{
-    TransferAcceptPayload, TransferBeginPayload, TransferCompletePayload, TransferResultPayload,
+    TransferAcceptPayload, TransferBeginPayload, TransferCompletePayload, TransferCreditPayload,
+    TransferResultPayload,
 };
 use udb_proto::{Chunk, Envelope, MessageType};
 
@@ -47,11 +48,30 @@ pub const DEFAULT_RESULT_TIMEOUT: Duration = Duration::from_secs(120);
 /// given up waiting for this side to answer - and an unbounded read would hold
 /// the session's receive queue forever. Matches Android's 15 s idle bound.
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+/// How many chunks a receiver of this engine can hold un-consumed, and therefore
+/// how far ahead of consumption a sender may get. It equals the session's inbound
+/// queue depth on purpose: the window can never exceed the buffer it describes, so
+/// a peer that respects it cannot overflow that buffer, and the worst case in
+/// memory is this many times the chunk ceiling (16 MiB).
+pub const TRANSFER_WINDOW_CHUNKS: usize = crate::endpoint::DATA_QUEUE_DEPTH;
+/// Chunks consumed before this side bothers to tell the sender. One grant per
+/// quarter of the window keeps flow-control frames at 6 percent of the data
+/// frames at the default depth, and still leaves the sender room to keep working.
+pub const CREDIT_GRANT_CHUNKS: u64 = (TRANSFER_WINDOW_CHUNKS / 4) as u64;
 /// Longest filename kept after sanitising, so a hostile name cannot grow a path.
 const MAX_NAME_LEN: usize = 200;
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
+}
+
+/// Wall-clock milliseconds, so a transfer line correlates with the session trace
+/// and with the peer's own log.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// The file a receiver ended up with.
@@ -249,6 +269,8 @@ fn accept_envelope(stream_id: u64, accepted: bool, reason: Option<&str>) -> Resu
         stream_id,
         accepted,
         reason: reason.map(str::to_string),
+        // This side's own bound, in chunks: see `crate::endpoint::DATA_QUEUE_DEPTH`.
+        window_chunks: if accepted { TRANSFER_WINDOW_CHUNKS as u64 } else { 0 },
     };
     Ok(Envelope::new(
         MessageType::TransferAccept,
@@ -328,6 +350,66 @@ fn pong_for(ping: &Envelope) -> Envelope {
     )
 }
 
+/// How many chunks the receiver has freed, waiting up to `patience` for it.
+///
+/// A credit that never arrives is a peer that stopped reading, so this fails the
+/// transfer rather than spinning. The wait is bounded by the same kind of deadline
+/// every other transfer wait uses, and a ping heard while waiting is answered, not
+/// treated as an error.
+async fn wait_for_credit<I: TransferIo + ?Sized>(
+    io: &mut I,
+    stream_id: u64,
+    patience: Duration,
+) -> Result<u64> {
+    let deadline = tokio::time::Instant::now() + patience;
+    loop {
+        let env = next_control_of(
+            io,
+            &[
+                MessageType::TransferCredit,
+                MessageType::TransferCancel,
+                MessageType::TransferResult,
+            ],
+            deadline,
+        )
+        .await?;
+        match env.kind {
+            // A sender that is told to stop, or already handed a verdict, must stop
+            // waiting for room that is now pointless. Requirement 8: cancellation
+            // and failure release a blocked producer.
+            MessageType::TransferCancel => {
+                return Err(NetError::Denied("cancelled by sender".into()))
+            }
+            MessageType::TransferResult => {
+                let v = serde_json::from_value::<TransferResultPayload>(env.payload)
+                    .map_err(NetError::Json)?;
+                return Err(NetError::Denied(format!(
+                    "the receiver ended the transfer while this side waited for room: {}",
+                    v.message
+                )));
+            }
+            MessageType::TransferCredit => {
+                if let Ok(p) = serde_json::from_value::<TransferCreditPayload>(env.payload) {
+                    if p.stream_id == stream_id {
+                        return Ok(p.chunks);
+                    }
+                }
+            }
+            other => unreachable!("next_control_of only returns the kinds it asked for: {other:?}"),
+        }
+    }
+}
+
+fn credit_envelope(stream_id: u64, chunks: u64) -> Result<Envelope> {
+    let p = TransferCreditPayload { stream_id, chunks };
+    Ok(Envelope::new(
+        MessageType::TransferCredit,
+        format!("credit-{stream_id}-{chunks}"),
+        0,
+        serde_json::to_value(&p).map_err(NetError::Json)?,
+    ))
+}
+
 /// Send one file over an authenticated session and return both digests.
 ///
 /// `progress` sees every stage change and every byte count, so a user can watch
@@ -400,7 +482,18 @@ where
     let mut offset = req.resume_from;
     let mut seq = offset / chunk_size as u64;
 
+    // Flow control. The receiver said how many chunks it can hold; this side never
+    // puts more than that on the wire ahead of consumption, so a slow disk slows the
+    // sender instead of overflowing a buffer and losing bytes. A window of zero is an
+    // M1/M2 peer that does not do this, and the transfer behaves as it always did.
+    let window = accepted.window_chunks;
+    let mut in_flight = 0u64;
+
     loop {
+        while window > 0 && in_flight >= window {
+            let granted = wait_for_credit(io, req.stream_id, req.result_timeout).await?;
+            in_flight = in_flight.saturating_sub(granted);
+        }
         let n = read_fill(&mut file, &mut buf).await?;
         if n == 0 {
             break;
@@ -408,6 +501,7 @@ where
         let is_final = offset + n as u64 >= size;
         let chunk = Chunk::new(req.stream_id, seq, offset, buf[..n].to_vec(), is_final);
         io.send_chunk(&chunk).await?;
+        in_flight += 1;
         offset += n as u64;
         seq += 1;
         progress(&TransferProgress {
@@ -724,6 +818,7 @@ where
     // `validate_begin` already rejected a zero chunk size; `max(1)` keeps the
     // sequence arithmetic total even if a caller ever skips that check.
     let chunk_size = begin.chunk_size.max(1) as u64;
+    let mut since_grant = 0u64;
     loop {
         let inbound = match tokio::time::timeout(idle, io.recv_inbound()).await {
             Ok(r) => r?,
@@ -732,7 +827,20 @@ where
         match inbound {
             Inbound::Data(chunk) => {
                 if chunk.stream_id != begin.stream_id {
-                    return Err(NetError::Integrity);
+                    // A chunk for a stream this side never accepted is not part of
+                    // this conversation and cannot corrupt it. It arrives when a
+                    // sender that gave up on an earlier transfer had bytes still
+                    // queued on the socket: dropping the *foreign* chunk keeps that
+                    // one dead transfer from poisoning the next one, which is what
+                    // an earlier milestone did - fail transfer N, then fail every
+                    // transfer after it on the same session.
+                    eprintln!(
+                        "udb-transfer ts={} stream={} ev=ignored_chunk foreign={}",
+                        now_ms(),
+                        begin.stream_id,
+                        chunk.stream_id
+                    );
+                    continue;
                 }
                 if chunk.data.len() > MAX_ROUTED_CHUNK_BYTES {
                     return Err(NetError::Integrity);
@@ -757,9 +865,21 @@ where
                 if chunk.final_chunk {
                     return Ok(());
                 }
+                // Room has been made, so the sender may fill it. Granting a
+                // quarter of the window at a time keeps the credit traffic at a
+                // fraction of the data traffic without letting the sender stall
+                // on an empty window.
+                since_grant += 1;
+                if since_grant >= CREDIT_GRANT_CHUNKS {
+                    io.send_env(&credit_envelope(begin.stream_id, since_grant)?).await?;
+                    since_grant = 0;
+                }
             }
             Inbound::Control(env) => match env.kind {
                 MessageType::Ping => io.send_env(&pong_for(&env)).await?,
+                // Credit is the sender's business; a receiver that is handed one has
+                // nothing to do with it, and the transfer is not thereby broken.
+                MessageType::TransferCredit => continue,
                 MessageType::TransferCancel => {
                     return Err(NetError::Denied("cancelled by sender".into()))
                 }
