@@ -50,6 +50,17 @@ pub enum MessageType {
     /// counts as delivered until this says the digest matched.
     TransferResult,
     TransferResume,
+    /// Either endpoint -> peer: stop scheduling data for this transfer at its next
+    /// chunk boundary. A pause is a request, not a fact: it becomes a paused
+    /// transfer only when the receiver confirms the offset it has written.
+    TransferPause,
+    /// Sender -> receiver: the pause boundary. No further chunk will be sent for
+    /// this epoch, and the offset names how many bytes were sent in total, which
+    /// is how far the receiver must drain before it may confirm.
+    TransferPaused,
+    /// Receiver -> sender: the pause is real, and this many bytes are on my disk.
+    /// The next epoch starts from this offset.
+    TransferPauseOk,
     TransferCancel,
     Ack,
     Error,

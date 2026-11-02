@@ -12,8 +12,8 @@ use std::time::Duration;
 use tokio::io::duplex;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use udb_net::transfer::{
-    receive_announced_file, receive_file, sanitize_transfer_name, send_transfer, TransferRequest,
-    TransferStage,
+    receive_announced_file, receive_announced_file_with, receive_file, sanitize_transfer_name,
+    send_transfer, ParkedReceive, ReceiveOptions, TransferControl, TransferRequest, TransferStage,
 };
 use udb_net::{
     client_config, server_config, server_name, sha256_hex, Inbound, NetError, Session, TlsIdentity,
@@ -21,7 +21,7 @@ use udb_net::{
 };
 use udb_proto::messages::{
     TransferAcceptPayload, TransferBeginPayload, TransferCompletePayload, TransferCreditPayload,
-    TransferResultPayload,
+    TransferPausePayload, TransferPausedPayload, TransferResultPayload, TransferResumePayload,
 };
 use udb_proto::{Chunk, Envelope, MessageType};
 
@@ -72,6 +72,7 @@ fn request(stream_id: u64, path: &Path, chunk_size: u32) -> TransferRequest {
         resume_from: 0,
         accept_timeout: LONG,
         result_timeout: LONG,
+        control: None,
     }
 }
 
@@ -122,6 +123,10 @@ fn accept_frame_window(
         accepted,
         reason: reason.map(str::to_string),
         window_chunks,
+        // A test peer built like this one is an M3 device: it opens no epoch and
+        // has nothing already held, which is exactly the shape M1 and M2 used.
+        resume_from: 0,
+        generation: None,
     };
     Envelope::new(
         MessageType::TransferAccept,
@@ -1241,11 +1246,38 @@ async fn a_failed_transfer_leaves_the_session_usable_for_the_next_one() {
 // ---------------------------------------------------------------------------
 
 fn credit_frame(stream_id: u64, chunks: u64) -> Envelope {
+    credit_frame_epoch(stream_id, chunks, None)
+}
+
+/// The same grant, numbered the way an M4 receiver numbers its own grants: two
+/// grants of the same size are two different frames, and only an exact repeat of
+/// one of them is a duplicate.
+fn credit_frame_numbered(stream_id: u64, chunks: u64, generation: u64, grant_no: u64) -> Envelope {
     Envelope::new(
         MessageType::TransferCredit,
-        format!("credit-{stream_id}-{chunks}"),
+        format!("credit-{stream_id}-{chunks}-{generation}-{grant_no}"),
         0,
-        serde_json::to_value(TransferCreditPayload { stream_id, chunks }).unwrap(),
+        serde_json::to_value(TransferCreditPayload {
+            stream_id,
+            chunks,
+            generation: Some(generation),
+        })
+        .unwrap(),
+    )
+}
+
+/// A grant that names the epoch it belongs to, which is what an M4 receiver sends.
+fn credit_frame_epoch(stream_id: u64, chunks: u64, generation: Option<u64>) -> Envelope {
+    Envelope::new(
+        MessageType::TransferCredit,
+        format!("credit-{stream_id}-{chunks}-{}", generation.unwrap_or(0)),
+        0,
+        serde_json::to_value(TransferCreditPayload {
+            stream_id,
+            chunks,
+            generation,
+        })
+        .unwrap(),
     )
 }
 
@@ -1436,5 +1468,1506 @@ async fn the_receiver_grants_credit_as_it_consumes() {
     assert_eq!(
         granted, udb_net::transfer::CREDIT_GRANT_CHUNKS,
         "a quarter of the window must come back as credit once consumed"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// M4 transfer control: a human can stop and restart an active transfer without
+// weakening the epoch, the window, the byte order or the digest.
+// ---------------------------------------------------------------------------
+
+/// A control frame the peer expects to be numbered and answered.
+fn accept_frame_epoch(stream_id: u64, window_chunks: u64, generation: u64) -> Envelope {
+    accept_built(stream_id, true, None, window_chunks, 0, Some(generation))
+}
+
+/// The acceptance that resumes: it carries the receiver's own proven offset and the
+/// epoch that follows the one being paused.
+fn resume_accept_frame(
+    stream_id: u64,
+    resume_from: u64,
+    window_chunks: u64,
+    generation: u64,
+) -> Envelope {
+    accept_built(stream_id, true, None, window_chunks, resume_from, Some(generation))
+}
+
+fn accept_built(
+    stream_id: u64,
+    accepted: bool,
+    reason: Option<&str>,
+    window_chunks: u64,
+    resume_from: u64,
+    generation: Option<u64>,
+) -> Envelope {
+    Envelope::new(
+        MessageType::TransferAccept,
+        format!("accept-{stream_id}-{resume_from}-{}", generation.unwrap_or(0)),
+        0,
+        serde_json::to_value(TransferAcceptPayload {
+            stream_id,
+            accepted,
+            reason: reason.map(str::to_string),
+            window_chunks,
+            resume_from,
+            generation,
+        })
+        .unwrap(),
+    )
+}
+
+fn pause_frame(stream_id: u64, generation: u64) -> Envelope {
+    Envelope::new(
+        MessageType::TransferPause,
+        format!("pause-{stream_id}-{generation}"),
+        0,
+        serde_json::to_value(TransferPausePayload { stream_id, generation }).unwrap(),
+    )
+}
+
+fn paused_frame(stream_id: u64, generation: u64, offset: u64) -> Envelope {
+    pause_marker(MessageType::TransferPaused, stream_id, generation, offset)
+}
+
+fn pause_ok_frame(stream_id: u64, generation: u64, offset: u64) -> Envelope {
+    pause_marker(MessageType::TransferPauseOk, stream_id, generation, offset)
+}
+
+fn pause_marker(
+    kind: MessageType,
+    stream_id: u64,
+    generation: u64,
+    offset: u64,
+) -> Envelope {
+    Envelope::new(
+        kind,
+        format!("pause-mark-{stream_id}-{generation}-{offset}"),
+        0,
+        serde_json::to_value(TransferPausedPayload { stream_id, generation, offset }).unwrap(),
+    )
+}
+
+fn resume_frame(stream_id: u64, generation: u64) -> Envelope {
+    Envelope::new(
+        MessageType::TransferResume,
+        format!("resume-{stream_id}-{generation}"),
+        0,
+        serde_json::to_value(TransferResumePayload { stream_id, generation }).unwrap(),
+    )
+}
+
+fn begin_payload(
+    stream_id: u64,
+    name: &str,
+    size: u64,
+    chunk_size: u32,
+    sha: &str,
+    resume_from: u64,
+) -> TransferBeginPayload {
+    TransferBeginPayload {
+        stream_id,
+        name: name.to_string(),
+        size,
+        chunk_size,
+        file_sha256: sha.to_string(),
+        resume_from,
+        mime: None,
+    }
+}
+
+/// A request with this side's control handle attached, which is all a transfer needs
+/// to become pausable.
+fn request_controlled(
+    stream_id: u64,
+    path: &Path,
+    chunk_size: u32,
+    control: &TransferControl,
+) -> TransferRequest {
+    TransferRequest {
+        control: Some(control.clone()),
+        ..request(stream_id, path, chunk_size)
+    }
+}
+
+/// Wait for the engine to reach a state, so a test asserts on the protocol's own
+/// record rather than on a guess about scheduling.
+async fn wait_until_stage(control: &TransferControl, want: TransferStage) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while control.status().stage != want && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        control.status().stage,
+        want,
+        "the transfer never reached {want:?}; it is at {:?}",
+        control.status()
+    );
+}
+
+/// The engine's own definition of "the session is gone", spelled the way a test can
+/// observe it: a queue that closed, or a TLS read that reached the end of the stream.
+/// Both mean nobody is left to talk to, and both must interrupt rather than fail.
+fn session_gone(e: &NetError) -> bool {
+    match e {
+        NetError::Closed => true,
+        NetError::Io(io) => matches!(
+            io.kind(),
+            std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+        ),
+        _ => false,
+    }
+}
+
+async fn next_env<T>(s: &mut Session<T>) -> Envelope
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    match s.next_inbound().await.unwrap() {
+        Inbound::Control(e) => e,
+        Inbound::Data(c) => panic!("expected a control frame, got a chunk of {}", c.data.len()),
+    }
+}
+
+/// The next frame that matters, skipping the credit grants and heartbeats a live
+/// transfer also produces.
+async fn next_interesting<T>(s: &mut Session<T>) -> Envelope
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    loop {
+        match s.next_inbound().await.unwrap() {
+            Inbound::Control(env) => match env.kind {
+                MessageType::TransferCredit | MessageType::Ping | MessageType::Pong => continue,
+                _ => return env,
+            },
+            Inbound::Data(c) => {
+                panic!("expected a control frame, got a chunk of {}", c.data.len())
+            }
+        }
+    }
+}
+
+async fn next_chunk_lenient<T>(s: &mut Session<T>) -> Chunk
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    loop {
+        match s.next_inbound().await.unwrap() {
+            Inbound::Data(c) => return c,
+            Inbound::Control(env)
+                if matches!(env.kind, MessageType::TransferCredit | MessageType::Ping) =>
+            {
+                continue;
+            }
+            Inbound::Control(env) => panic!("expected a chunk, got {:?}", env.kind),
+        }
+    }
+}
+
+/// Nothing at all crosses this gate for `wait`: no chunk, and no control frame
+/// either. A silent transfer is only proven by listening for both.
+async fn assert_quiet<T>(s: &mut Session<T>, wait: Duration)
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    match tokio::time::timeout(wait, s.next_inbound()).await {
+        Err(_) => {}
+        Ok(Ok(Inbound::Data(c))) => {
+            panic!("a chunk of {} bytes crossed a transfer that should be still", c.data.len())
+        }
+        Ok(Ok(Inbound::Control(e))) => {
+            panic!("a {:?} frame crossed a transfer that should be still", e.kind)
+        }
+        Ok(Err(_)) => {}
+    }
+}
+
+#[tokio::test]
+async fn a_pause_pressed_here_stops_the_sender_at_its_next_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(48);
+    let sha = sha256_hex(&payload);
+    let src = write_temp(dir.path(), "pause-here.bin", &payload);
+    let control = TransferControl::new();
+    let (mut client, mut server) = tls_pair().await;
+
+    let r = request_controlled(80, &src, 8, &control);
+    let send = tokio::spawn(async move { send_transfer(&mut client, &r, &mut silent).await });
+    read_begin(&mut server).await;
+    server
+        .send_envelope(&accept_frame_epoch(80, 2, 1))
+        .await
+        .unwrap();
+    assert_eq!(next_chunk(&mut server).await.seq, 0);
+    assert_eq!(next_chunk(&mut server).await.seq, 1);
+
+    // Two of six chunks are framed and the window is full; this is where a press
+    // has to land, because the sender is parked waiting for room.
+    control.pause();
+    let request = next_env(&mut server).await;
+    assert_eq!(request.kind, MessageType::TransferPause);
+    assert_eq!(request.payload["generation"], 1);
+    let marker = next_env(&mut server).await;
+    assert_eq!(marker.kind, MessageType::TransferPaused);
+    assert_eq!(
+        marker.payload["offset"], 16,
+        "the boundary is exactly the bytes framed onto the session"
+    );
+    assert_eq!(control.status().stage, TransferStage::Pausing);
+
+    server
+        .send_envelope(&pause_ok_frame(80, 1, 16))
+        .await
+        .unwrap();
+    wait_until_stage(&control, TransferStage::Paused).await;
+    assert_eq!(control.status().offset, 16);
+    assert_eq!(control.status().generation, 1);
+    assert_quiet(&mut server, Duration::from_millis(300)).await;
+
+    control.resume();
+    let resume = next_env(&mut server).await;
+    assert_eq!(resume.kind, MessageType::TransferResume);
+    assert_eq!(resume.payload["generation"], 1, "resumed from the epoch paused");
+    server
+        .send_envelope(&resume_accept_frame(80, 16, 2, 2))
+        .await
+        .unwrap();
+    assert_eq!(
+        next_chunk(&mut server).await.seq,
+        2,
+        "the sequence continues from the receiver's offset, not from zero"
+    );
+    assert_eq!(next_chunk(&mut server).await.seq, 3);
+    server
+        .send_envelope(&credit_frame_numbered(80, 2, 2, 1))
+        .await
+        .unwrap();
+    assert_eq!(next_chunk(&mut server).await.seq, 4);
+    assert_eq!(next_chunk(&mut server).await.seq, 5);
+    let done = next_env(&mut server).await;
+    assert_eq!(done.kind, MessageType::TransferComplete);
+    server
+        .send_envelope(&result_frame(80, true, &sha, 48))
+        .await
+        .unwrap();
+
+    let report = send.await.unwrap().expect("the resumed transfer must finish");
+    assert!(report.verified);
+    assert_eq!(report.bytes_sent, 48);
+    assert_eq!(report.sha256, sha);
+    assert_eq!(report.source_sha256, sha, "the source never changed underneath it");
+    assert_eq!(control.status().stage, TransferStage::Done);
+}
+
+#[tokio::test]
+async fn a_pause_asked_for_by_the_peer_is_answered_with_the_boundary_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(48);
+    let src = write_temp(dir.path(), "pause-there.bin", &payload);
+    let control = TransferControl::new();
+    let (mut client, mut server) = tls_pair().await;
+
+    let r = request_controlled(81, &src, 8, &control);
+    let send = tokio::spawn(async move { send_transfer(&mut client, &r, &mut silent).await });
+    read_begin(&mut server).await;
+    server
+        .send_envelope(&accept_frame_epoch(81, 2, 1))
+        .await
+        .unwrap();
+    next_chunk(&mut server).await;
+    next_chunk(&mut server).await;
+
+    server
+        .send_envelope(&pause_frame(81, 1))
+        .await
+        .unwrap();
+    let marker = next_env(&mut server).await;
+    assert_eq!(
+        marker.kind,
+        MessageType::TransferPaused,
+        "the side asked for stops and names its boundary; it does not echo the request"
+    );
+    assert_eq!(marker.payload["offset"], 16);
+
+    server
+        .send_envelope(&pause_ok_frame(81, 1, 16))
+        .await
+        .unwrap();
+    wait_until_stage(&control, TransferStage::Paused).await;
+    control.cancel();
+    let err = send.await.unwrap().expect_err("a cancel ends it");
+    assert!(err.to_string().contains("cancelled"), "{err}");
+    assert_eq!(control.status().stage, TransferStage::Cancelled);
+}
+
+#[tokio::test]
+async fn a_pause_taken_before_the_first_byte_boundaries_at_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(48);
+    let sha = sha256_hex(&payload);
+    let src = write_temp(dir.path(), "pause-zero.bin", &payload);
+    let control = TransferControl::new();
+    // The wish is set first: the transfer is born paused, and its boundary is zero.
+    control.pause();
+    let (mut client, mut server) = tls_pair().await;
+
+    let r = request_controlled(82, &src, 8, &control);
+    let send = tokio::spawn(async move { send_transfer(&mut client, &r, &mut silent).await });
+    read_begin(&mut server).await;
+    server
+        .send_envelope(&accept_frame_epoch(82, 2, 1))
+        .await
+        .unwrap();
+    control.pause();
+    // The wish was already set when the accept arrived, so the very first thing this
+    // side says is the request, and its boundary is nothing at all.
+    let request = next_env(&mut server).await;
+    assert_eq!(request.kind, MessageType::TransferPause);
+    let marker = next_env(&mut server).await;
+    assert_eq!(marker.kind, MessageType::TransferPaused);
+    assert_eq!(marker.payload["offset"], 0, "nothing was framed, so nothing is claimed");
+    server.send_envelope(&pause_ok_frame(82, 1, 0)).await.unwrap();
+    wait_until_stage(&control, TransferStage::Paused).await;
+    assert_eq!(control.status().offset, 0);
+
+    control.resume();
+    assert_eq!(next_env(&mut server).await.kind, MessageType::TransferResume);
+    // A resume at zero must produce exactly the same file as no pause at all.
+    server
+        .send_envelope(&resume_accept_frame(82, 0, 2, 2))
+        .await
+        .unwrap();
+    for seq in 0..2 {
+        assert_eq!(next_chunk(&mut server).await.seq, seq);
+    }
+    server.send_envelope(&credit_frame_numbered(82, 2, 2, 1)).await.unwrap();
+    for seq in 2..4 {
+        assert_eq!(next_chunk(&mut server).await.seq, seq);
+    }
+    server.send_envelope(&credit_frame_numbered(82, 2, 2, 2)).await.unwrap();
+    for seq in 4..6 {
+        assert_eq!(next_chunk(&mut server).await.seq, seq);
+    }
+    assert_eq!(next_env(&mut server).await.kind, MessageType::TransferComplete);
+    server.send_envelope(&result_frame(82, true, &sha, 48)).await.unwrap();
+    let report = send.await.unwrap().unwrap();
+    assert!(report.verified);
+    assert_eq!(report.sha256, sha);
+}
+
+#[tokio::test]
+async fn a_second_pause_request_buys_the_same_boundary_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(48);
+    let src = write_temp(dir.path(), "pause-twice.bin", &payload);
+    let control = TransferControl::new();
+    let (mut client, mut server) = tls_pair().await;
+
+    let r = request_controlled(83, &src, 8, &control);
+    let send = tokio::spawn(async move { send_transfer(&mut client, &r, &mut silent).await });
+    read_begin(&mut server).await;
+    server.send_envelope(&accept_frame_epoch(83, 2, 1)).await.unwrap();
+    next_chunk(&mut server).await;
+    next_chunk(&mut server).await;
+    control.pause();
+    assert_eq!(next_env(&mut server).await.kind, MessageType::TransferPause);
+    let first = next_env(&mut server).await;
+    assert_eq!(first.kind, MessageType::TransferPaused);
+
+    // The same request twice, from a peer that is not sure it was heard.
+    server.send_envelope(&pause_frame(83, 1)).await.unwrap();
+    server.send_envelope(&pause_frame(83, 1)).await.unwrap();
+    let again = next_env(&mut server).await;
+    assert_eq!(again.kind, MessageType::TransferPaused);
+    assert_eq!(again.payload["offset"], first.payload["offset"]);
+    assert_eq!(again.payload["generation"], 1);
+
+    server.send_envelope(&pause_ok_frame(83, 1, 16)).await.unwrap();
+    wait_until_stage(&control, TransferStage::Paused).await;
+    control.cancel();
+    assert!(send.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn a_pause_for_an_epoch_this_transfer_left_behind_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(48);
+    let src = write_temp(dir.path(), "pause-stale.bin", &payload);
+    let (mut client, mut server) = tls_pair().await;
+
+    let r = request(84, &src, 8);
+    let send = tokio::spawn(async move { send_transfer(&mut client, &r, &mut silent).await });
+    read_begin(&mut server).await;
+    server.send_envelope(&accept_frame_epoch(84, 8, 1)).await.unwrap();
+    // A pause naming an epoch this side has never been in cannot stop the transfer.
+    server.send_envelope(&pause_frame(84, 9)).await.unwrap();
+    server.send_envelope(&pause_frame(84, 0)).await.unwrap();
+    let mut sequences = Vec::new();
+    for _ in 0..6 {
+        sequences.push(next_chunk_lenient(&mut server).await.seq);
+    }
+    assert_eq!(sequences, vec![0, 1, 2, 3, 4, 5]);
+    assert_eq!(next_interesting(&mut server).await.kind, MessageType::TransferComplete);
+    server
+        .send_envelope(&result_frame(84, true, &sha256_hex(&payload), 48))
+        .await
+        .unwrap();
+    assert!(send.await.unwrap().unwrap().verified);
+}
+
+#[tokio::test]
+async fn heartbeats_are_answered_while_a_transfer_is_paused() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(48);
+    let src = write_temp(dir.path(), "pause-beat.bin", &payload);
+    let control = TransferControl::new();
+    let (mut client, mut server) = tls_pair().await;
+
+    let r = request_controlled(85, &src, 8, &control);
+    let send = tokio::spawn(async move { send_transfer(&mut client, &r, &mut silent).await });
+    read_begin(&mut server).await;
+    server.send_envelope(&accept_frame_epoch(85, 2, 1)).await.unwrap();
+    next_chunk(&mut server).await;
+    next_chunk(&mut server).await;
+    control.pause();
+    assert_eq!(next_env(&mut server).await.kind, MessageType::TransferPause);
+    assert_eq!(next_env(&mut server).await.kind, MessageType::TransferPaused);
+    server.send_envelope(&pause_ok_frame(85, 1, 16)).await.unwrap();
+    wait_until_stage(&control, TransferStage::Paused).await;
+
+    // The session the transfer rides on is still a session.
+    let ping = Envelope::new(MessageType::Ping, "beat-1", 0, serde_json::json!({}));
+    server.send_envelope(&ping).await.unwrap();
+    let pong = next_env(&mut server).await;
+    assert_eq!(pong.kind, MessageType::Pong, "a paused transfer keeps the heartbeat");
+    assert_eq!(pong.id, "beat-1");
+
+    control.cancel();
+    assert!(send.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn a_peer_that_opens_no_epoch_is_never_offered_a_pause() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(48);
+    let sha = sha256_hex(&payload);
+    let src = write_temp(dir.path(), "pause-legacy.bin", &payload);
+    let control = TransferControl::new();
+    let (mut client, mut server) = tls_pair().await;
+
+    let r = request_controlled(86, &src, 8, &control);
+    let send = tokio::spawn(async move { send_transfer(&mut client, &r, &mut silent).await });
+    read_begin(&mut server).await;
+    // An M3 acceptance: a window, but no epoch.
+    server.send_envelope(&accept_frame_window(86, true, None, 2)).await.unwrap();
+    control.pause();
+
+    // The wish cannot be honoured, so it must not be pretended: the bytes go, and
+    // no pause frame ever leaves this side.
+    for seq in 0..2 {
+        assert_eq!(next_chunk(&mut server).await.seq, seq);
+    }
+    server.send_envelope(&credit_frame(86, 2)).await.unwrap();
+    for seq in 2..4 {
+        assert_eq!(next_chunk(&mut server).await.seq, seq);
+    }
+    server.send_envelope(&credit_frame(86, 2)).await.unwrap();
+    for seq in 4..6 {
+        assert_eq!(next_chunk(&mut server).await.seq, seq);
+    }
+    assert_eq!(next_env(&mut server).await.kind, MessageType::TransferComplete);
+    server.send_envelope(&result_frame(86, true, &sha, 48)).await.unwrap();
+    let report = send.await.unwrap().expect("a legacy peer must still complete");
+    assert!(report.verified);
+    assert!(
+        !control.status().peer_controls,
+        "and the screen learns that this transfer cannot be paused"
+    );
+    assert_eq!(control.status().stage, TransferStage::Done);
+}
+
+#[tokio::test]
+async fn a_confirmed_boundary_that_disagrees_with_the_bytes_sent_fails_loudly() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(48);
+    let src = write_temp(dir.path(), "pause-lie.bin", &payload);
+    let control = TransferControl::new();
+    let (mut client, mut server) = tls_pair().await;
+
+    let r = request_controlled(87, &src, 8, &control);
+    let send = tokio::spawn(async move { send_transfer(&mut client, &r, &mut silent).await });
+    read_begin(&mut server).await;
+    server.send_envelope(&accept_frame_epoch(87, 2, 1)).await.unwrap();
+    next_chunk(&mut server).await;
+    next_chunk(&mut server).await;
+    control.pause();
+    assert_eq!(next_env(&mut server).await.kind, MessageType::TransferPause);
+    let marker = next_env(&mut server).await;
+    assert_eq!(marker.payload["offset"], 16);
+    // The peer confirms eight bytes for a boundary of sixteen: a chunk went missing,
+    // which is the one thing a pause must never paper over.
+    server.send_envelope(&pause_ok_frame(87, 1, 8)).await.unwrap();
+
+    let err = send.await.unwrap().expect_err("a lost byte cannot be resumed");
+    assert!(
+        matches!(err, NetError::Integrity),
+        "expected an integrity failure, got {err:?}"
+    );
+    assert_eq!(control.status().stage, TransferStage::Failed);
+}
+
+#[tokio::test]
+async fn an_old_credit_grant_opens_no_window_after_a_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(48);
+    let src = write_temp(dir.path(), "credit-stale.bin", &payload);
+    let control = TransferControl::new();
+    let (mut client, mut server) = tls_pair().await;
+
+    let r = request_controlled(88, &src, 8, &control);
+    let send = tokio::spawn(async move { send_transfer(&mut client, &r, &mut silent).await });
+    read_begin(&mut server).await;
+    server.send_envelope(&accept_frame_epoch(88, 2, 1)).await.unwrap();
+    next_chunk(&mut server).await;
+    next_chunk(&mut server).await;
+    control.pause();
+    assert_eq!(next_env(&mut server).await.kind, MessageType::TransferPause);
+    assert_eq!(next_env(&mut server).await.kind, MessageType::TransferPaused);
+    server.send_envelope(&pause_ok_frame(88, 1, 16)).await.unwrap();
+    wait_until_stage(&control, TransferStage::Paused).await;
+
+    control.resume();
+    assert_eq!(next_env(&mut server).await.kind, MessageType::TransferResume);
+    server.send_envelope(&resume_accept_frame(88, 16, 2, 2)).await.unwrap();
+    next_chunk(&mut server).await;
+    next_chunk(&mut server).await;
+
+    // Room owed under the epoch that just closed cannot authorize this one.
+    server
+        .send_envelope(&credit_frame_numbered(88, 2, 1, 9))
+        .await
+        .unwrap();
+    assert_quiet(&mut server, Duration::from_millis(300)).await;
+    // The same grant under the live epoch does.
+    server
+        .send_envelope(&credit_frame_numbered(88, 2, 2, 1))
+        .await
+        .unwrap();
+    next_chunk(&mut server).await;
+    next_chunk(&mut server).await;
+
+    control.cancel();
+    assert!(send.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn a_repeated_credit_grant_buys_no_extra_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(48);
+    let src = write_temp(dir.path(), "credit-dup.bin", &payload);
+    let (mut client, mut server) = tls_pair().await;
+
+    let r = request(89, &src, 8);
+    let send = tokio::spawn(async move { send_transfer(&mut client, &r, &mut silent).await });
+    read_begin(&mut server).await;
+    server.send_envelope(&accept_frame_epoch(89, 2, 1)).await.unwrap();
+    next_chunk(&mut server).await;
+    next_chunk(&mut server).await;
+
+    let grant = credit_frame_numbered(89, 2, 1, 1);
+    server.send_envelope(&grant).await.unwrap();
+    next_chunk(&mut server).await;
+    next_chunk(&mut server).await;
+    // The same frame again: a window of two cannot become a window of four.
+    server.send_envelope(&grant).await.unwrap();
+    assert_quiet(&mut server, Duration::from_millis(300)).await;
+
+    server.send_envelope(&credit_frame_numbered(89, 2, 1, 2)).await.unwrap();
+    next_chunk(&mut server).await;
+    next_chunk(&mut server).await;
+    assert_eq!(next_interesting(&mut server).await.kind, MessageType::TransferComplete);
+    server
+        .send_envelope(&result_frame(89, true, &sha256_hex(&payload), 48))
+        .await
+        .unwrap();
+    assert!(send.await.unwrap().unwrap().verified);
+}
+
+#[tokio::test]
+async fn the_receiving_end_can_open_the_resume_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(48);
+    let src = write_temp(dir.path(), "resume-peer.bin", &payload);
+    let control = TransferControl::new();
+    let (mut client, mut server) = tls_pair().await;
+
+    let r = request_controlled(90, &src, 8, &control);
+    let send = tokio::spawn(async move { send_transfer(&mut client, &r, &mut silent).await });
+    read_begin(&mut server).await;
+    server.send_envelope(&accept_frame_epoch(90, 2, 1)).await.unwrap();
+    next_chunk(&mut server).await;
+    next_chunk(&mut server).await;
+    // The pause is asked for by the peer, so this side has no wish of its own left
+    // standing that could pull the transfer back down after the resume.
+    server.send_envelope(&pause_frame(90, 1)).await.unwrap();
+    let marker = next_env(&mut server).await;
+    assert_eq!(marker.kind, MessageType::TransferPaused);
+    server.send_envelope(&pause_ok_frame(90, 1, 16)).await.unwrap();
+    wait_until_stage(&control, TransferStage::Paused).await;
+
+    // The receiver answers with a fresh epoch and its own offset, unasked: the
+    // sender must take that number and go on, after proving its source again.
+    server.send_envelope(&resume_accept_frame(90, 16, 2, 2)).await.unwrap();
+    let seq = next_chunk(&mut server).await.seq;
+    assert_eq!(seq, 2, "the resume offset decides the sequence, as always");
+    next_chunk(&mut server).await;
+    control.cancel();
+    assert!(send.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn an_acceptance_for_the_epoch_already_in_force_resumes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(48);
+    let src = write_temp(dir.path(), "resume-stale.bin", &payload);
+    let control = TransferControl::new();
+    let (mut client, mut server) = tls_pair().await;
+
+    let r = request_controlled(91, &src, 8, &control);
+    let send = tokio::spawn(async move { send_transfer(&mut client, &r, &mut silent).await });
+    read_begin(&mut server).await;
+    server.send_envelope(&accept_frame_epoch(91, 2, 1)).await.unwrap();
+    next_chunk(&mut server).await;
+    next_chunk(&mut server).await;
+    control.pause();
+    assert_eq!(next_env(&mut server).await.kind, MessageType::TransferPause);
+    assert_eq!(next_env(&mut server).await.kind, MessageType::TransferPaused);
+    server.send_envelope(&pause_ok_frame(91, 1, 16)).await.unwrap();
+    wait_until_stage(&control, TransferStage::Paused).await;
+
+    // A copy of the acceptance that opened this epoch cannot resume it: it names no
+    // newer epoch, so it authorizes nothing.
+    server.send_envelope(&accept_frame_epoch(91, 2, 1)).await.unwrap();
+    server.send_envelope(&accept_frame_epoch(91, 2, 0)).await.unwrap();
+    assert_quiet(&mut server, Duration::from_millis(300)).await;
+    assert_eq!(control.status().stage, TransferStage::Paused);
+
+    control.cancel();
+    assert!(send.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn a_resume_of_a_changed_source_is_cancelled_not_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(48);
+    let src = write_temp(dir.path(), "changed.bin", &payload);
+    let control = TransferControl::new();
+    let (mut client, mut server) = tls_pair().await;
+
+    let r = request_controlled(92, &src, 8, &control);
+    let send = tokio::spawn(async move { send_transfer(&mut client, &r, &mut silent).await });
+    read_begin(&mut server).await;
+    server.send_envelope(&accept_frame_epoch(92, 2, 1)).await.unwrap();
+    next_chunk(&mut server).await;
+    next_chunk(&mut server).await;
+    control.pause();
+    assert_eq!(next_env(&mut server).await.kind, MessageType::TransferPause);
+    assert_eq!(next_env(&mut server).await.kind, MessageType::TransferPaused);
+    server.send_envelope(&pause_ok_frame(92, 1, 16)).await.unwrap();
+    wait_until_stage(&control, TransferStage::Paused).await;
+
+    // Someone edits the file while the transfer is parked.
+    let mut different = payload.clone();
+    different[40] ^= 0xff;
+    std::fs::write(&src, &different).unwrap();
+
+    control.resume();
+    assert_eq!(next_env(&mut server).await.kind, MessageType::TransferResume);
+    server
+        .send_envelope(&resume_accept_frame(92, 16, 2, 2))
+        .await
+        .unwrap();
+    let verdict = next_interesting(&mut server).await;
+    assert_eq!(
+        verdict.kind,
+        MessageType::TransferCancel,
+        "a changed source is refused on the session, not silently resent"
+    );
+    let reason = verdict.payload["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("changed"), "the peer hears why: {reason}");
+
+    let err = send.await.unwrap().expect_err("and this side stops");
+    assert!(err.to_string().contains("changed"), "{err}");
+    assert_eq!(control.status().stage, TransferStage::Cancelled);
+}
+
+#[tokio::test]
+async fn a_resume_offset_past_the_end_of_the_file_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(48);
+    let src = write_temp(dir.path(), "past-end.bin", &payload);
+    let control = TransferControl::new();
+    let (mut client, mut server) = tls_pair().await;
+
+    let r = request_controlled(93, &src, 8, &control);
+    let send = tokio::spawn(async move { send_transfer(&mut client, &r, &mut silent).await });
+    read_begin(&mut server).await;
+    server.send_envelope(&accept_frame_epoch(93, 2, 1)).await.unwrap();
+    next_chunk(&mut server).await;
+    next_chunk(&mut server).await;
+    control.pause();
+    assert_eq!(next_env(&mut server).await.kind, MessageType::TransferPause);
+    assert_eq!(next_env(&mut server).await.kind, MessageType::TransferPaused);
+    server.send_envelope(&pause_ok_frame(93, 1, 16)).await.unwrap();
+    wait_until_stage(&control, TransferStage::Paused).await;
+
+    control.resume();
+    assert_eq!(next_env(&mut server).await.kind, MessageType::TransferResume);
+    // A peer that claims more bytes than the file has cannot make this side seek
+    // past its own end.
+    server
+        .send_envelope(&resume_accept_frame(93, 4_096, 2, 2))
+        .await
+        .unwrap();
+    let err = send.await.unwrap().expect_err("an impossible offset is refused");
+    assert!(
+        matches!(err, NetError::Integrity),
+        "expected an integrity refusal, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn cancel_from_this_side_names_the_transfer_and_stops_the_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(48);
+    let src = write_temp(dir.path(), "cancel-here.bin", &payload);
+    let control = TransferControl::new();
+    let (mut client, mut server) = tls_pair().await;
+
+    let r = request_controlled(94, &src, 8, &control);
+    let send = tokio::spawn(async move { send_transfer(&mut client, &r, &mut silent).await });
+    read_begin(&mut server).await;
+    server.send_envelope(&accept_frame_epoch(94, 2, 1)).await.unwrap();
+    next_chunk(&mut server).await;
+    next_chunk(&mut server).await;
+
+    control.cancel();
+    let frame = next_env(&mut server).await;
+    assert_eq!(frame.kind, MessageType::TransferCancel);
+    assert_eq!(frame.payload["stream_id"], 94);
+    let err = send.await.unwrap().expect_err("a cancel is not a delivery");
+    assert!(err.to_string().contains("cancelled"), "{err}");
+    assert_eq!(control.status().stage, TransferStage::Cancelled);
+    assert_eq!(
+        control.status().offset, 16,
+        "and the count it stopped at is the count it really sent"
+    );
+}
+
+#[tokio::test]
+async fn a_cancel_from_the_peer_ends_the_wait_for_an_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(48);
+    let src = write_temp(dir.path(), "cancel-there.bin", &payload);
+    let control = TransferControl::new();
+    let (mut client, mut server) = tls_pair().await;
+
+    let r = request_controlled(95, &src, 8, &control);
+    let send = tokio::spawn(async move { send_transfer(&mut client, &r, &mut silent).await });
+    read_begin(&mut server).await;
+    // Nothing accepted yet: the offer is standing, and the peer decides no.
+    server.send_envelope(&cancel_frame(95)).await.unwrap();
+    let err = send.await.unwrap().expect_err("the offer was withdrawn");
+    assert!(err.to_string().contains("cancelled"), "{err}");
+    assert_eq!(control.status().stage, TransferStage::Cancelled);
+}
+
+#[tokio::test]
+async fn a_press_for_cancel_cannot_unpublish_a_file_the_verdict_verified() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(48);
+    let sha = sha256_hex(&payload);
+    let src = write_temp(dir.path(), "verdict-first.bin", &payload);
+    let control = TransferControl::new();
+    let (mut client, mut server) = tls_pair().await;
+
+    let r = request_controlled(96, &src, 8, &control);
+    let send = tokio::spawn(async move { send_transfer(&mut client, &r, &mut silent).await });
+    read_begin(&mut server).await;
+    server.send_envelope(&accept_frame_epoch(96, 8, 1)).await.unwrap();
+    for _ in 0..6 {
+        next_chunk(&mut server).await;
+    }
+    assert_eq!(next_interesting(&mut server).await.kind, MessageType::TransferComplete);
+    // Every byte is away and the summary is sent. A press now is a wish about a
+    // transfer this side can no longer take back.
+    control.cancel();
+    server.send_envelope(&result_frame(96, true, &sha, 48)).await.unwrap();
+
+    let report = send.await.unwrap().expect("the verdict decides, not the press");
+    assert!(report.verified);
+    assert_eq!(control.status().stage, TransferStage::Done);
+}
+
+#[tokio::test]
+async fn a_cancelled_transfer_leaves_the_session_carrying_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(48);
+    let sha = sha256_hex(&payload);
+    let src = write_temp(dir.path(), "after-cancel.bin", &payload);
+    let (mut client, mut server) = tls_pair().await;
+
+    // One transfer, cancelled by this side.
+    let control = TransferControl::new();
+    let first = request_controlled(97, &src, 8, &control);
+    let mut sink = silent;
+    let (cancelled, _) = tokio::join!(
+        send_transfer(&mut client, &first, &mut sink),
+        async {
+            read_begin(&mut server).await;
+            let yes = accept_frame_epoch(97, 2, 1);
+            server.send_envelope(&yes).await.unwrap();
+            // Both chunks the window allows, or the next frame this side reads would
+            // be a chunk wearing a cancel's clothes.
+            next_chunk(&mut server).await;
+            next_chunk(&mut server).await;
+            control.cancel();
+            assert_eq!(next_env(&mut server).await.kind, MessageType::TransferCancel);
+        },
+    );
+    assert!(cancelled.is_err(), "a cancel is not a delivery");
+    assert_eq!(control.status().stage, TransferStage::Cancelled);
+
+    // The same session, the next transfer, uninterrupted.
+    let second = request(98, &src, 8);
+    let mut next_sink = silent;
+    let (report, _) = tokio::join!(
+        send_transfer(&mut client, &second, &mut next_sink),
+        async {
+            read_begin(&mut server).await;
+            let yes = accept_frame_epoch(98, 8, 1);
+            server.send_envelope(&yes).await.unwrap();
+            let mut bytes = 0usize;
+            for _ in 0..6 {
+                bytes += next_chunk_lenient(&mut server).await.data.len();
+            }
+            assert_eq!(bytes, 48);
+            server.send_envelope(&result_frame(98, true, &sha, 48)).await.unwrap();
+        },
+    );
+    let report = report.expect("a cancel must not cost the session its next transfer");
+    assert!(report.verified);
+}
+
+// ---------- the receiving half, driven by a scripted sender ----------
+
+#[tokio::test]
+async fn a_receiver_pause_drains_then_resumes_to_the_same_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(64);
+    let sha = sha256_hex(&payload);
+    let chunk = 8usize;
+    let dest = dir.path().join("rx-resume.bin");
+    let control = TransferControl::new();
+    let (mut client, mut server) = tls_pair().await;
+
+    let begin = begin_payload(100, "rx-resume.bin", payload.len() as u64, chunk as u32, &sha, 0);
+    let opts = ReceiveOptions {
+        control: Some(control.clone()),
+        parked: None,
+    };
+    let dest_in = dest.clone();
+    let receive = tokio::spawn(async move {
+        receive_announced_file_with(&mut server, &begin, &dest_in, LONG, &mut |_| {}, &opts).await
+    });
+
+    let accept = next_interesting(&mut client).await;
+    assert_eq!(accept.kind, MessageType::TransferAccept);
+    assert_eq!(accept.payload["window_chunks"], 16);
+    assert_eq!(accept.payload["generation"], 1, "the receiver opens the epoch");
+    assert_eq!(accept.payload["resume_from"], 0);
+
+    for seq in 0..4u64 {
+        let at = (seq as usize) * chunk;
+        client
+            .send_chunk(&Chunk::new(
+                100,
+                seq,
+                at as u64,
+                payload[at..at + chunk].to_vec(),
+                false,
+            ))
+            .await
+            .unwrap();
+    }
+    control.pause();
+    let request = next_interesting(&mut client).await;
+    assert_eq!(request.kind, MessageType::TransferPause);
+    assert_eq!(request.payload["generation"], 1);
+
+    // The sender's boundary: everything it framed, which is exactly these 32 bytes.
+    client
+        .send_envelope(&paused_frame(100, 1, 32))
+        .await
+        .unwrap();
+    let confirmed = next_interesting(&mut client).await;
+    assert_eq!(confirmed.kind, MessageType::TransferPauseOk);
+    assert_eq!(
+        confirmed.payload["offset"], 32,
+        "the confirmed number is what this device wrote, not what it was told"
+    );
+    wait_until_stage(&control, TransferStage::Paused).await;
+    assert_eq!(control.status().offset, 32);
+    let staged = control.status().part_path.clone().expect("a paused receiver knows its own staged file");
+    assert_eq!(std::fs::metadata(&staged).unwrap().len(), 32);
+    assert!(!dest.exists(), "a paused transfer publishes nothing");
+
+    // Resume: the sender asks, and this side answers with its own proven offset.
+    client.send_envelope(&resume_frame(100, 1)).await.unwrap();
+    let resumed = next_interesting(&mut client).await;
+    assert_eq!(resumed.kind, MessageType::TransferAccept);
+    assert_eq!(resumed.payload["resume_from"], 32);
+    assert_eq!(resumed.payload["generation"], 2, "a fresh epoch, a fresh window");
+    assert_eq!(resumed.payload["window_chunks"], 16);
+
+    for seq in 4..8u64 {
+        let at = (seq as usize) * chunk;
+        client
+            .send_chunk(&Chunk::new(
+                100,
+                seq,
+                at as u64,
+                payload[at..at + chunk].to_vec(),
+                seq == 7,
+            ))
+            .await
+            .unwrap();
+    }
+    client
+        .send_envelope(&complete_frame(100, &sha))
+        .await
+        .unwrap();
+    let verdict = next_interesting(&mut client).await;
+    assert_eq!(verdict.kind, MessageType::TransferResult);
+    assert_eq!(verdict.payload["verified"], true);
+    assert_eq!(verdict.payload["actual_sha256"], sha.clone());
+
+    let received = receive.await.unwrap().expect("the resumed file must verify");
+    assert_eq!(received.sha256, sha, "a resumed file hashes like an uninterrupted one");
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    assert_eq!(control.status().stage, TransferStage::Done);
+    assert!(
+        !staged.exists(),
+        "the staged file became the destination, it did not stay beside it"
+    );
+}
+
+#[tokio::test]
+async fn a_chunk_after_a_confirmed_boundary_is_a_breach() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(64);
+    let sha = sha256_hex(&payload);
+    let chunk = 8usize;
+    let dest = dir.path().join("rx-breach.bin");
+    let control = TransferControl::new();
+    let (mut client, mut server) = tls_pair().await;
+
+    let begin = begin_payload(101, "rx-breach.bin", payload.len() as u64, chunk as u32, &sha, 0);
+    let opts = ReceiveOptions {
+        control: Some(control.clone()),
+        parked: None,
+    };
+    let dest_in = dest.clone();
+    let receive = tokio::spawn(async move {
+        receive_announced_file_with(&mut server, &begin, &dest_in, LONG, &mut |_| {}, &opts).await
+    });
+    next_interesting(&mut client).await;
+    for seq in 0..2u64 {
+        let at = (seq as usize) * chunk;
+        client
+            .send_chunk(&Chunk::new(101, seq, at as u64, payload[at..at + chunk].to_vec(), false))
+            .await
+            .unwrap();
+    }
+    control.pause();
+    assert_eq!(next_interesting(&mut client).await.kind, MessageType::TransferPause);
+    client.send_envelope(&paused_frame(101, 1, 16)).await.unwrap();
+    assert_eq!(
+        next_interesting(&mut client).await.kind,
+        MessageType::TransferPauseOk
+    );
+    wait_until_stage(&control, TransferStage::Paused).await;
+
+    // A byte after the agreed boundary was authorized by no window and no epoch.
+    client
+        .send_chunk(&Chunk::new(101, 2, 16, payload[16..24].to_vec(), false))
+        .await
+        .unwrap();
+    let err = receive.await.unwrap().expect_err("a breach cannot be a delivery");
+    assert!(
+        matches!(err, NetError::Integrity),
+        "expected an integrity failure, got {err:?}"
+    );
+    assert!(!dest.exists(), "and nothing is published from bytes this side refused");
+    assert!(
+        !dir.path().join("rx-breach.bin.part").exists(),
+        "the staged file is removed, not kept"
+    );
+}
+
+#[tokio::test]
+async fn a_paused_receiver_is_not_a_timed_out_sender() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(64);
+    let sha = sha256_hex(&payload);
+    let chunk = 8usize;
+    let dest = dir.path().join("rx-long.bin");
+    let control = TransferControl::new();
+    let (mut client, mut server) = tls_pair().await;
+
+    let begin = begin_payload(102, "rx-long.bin", payload.len() as u64, chunk as u32, &sha, 0);
+    let opts = ReceiveOptions {
+        control: Some(control.clone()),
+        parked: None,
+    };
+    // The idle bound is deliberately tiny: it is what would kill a paused transfer
+    // if a pause were mistaken for a sender that stopped answering.
+    let idle = Duration::from_millis(200);
+    let dest_in = dest.clone();
+    let receive = tokio::spawn(async move {
+        receive_announced_file_with(&mut server, &begin, &dest_in, idle, &mut |_| {}, &opts).await
+    });
+    next_interesting(&mut client).await;
+    let at = 0usize;
+    client
+        .send_chunk(&Chunk::new(102, 0, at as u64, payload[at..at + chunk].to_vec(), false))
+        .await
+        .unwrap();
+    control.pause();
+    assert_eq!(next_interesting(&mut client).await.kind, MessageType::TransferPause);
+    client.send_envelope(&paused_frame(102, 1, 8)).await.unwrap();
+    assert_eq!(next_interesting(&mut client).await.kind, MessageType::TransferPauseOk);
+    wait_until_stage(&control, TransferStage::Paused).await;
+
+    // Longer than the idle bound by a wide margin, and nothing dies.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(
+        control.status().stage,
+        TransferStage::Paused,
+        "a long pause is a pause, not a failure and not a completion"
+    );
+
+    client.send_envelope(&resume_frame(102, 1)).await.unwrap();
+    let resumed = next_interesting(&mut client).await;
+    assert_eq!(resumed.payload["resume_from"], 8);
+    for seq in 1..8u64 {
+        let at = (seq as usize) * chunk;
+        client
+            .send_chunk(&Chunk::new(
+                102,
+                seq,
+                at as u64,
+                payload[at..at + chunk].to_vec(),
+                seq == 7,
+            ))
+            .await
+            .unwrap();
+    }
+    client
+        .send_envelope(&complete_frame(102, &sha))
+        .await
+        .unwrap();
+    let received = receive.await.unwrap().expect("the transfer survived its pause");
+    assert_eq!(received.sha256, sha);
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+}
+
+#[tokio::test]
+async fn a_cancel_while_paused_removes_the_staged_file_and_keeps_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(64);
+    let chunk = 8usize;
+    let dest = dir.path().join("rx-cancel.bin");
+    let control = TransferControl::new();
+    let (mut client, mut server) = tls_pair().await;
+
+    let begin = begin_payload(
+        103,
+        "rx-cancel.bin",
+        payload.len() as u64,
+        chunk as u32,
+        &sha256_hex(&payload),
+        0,
+    );
+    let opts = ReceiveOptions {
+        control: Some(control.clone()),
+        parked: None,
+    };
+    let dest_in = dest.clone();
+    let receive = tokio::spawn(async move {
+        receive_announced_file_with(&mut server, &begin, &dest_in, LONG, &mut |_| {}, &opts).await
+    });
+    next_interesting(&mut client).await;
+    client
+        .send_chunk(&Chunk::new(103, 0, 0, payload[..chunk].to_vec(), false))
+        .await
+        .unwrap();
+    control.pause();
+    assert_eq!(next_interesting(&mut client).await.kind, MessageType::TransferPause);
+    client.send_envelope(&paused_frame(103, 1, 8)).await.unwrap();
+    assert_eq!(next_interesting(&mut client).await.kind, MessageType::TransferPauseOk);
+    wait_until_stage(&control, TransferStage::Paused).await;
+
+    control.cancel();
+    let frame = next_interesting(&mut client).await;
+    assert_eq!(
+        frame.kind,
+        MessageType::TransferCancel,
+        "a pause that ends in a cancel is a cancel the peer is told about"
+    );
+    let err = receive.await.unwrap().expect_err("cancelled is not delivered");
+    assert!(err.to_string().contains("cancelled"), "{err}");
+    assert_eq!(control.status().stage, TransferStage::Cancelled);
+    assert_left_nothing(dir.path(), "rx-cancel");
+}
+
+#[tokio::test]
+async fn a_session_that_dies_while_paused_interrupts_and_keeps_what_it_can_prove() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(64);
+    let sha = sha256_hex(&payload);
+    let chunk = 8usize;
+    let dest = dir.path().join("rx-interrupt.bin");
+    let control = TransferControl::new();
+
+    let staged = {
+        let (mut client, mut server) = tls_pair().await;
+        let begin = begin_payload(
+            104,
+            "rx-interrupt.bin",
+            payload.len() as u64,
+            chunk as u32,
+            &sha,
+            0,
+        );
+        let opts = ReceiveOptions {
+            control: Some(control.clone()),
+            parked: None,
+        };
+        let dest_in = dest.clone();
+        let receive = tokio::spawn(async move {
+            receive_announced_file_with(&mut server, &begin, &dest_in, LONG, &mut |_| {}, &opts).await
+        });
+        next_interesting(&mut client).await;
+        for seq in 0..4u64 {
+            let at = (seq as usize) * chunk;
+            client
+                .send_chunk(&Chunk::new(
+                    104,
+                    seq,
+                    at as u64,
+                    payload[at..at + chunk].to_vec(),
+                    false,
+                ))
+                .await
+                .unwrap();
+        }
+        control.pause();
+        assert_eq!(next_interesting(&mut client).await.kind, MessageType::TransferPause);
+        client.send_envelope(&paused_frame(104, 1, 32)).await.unwrap();
+        assert_eq!(next_interesting(&mut client).await.kind, MessageType::TransferPauseOk);
+        wait_until_stage(&control, TransferStage::Paused).await;
+        // The socket goes away under a paused transfer.
+        drop(client);
+        let err = receive.await.unwrap().expect_err("a dead session delivers nothing");
+        assert!(session_gone(&err), "the interruption is a dead session, not a fault: {err:?}");
+        let status = control.status();
+        assert_eq!(status.stage, TransferStage::Interrupted);
+        assert_ne!(
+            status.stage,
+            TransferStage::Paused,
+            "a transfer whose session is gone is never reported as merely paused"
+        );
+        assert!(!dest.exists(), "and no partial file is published");
+        let part = status.part_path.clone().expect("the staged bytes are kept for a deliberate resume");
+        assert_eq!(std::fs::metadata(&part).unwrap().len(), 32);
+        assert_eq!(
+            status.prefix_sha256.as_deref(),
+            Some(sha256_hex(&payload[..32]).as_str()),
+            "with the proof this side recorded for them"
+        );
+        part
+    };
+
+    // A deliberate resume on a new session, in the same process run: the record from
+    // the interrupted transfer is what makes it legal at all.
+    let (mut client, mut server) = tls_pair().await;
+    let parked = ParkedReceive {
+        stream_id: 104,
+        generation: 1,
+        name: "rx-interrupt.bin".into(),
+        size: payload.len() as u64,
+        chunk_size: chunk as u32,
+        file_sha256: sha.clone(),
+        part_path: staged.clone(),
+        written: 32,
+        prefix_sha256: sha256_hex(&payload[..32]),
+    };
+    let claim = payload.len() as u64 + 4096;
+    let begin = begin_payload(
+        104,
+        "rx-interrupt.bin",
+        payload.len() as u64,
+        chunk as u32,
+        &sha,
+        claim,
+    );
+    let opts = ReceiveOptions {
+        control: None,
+        parked: Some(parked),
+    };
+    let dest_in = dest.clone();
+    let receive = tokio::spawn(async move {
+        receive_announced_file_with(&mut server, &begin, &dest_in, LONG, &mut |_| {}, &opts).await
+    });
+    let answer = next_interesting(&mut client).await;
+    assert_eq!(answer.kind, MessageType::TransferAccept);
+    assert_eq!(
+        answer.payload["resume_from"], 32,
+        "a sender's claim of {} is answered with this device's own proven number",
+        claim
+    );
+    assert_eq!(answer.payload["generation"], 2);
+    for seq in 4..8u64 {
+        let at = (seq as usize) * chunk;
+        client
+            .send_chunk(&Chunk::new(
+                104,
+                seq,
+                at as u64,
+                payload[at..at + chunk].to_vec(),
+                seq == 7,
+            ))
+            .await
+            .unwrap();
+    }
+    client
+        .send_envelope(&complete_frame(104, &sha))
+        .await
+        .unwrap();
+    let received = receive.await.unwrap().expect("the parked file resumes");
+    assert_eq!(received.sha256, sha);
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    assert!(!staged.exists());
+}
+
+#[tokio::test]
+async fn a_pause_the_peer_never_confirms_fails_on_its_own_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(48);
+    let src = write_temp(dir.path(), "pause-dead.bin", &payload);
+    let control = TransferControl::new();
+    let (mut client, mut server) = tls_pair().await;
+
+    let mut r = request_controlled(105, &src, 8, &control);
+    // The pause handshake is bounded like every other wait in a transfer, and the
+    // test shortens only the bound, not the rule.
+    r.result_timeout = SHORT;
+    let send = tokio::spawn(async move { send_transfer(&mut client, &r, &mut silent).await });
+    read_begin(&mut server).await;
+    server.send_envelope(&accept_frame_epoch(105, 2, 1)).await.unwrap();
+    next_chunk(&mut server).await;
+    next_chunk(&mut server).await;
+    control.pause();
+    assert_eq!(next_env(&mut server).await.kind, MessageType::TransferPause);
+    assert_eq!(next_env(&mut server).await.kind, MessageType::TransferPaused);
+    // The peer says nothing at all about the boundary.
+    let err = send.await.unwrap().expect_err("an unconfirmed pause is not a pause");
+    assert!(matches!(err, NetError::Timeout), "{err:?}");
+}
+
+#[tokio::test]
+async fn a_frame_from_a_dead_transfer_cannot_touch_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(48);
+    let sha = sha256_hex(&payload);
+    let src = write_temp(dir.path(), "late-frame.bin", &payload);
+    let (mut client, mut server) = tls_pair().await;
+
+    let r = request(106, &src, 8);
+    let send = tokio::spawn(async move { send_transfer(&mut client, &r, &mut silent).await });
+    read_begin(&mut server).await;
+    server.send_envelope(&accept_frame_epoch(106, 8, 1)).await.unwrap();
+    // Two frames from conversations that already ended, delivered mid-transfer.
+    server.send_envelope(&cancel_frame(1111)).await.unwrap();
+    server.send_envelope(&result_frame(2222, false, "nope", 0)).await.unwrap();
+    server.send_envelope(&pause_frame(3333, 1)).await.unwrap();
+    for seq in 0..6 {
+        assert_eq!(
+            next_chunk_lenient(&mut server).await.seq,
+            seq,
+            "a stranger's cancel must not stop this transfer"
+        );
+    }
+    assert_eq!(
+        next_interesting(&mut server).await.kind,
+        MessageType::TransferComplete
+    );
+    server.send_envelope(&result_frame(106, true, &sha, 48)).await.unwrap();
+    let report = send.await.unwrap().expect("and the verdict must still be believed");
+    assert!(report.verified);
+}
+
+
+/// A stop is the one intent a later command cannot take back. Both engines write the
+/// intent slot when they spend a pause they just confirmed, and a cancel that arrived a
+/// moment earlier must survive that write: `cancelled` is an ending, not a state to
+/// resume from.
+#[test]
+fn a_cancel_outlives_the_intent_written_after_it() {
+    use udb_net::transfer::TransferIntent;
+
+    let c = TransferControl::new();
+    c.pause();
+    assert_eq!(c.intent(), TransferIntent::Paused, "a pause is a wish");
+    c.resume();
+    assert_eq!(c.intent(), TransferIntent::Running, "and a resume answers it");
+
+    c.cancel();
+    c.resume();
+    assert_eq!(
+        c.intent(),
+        TransferIntent::Cancelled,
+        "the resume that spends a pause must not lift a stop"
+    );
+    c.wish(TransferIntent::Paused);
+    assert_eq!(
+        c.intent(),
+        TransferIntent::Cancelled,
+        "nor may a later pause ask overwrite it"
+    );
+    c.cancel();
+    assert_eq!(c.intent(), TransferIntent::Cancelled, "and repeating a stop is free");
+}
+
+/// The application is told about a state change even when no byte caused it.
+///
+/// A receiver that parks has stopped writing, so a progress callback driven only by
+/// writes leaves the screen saying "receiving" while its own transfer sits still. The
+/// stage is the thing the controls are decided from, so the parked state has to arrive
+/// with the same byte count as the write before it.
+#[tokio::test]
+async fn a_parked_receiver_reports_the_park_without_a_new_byte() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(64);
+    let sha = sha256_hex(&payload);
+    let chunk = 8usize;
+    let dest = dir.path().join("rx-notify.bin");
+    let control = TransferControl::new();
+    let (mut client, mut server) = tls_pair().await;
+
+    let begin = begin_payload(112, "rx-notify.bin", payload.len() as u64, chunk as u32, &sha, 0);
+    let opts = ReceiveOptions {
+        control: Some(control.clone()),
+        parked: None,
+    };
+    let seen: std::sync::Arc<std::sync::Mutex<Vec<(TransferStage, u64)>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_in = seen.clone();
+    let ctl = control.clone();
+    let dest_in = dest.clone();
+    let receive = tokio::spawn(async move {
+        receive_announced_file_with(
+            &mut server,
+            &begin,
+            &dest_in,
+            LONG,
+            &mut move |done| {
+                seen_in
+                    .lock()
+                    .unwrap()
+                    .push((ctl.status().stage, done));
+            },
+            &opts,
+        )
+        .await
+    });
+
+    let accept = next_interesting(&mut client).await;
+    assert_eq!(accept.kind, MessageType::TransferAccept);
+    for seq in 0..2u64 {
+        let at = (seq as usize) * chunk;
+        client
+            .send_chunk(&Chunk::new(
+                112,
+                seq,
+                at as u64,
+                payload[at..at + chunk].to_vec(),
+                false,
+            ))
+            .await
+            .unwrap();
+    }
+    // This side stops, and says where it stopped.
+    client
+        .send_envelope(&pause_frame(112, 1))
+        .await
+        .unwrap();
+    client
+        .send_envelope(&paused_frame(112, 1, 16))
+        .await
+        .unwrap();
+    assert_eq!(next_interesting(&mut client).await.kind, MessageType::TransferPauseOk);
+    wait_until_stage(&control, TransferStage::Paused).await;
+
+    client
+        .send_envelope(&resume_frame(112, 1))
+        .await
+        .unwrap();
+    let resumed = next_interesting(&mut client).await;
+    assert_eq!(resumed.kind, MessageType::TransferAccept);
+    assert_eq!(resumed.payload["generation"], 2);
+    assert_eq!(resumed.payload["resume_from"], 16);
+
+    for seq in 2..8u64 {
+        let at = (seq as usize) * chunk;
+        client
+            .send_chunk(&Chunk::new(
+                112,
+                seq,
+                at as u64,
+                payload[at..at + chunk].to_vec(),
+                seq == 7,
+            ))
+            .await
+            .unwrap();
+    }
+    client
+        .send_envelope(&complete_frame(112, &sha))
+        .await
+        .unwrap();
+    let verdict = next_interesting(&mut client).await;
+    assert_eq!(verdict.payload["verified"], true);
+    let received = receive.await.unwrap().expect("the resumed file must verify");
+    assert_eq!(received.sha256, sha);
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+
+    let recorded = seen.lock().unwrap();
+    let parked = recorded
+        .iter()
+        .position(|(stage, _)| *stage == TransferStage::Paused)
+        .expect("the application must be told the transfer parked");
+    assert!(
+        parked > 0 && recorded[parked].1 == recorded[parked - 1].1,
+        "the park is reported with the byte count it already had, not a new one: {recorded:?}"
+    );
+    assert!(
+        recorded
+            .iter()
+            .any(|(stage, _)| *stage == TransferStage::Pausing),
+        "and the wait for the boundary is visible too: {recorded:?}"
     );
 }

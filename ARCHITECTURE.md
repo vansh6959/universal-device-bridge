@@ -131,6 +131,59 @@ handshake, no separate trust path.
   the same session fail behind it. Cancellation and a returned verdict also release a
   sender that is parked on the window, so a blocked producer cannot sit out its whole
   timeout.
+- **The transfer has a state machine, and the states come from the protocol.**
+  `TransferStage` names what actually happened - `hashing`, `awaiting accept`,
+  `streaming`, `pausing`, `paused`, `resuming`, `verifying`, `cancelling`, `cancelled`,
+  `interrupted`, `failed`, `done` - and a screen may only offer a transition that state
+  allows. A pause is not a state until the peer confirms an offset; a cancel is not a
+  failure; a dead session is `interrupted`, never `paused`. Both ends keep this in the
+  same shape: `TransferControl` on the Rust side, `stage` + `onStage` on the Kotlin side.
+- **Intent is a level, not an event queue.** A pressed button writes one slot
+  (`TransferIntent` in Rust, the per-stream wish in Kotlin) and the transfer reads it at
+  a chunk boundary, comparing against the value it last acted on. That is what makes
+  pause and cancel idempotent by construction: ten presses are one pause, a press before
+  the acceptance lands takes effect at the first boundary, and a parked transfer sleeps
+  instead of polling - a wait that asked "is the wish still different?" would wake
+  forever. A stop is the one intent a later write cannot take back: spending a pause
+  writes `running` into the slot, and that write is refused over a `cancelled`, so a
+  cancel pressed during the pause handshake still ends the transfer.
+- **Waiting is one primitive, and everything releases it.** `wake()` races the next
+  inbound frame against the intent slot, a deadline and a lost session, so no wait -
+  for the acceptance, for credit, for the peer's pause boundary, for the verdict - can
+  outlive the thing it waits for. Cancellation and a session death release a producer
+  parked on a full window and a consumer parked in a pause; heartbeats keep being
+  answered in every one of those states because the single reader never blocks on a
+  transfer.
+- **The epoch is the receiver's, and it is the only replay defence that matters.**
+  The acceptance opens generation 1; each resume the receiver grants opens the next.
+  Pause, boundary, confirmation, credit and resume frames all name the generation they
+  belong to, so a late frame from a transfer this session has already left behind is
+  inert rather than confusing - and a credit grant from a dead epoch cannot authorize
+  a byte. Grants issued under an epoch carry a per-epoch id, so a duplicate copy of one
+  grant is recognised as already spent.
+- **A pause stops at a boundary both ends can check.** The sender's
+  `transfer_paused` names the bytes it *framed*; the receiver drains to that number and
+  answers `transfer_pause_ok` with the bytes it *wrote and flushed*. Equal numbers or the
+  transfer fails - and reaching the boundary is also the proof that no chunk was lost, so
+  every pause doubles as a flow-control audit. A pause asked for while the window is full
+  is the case where this matters most, and a byte that crosses a confirmed boundary ends
+  the transfer on both platforms.
+- **Resume is a re-proving, not a continuation.** The receiver re-reads its staged file
+  and hashes the prefix it claims to hold, re-checks that the file belongs to this
+  transfer id, size and digest, and only then answers with a fresh acceptance carrying
+  its own offset and window. The sender re-stats the source, recomputes the whole-file
+  digest and refuses to continue if either changed - a document edited while paused needs
+  a new transfer, and an offset past the declared size is refused rather than seeked to.
+  The prefix hash is not wasted work: the state it produces is the state the rest of the
+  file continues hashing onto.
+- **Publication is the commit point.** A verdict that has already gone out outranks a
+  cancel pressed after it, because the file has been renamed and reported; a cancel
+  before it removes the staged bytes and leaves nothing published. Nothing partial is
+  ever renamed, and a cancelled or failed transfer is never resumable.
+- A paused-then-interrupted transfer keeps its staged file only while it is provable,
+  in this process, for a deliberate resume after reconnect. There is no restart recovery:
+  the record is a `ParkedReceive`/`ParkedSend` held in memory, which is exactly the scope
+  M4 promises and no more.
 - **Publish-on-verify.** Bytes go to `<name>.part`; only a matching independently
   computed SHA-256 renames it. Refusals write nothing.
 - Android's receiver lives in `TransferReceiver.kt` (pure JVM, no Android imports, so
@@ -140,10 +193,13 @@ handshake, no separate trust path.
   plumbing stay in `UdbRuntime`/`SessionRuntime` where they can be tested against a
   fake. `UdbRuntime.sendFile` digests the content URI in one bounded pass, then drives
   the same lifecycle Windows → Android used, in reverse.
-- The Rust and Kotlin receivers enforce the same chunk rules. They differ only in that
-  both *applications* refuse a resumed transfer — Android at metadata validation,
-  Windows in the accept command, which declines before it reads a chunk — while the
-  Rust receive engine still honours `resume_from` because a pre-M1 test covers it.
+- The Rust and Kotlin engines enforce the same chunk and pause rules. They differ where
+  a platform's own machinery forces it: Rust routes control and data through one ordered
+  queue and so has one wake-up channel, while Android's reader hands frames to separate
+  bounded queues (`data`, offers, replies, credits, signals) and a transfer there polls
+  them in slices, so a pause request is seen within half a second and a dead sender is
+  still detected by its own bound. Both refuse a peer's offset that they cannot prove,
+  and neither honours `transfer_begin.resume_from` without a parked record behind it.
 
 ## Connectivity model
 
@@ -157,4 +213,5 @@ handshake, no separate trust path.
 See `docs/adr/`: length-prefixed binary framing over TLS; CA-per-device
 pinning; SQLite as the only persistence; protocol vectors as the cross-language
 oracle; SPAKE2+ dependency selection (5); pairing channel binding (6); consent
-inside the transcript (7); discovery is not identity (8).
+inside the transcript (7); discovery is not identity (8); transfer pause, resume and
+cancellation, with the receiver as the authority on its own offset (9).

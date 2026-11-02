@@ -67,14 +67,20 @@ and no byte is requested, before it says yes.
 3. Receiver shows the offer to its user. The name and size shown are the sender's
    claim, not a fact. On Android the offer is a card in the app; on Windows it is a
    card in the desktop window. Neither endpoint starts writing before its user answers.
-4. On the user's decision it answers `transfer_accept { stream_id, accepted, reason }`.
-   A refusal costs the sender zero data frames.
+4. On the user's decision it answers
+   `transfer_accept { stream_id, accepted, reason, window_chunks, resume_from, generation }`.
+   That one frame is the whole answer: it consents, names the window (below), states how
+   many bytes this side already holds, and opens the epoch that a pause will be spoken
+   in. A refusal costs the sender zero data frames, and no other frame may answer the
+   same transfer - a second, weaker acceptance would take the window and the epoch away
+   from the device that owns them.
 5. Sender → N `data` frames; the last has `final = 1`. The sender's own control
    frames and its chunks share one ordered queue, so `transfer_complete` can never
    overtake the last chunk on the wire.
 6. Receiver writes each accepted chunk into `<name>.part` and hashes the bytes as it
    goes. Interleaved `ping` frames are answered normally; `transfer_cancel` ends the
-   transfer and the staged file is deleted.
+   transfer and the staged file is deleted. Either side may pause it first (see Pause,
+   resume and cancellation).
 7. Sender → `transfer_complete { stream_id, file_sha256 }`.
 8. Receiver computes its own digest of what it actually wrote and compares it with
    both the declared digest and the completion digest, and compares the byte count
@@ -87,8 +93,79 @@ and no byte is requested, before it says yes.
     digest it receives back equals the one it computed. A failure leaves no file
     that could be mistaken for a complete one.
 
-`transfer_resume` and resume semantics are not offered by either receiver: Android and
-Windows both refuse `resume_from != 0`. Restart recovery is a later milestone.
+`transfer_begin.resume_from` is a claim this side must prove, never a number to obey:
+a receiver with no record of those bytes refuses it. What a resumed offset actually is,
+and what has to hold before a transfer continues from it, is the section below.
+Recovery across a process restart is not offered by either endpoint - that is M5.
+
+## Pause, resume and cancellation
+
+Three control types and one number carry all of this. Nothing here opens a second
+socket, changes the handshake, or relaxes a digest check.
+
+```json
+{ "stream_id": 7, "generation": 1 }                        // transfer_pause
+{ "stream_id": 7, "generation": 1, "offset": 4194304 }     // transfer_paused
+{ "stream_id": 7, "generation": 1, "offset": 4194304 }     // transfer_pause_ok
+{ "stream_id": 7, "generation": 1 }                        // transfer_resume
+{ "stream_id": 7, "reason": "…", "generation": 1 }         // transfer_cancel
+```
+
+**The epoch.** The receiver numbers its own pauses: the acceptance opens generation 1,
+and every resume it grants opens the next one. `transfer_pause`, `transfer_paused`,
+`transfer_pause_ok`, `transfer_credit` and `transfer_resume` all name the generation they
+belong to, so a message from a pause this transfer has already left behind changes
+nothing. A credit grant from an epoch that is gone authorizes no data, and a repeated
+copy of a grant this side already applied cannot buy room twice - grants issued under an
+epoch carry an id that marks them used.
+
+**Who may pause.** Only a peer that named a generation in its acceptance. A peer that
+predates this milestone names none, is treated as unable to pause, and the controls stay
+unavailable for that transfer rather than promising a handshake nobody answers.
+
+**A pause is a boundary, not a button.** Either side may ask. The sender answers with
+`transfer_paused` naming the number of bytes it has *framed onto the session*, and stops
+framing there - never between a chunk and the credit that authorized it. The receiver
+drains until the bytes it has *written to its own disk* equal that number, and only then
+answers `transfer_pause_ok` with that offset. The two numbers must be the same: if the
+sender's boundary and the receiver's proof disagree, the transfer fails rather than
+resuming from a guess. Bytes in a queue are not bytes on disk, so what a receiver confirms
+is what it flushed and can re-read. During the hold the session keeps answering `ping`
+frames, unrelated control traffic keeps flowing, and nothing accumulates: a pause that
+lasts minutes is a stopped transfer, not a slow one, and it is not a completion.
+
+**A resume is renegotiated, on proof.** The receiver is the authority on the offset
+because it is the only one that can prove its own bytes:
+
+1. it re-reads the staged file and hashes the first `offset` bytes, comparing that prefix
+   digest with the one recorded when the pause was agreed - a `.part` file is never
+   trusted because of its name;
+2. it confirms the staged file belongs to this transfer id, this size and this digest,
+   and that the offset is not past the declared size;
+3. it sends a fresh `transfer_accept` carrying its proven `resume_from`, a new window and
+   the next generation - this is the only thing that restarts the data;
+4. the sender re-proves its own source: it exists, its size is unchanged, and its full
+   SHA-256 still equals the digest announced at the start. A document edited while paused
+   is refused and a new transfer is required. It then seeks to the *receiver's* offset,
+   not its own, and continues the sequence from there.
+
+**Cancellation is a stop, not a failure.** A `transfer_cancel` naming the live stream id
+releases a producer waiting for credit, releases a consumer waiting for a chunk, closes
+the file handles on both sides, and removes the staged file. It arrives as an explicit
+message in both directions, so the peer never has to infer it from silence. Once a
+transfer has verified and published, a cancel cannot take it back - publication is the
+commit point, and a verdict that has already gone out outranks a button pressed after it.
+A completed or cancelled transfer is not resumable, and a transfer that failed an
+integrity check is not resumable either.
+
+**A session that dies is `interrupted`, never `paused`.** Nothing is published from
+partial bytes, source reads stop, blocked waits are released and handles close. The
+staged file is kept only when this device can still prove it - which means a pause was
+confirmed before the session went away - and it is deleted otherwise. Reconnecting is the
+Phase 1 path on the same pin; the resume that follows it is deliberate, on the user
+pressing resume, and is checked against the same proof as any other resume. There is no
+automatic reconnection of a transfer and no recovery after a process restart in this
+milestone.
 
 ## Flow control
 

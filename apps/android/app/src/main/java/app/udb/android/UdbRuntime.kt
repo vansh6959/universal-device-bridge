@@ -51,6 +51,39 @@ data class RuntimeSnapshot(
     val transferNote: String? = null,
     /** The file this device is sending right now, or the last one it tried. */
     val sending: SendingProgress? = null,
+    /** The file this device is taking right now, with the same controls as a send. */
+    val receiving: ReceivingProgress? = null,
+    /** Sends this run can still resume, by stream id: interrupted, not forgotten. */
+    val resumableSends: List<ParkedSendView> = emptyList(),
+)
+
+/**
+ * A file this device is receiving. Every number is measured here: `bytesReceived` is
+ * what has been written to this device's own storage, and `pausedOffset` is the offset
+ * the pause was confirmed at - not a figure a sender asserted.
+ */
+data class ReceivingProgress(
+    val deviceId: String,
+    val streamId: Long,
+    val name: String,
+    val size: Long,
+    val bytesReceived: Long,
+    val stage: String,
+    val sha256: String,
+    val error: String? = null,
+) {
+    val percent: Int
+        get() = if (size <= 0L) (if (stage == "done") 100 else 0)
+        else ((bytesReceived * 100) / size).toInt().coerceAtMost(100)
+}
+
+/** A send this device can resume inside this run, offered to the screen by name. */
+data class ParkedSendView(
+    val streamId: Long,
+    val deviceId: String,
+    val name: String,
+    val size: Long,
+    val offset: Long,
 )
 
 /**
@@ -91,6 +124,11 @@ data class SendingProgress(
     val etaSeconds: Long?,
     val sha256: String,
     val error: String?,
+    /** Which send this is, so a control can be addressed at it and not at "the last
+     * one the screen saw". */
+    val streamId: Long = 0L,
+    /** The epoch the receiving device opened. Zero means it cannot pause. */
+    val epoch: Long = 0L,
 ) {
     val percent: Int
         get() = if (size <= 0L) (if (stage == "verified") 100 else 0)
@@ -144,6 +182,27 @@ class UdbRuntime(private val context: Context) {
     /** The stream the current send is using, so Cancel can name it. */
     @Volatile
     private var sendingStreamId: Long? = null
+
+    @Volatile
+    private var receiving: ReceivingProgress? = null
+
+    /** A send this run can still resume: the document, and what had been framed. */
+    private data class ParkedSend(
+        val deviceId: String,
+        val uri: android.net.Uri,
+        val name: String,
+        val size: Long,
+        val sha256: String,
+        val chunkSize: Int,
+        val offset: Long,
+    )
+
+    /** Sends interrupted in this run, kept so a resume stays a deliberate act rather
+     * than something that happens behind the user's back. */
+    private val parkedSends = java.util.concurrent.ConcurrentHashMap<Long, ParkedSend>()
+
+    /** Staged files this device proved before a session died, by stream id. */
+    private val parkedReceives = java.util.concurrent.ConcurrentHashMap<Long, ParkedStaged>()
 
     /** Seeded from the clock so a stream id from a previous run is never reused. */
     private val streamSeq = java.util.concurrent.atomic.AtomicLong(
@@ -681,9 +740,17 @@ class UdbRuntime(private val context: Context) {
             return
         }
 
-        // The acceptance goes out first, so the sender may start streaming; only
-        // then does the receiver create a staged file.
-        connection.sendTransferFrame(receiver.acceptEnvelope(offer, true, null))
+        // The user's yes is recorded here, but the acceptance that goes onto the
+        // session is the receiver's own single answer: it names this device's window
+        // and the epoch it opens, so nothing else may answer first with a weaker one.
+        transferOwner[offer.streamId] = connection
+        connection.postWish(offer.streamId, SessionConnection.WISH_RUNNING)
+        val resumeOf = parkedReceives[offer.streamId]
+        if (offer.resumeFrom == 0L) {
+            // The sender chose to start over: whatever this device had staged for a
+            // paused run of this id is no longer part of any transfer.
+            parkedReceives.remove(offer.streamId)?.let { it.partFile.delete() }
+        }
         val startedAt = System.currentTimeMillis()
         val outcome = receiver.receiveChunks(
             offer,
@@ -695,10 +762,35 @@ class UdbRuntime(private val context: Context) {
             // The receiver reports its own verdict on the session; this side only
             // records it for the screen.
             out = { connection.sendTransferFrame(it) },
+            parked = if (offer.resumeFrom != 0L) resumeOf else null,
+            wish = { connection.wishFor(offer.streamId) },
+            setWish = { value -> connection.postWish(offer.streamId, value) },
+            awaitControl = { wait -> awaitControl(connection, offer.streamId, wait) },
+            sessionGone = { !connection.socketOpen },
+            onStage = { stage, proved ->
+                receiving = ReceivingProgress(
+                    deviceId = connection.deviceId,
+                    streamId = offer.streamId,
+                    name = sanitizeTransferName(offer.name),
+                    size = offer.size,
+                    bytesReceived = proved,
+                    stage = stage,
+                    sha256 = offer.fileSha256,
+                )
+                publish()
+            },
         )
+        transferOwner.remove(offer.streamId)
+        connection.clearWish(offer.streamId)
         val tookMs = System.currentTimeMillis() - startedAt
         when (outcome) {
             is TransferOutcome.Verified -> {
+                parkedReceives.remove(offer.streamId)
+                receiving = ReceivingProgress(
+                    deviceId = connection.deviceId, streamId = offer.streamId,
+                    name = outcome.name, size = outcome.bytes, bytesReceived = outcome.bytes,
+                    stage = "done", sha256 = outcome.sha256,
+                )
                 receivedFiles.add(
                     0,
                     ReceivedFile(outcome.name, outcome.bytes, outcome.sha256, outcome.file.absolutePath),
@@ -712,16 +804,60 @@ class UdbRuntime(private val context: Context) {
                 )
             }
 
-            is TransferOutcome.Failed -> {
-                transferNote = "Transfer failed: ${outcome.reason}"
+            is TransferOutcome.Interrupted -> {
+                // The session died with a confirmed pause behind it. The staged file
+                // stays, with the proof, and the screen says interrupted rather than
+                // pretending the transfer is merely waiting.
+                parkedReceives[offer.streamId] = outcome.parked
+                receiving = ReceivingProgress(
+                    deviceId = connection.deviceId, streamId = offer.streamId,
+                    name = outcome.name, size = offer.size, bytesReceived = outcome.written,
+                    stage = "interrupted",
+                    sha256 = offer.fileSha256,
+                    error = "the session ended; the other device can resume this transfer",
+                )
+                transferNote =
+                    "Receiving ${outcome.name} was interrupted at ${outcome.written} bytes."
                 SessionLog.line(
                     "udb-transfer ts=${System.currentTimeMillis()} sid=${connection.sessionId} " +
-                        "stream=${offer.streamId} ev=failed name=${outcome.name} reason=${outcome.reason} ms=$tookMs",
+                        "stream=${offer.streamId} ev=interrupted offset=${outcome.written} " +
+                        "epoch=${outcome.parked.generation}",
+                )
+            }
+
+            is TransferOutcome.Failed -> {
+                parkedReceives.remove(offer.streamId)
+                val endState = endStateOf(outcome.reason)
+                receiving = ReceivingProgress(
+                    deviceId = connection.deviceId, streamId = offer.streamId,
+                    name = outcome.name, size = offer.size, bytesReceived = 0L,
+                    stage = endState, sha256 = outcome.sha256,
+                    error = outcome.reason,
+                )
+                transferNote = if (endState == "cancelled") {
+                    "Transfer cancelled: ${outcome.reason}"
+                } else {
+                    "Transfer failed: ${outcome.reason}"
+                }
+                SessionLog.line(
+                    "udb-transfer ts=${System.currentTimeMillis()} sid=${connection.sessionId} " +
+                        "stream=${offer.streamId} ev=$endState name=${outcome.name} " +
+                        "reason=${outcome.reason} ms=$tookMs",
                 )
             }
         }
         publish()
     }
+
+
+    /**
+     * What an ended transfer is *called*. A reason that names a cancellation is a
+     * cancellation, not a fault: the person who pressed Cancel should read the same word
+     * on both devices, and a cancelled transfer has nothing to investigate. The Rust
+     * engine sorts its own outcomes the same way.
+     */
+    private fun endStateOf(reason: String): String =
+        if (reason.contains("cancel")) "cancelled" else "failed"
 
     /** Where verified files live: app-private storage, no permission required. */
     private fun receivedDirectory(): File =
@@ -775,13 +911,23 @@ class UdbRuntime(private val context: Context) {
 
     /** Stop the send in progress. The receiver is told, so it stops waiting. */
     fun cancelSend() {
-        sendingStreamId?.let { cancels.add(it) }
+        sendingStreamId?.let { cancelTransfer(it) }
     }
 
-    private fun runSend(connection: SessionConnection, deviceId: String, uri: android.net.Uri) {
+    private fun runSend(
+        connection: SessionConnection,
+        deviceId: String,
+        uri: android.net.Uri,
+        resumeStreamId: Long = 0L,
+        resumeFrom: Long = 0L,
+    ) {
         val resolver = appContext.contentResolver
-        val streamId = streamSeq.incrementAndGet()
+        // A resume keeps the id the other device already knows this file by; a fresh
+        // send takes the next one.
+        val streamId = if (resumeStreamId != 0L) resumeStreamId else streamSeq.incrementAndGet()
         sendingStreamId = streamId
+        transferOwner[streamId] = connection
+        connection.postWish(streamId, SessionConnection.WISH_RUNNING)
         val displayName =
             queryName(uri) ?: (uri.lastPathSegment?.substringAfterLast('/') ?: "document.bin")
         val safeName = sanitizeTransferName(displayName)
@@ -833,6 +979,10 @@ class UdbRuntime(private val context: Context) {
         val startedAt = System.currentTimeMillis()
         var lastPublishedAt = 0L
         var firstByteAt = 0L
+        // The epoch the receiving device opened, so a credit grant can be checked
+        // against it. Written when the acceptance arrives, read by the credit wait.
+        var epoch = 0L
+        var stage = "awaiting accept"
         // (wall ms, bytes) samples kept only long enough to measure a rolling rate.
         val pace = ArrayDeque<Pair<Long, Long>>()
         val outcome = TransferSender.send(
@@ -849,10 +999,38 @@ class UdbRuntime(private val context: Context) {
             dataOut = { connection.sendTransferChunk(it) },
             awaitAccept = { wait -> awaitAnswer(connection, streamId, Protocol.TYPE_TRANSFER_ACCEPT, wait) },
             awaitResult = { wait -> awaitAnswer(connection, streamId, Protocol.TYPE_TRANSFER_RESULT, wait) },
-            awaitCredit = { wait -> waitForCredit(connection, streamId, wait) },
+            awaitCredit = { wait -> waitForCredit(connection, streamId, wait) { epoch } },
             cancelled = {
                 cancels.remove(streamId) || connection.state != DeviceState.CONNECTED
             },
+            wish = { connection.wishFor(streamId) },
+            setWish = { value -> connection.postWish(streamId, value) },
+            awaitControl = { wait -> awaitControl(connection, streamId, wait) },
+            resumeFrom = resumeFrom,
+            onStage = { shown, proved ->
+                stage = shown
+                if (shown == "transferring" || shown == "resuming") {
+                    if (firstByteAt == 0L) firstByteAt = System.currentTimeMillis()
+                }
+                // A stage is only useful to the screen if it is published. The bytes do
+                // not move while a transfer is parked, so without this the card keeps
+                // showing the last thing a byte caused - "streaming" with a rate - and
+                // the Resume button stays disabled on a transfer that is already paused.
+                val shownName = if (shown == "transferring") "streaming" else shown
+                val stopped = shown == "paused" || shown == "pausing"
+                val current = sending
+                if (current != null && current.streamId == streamId) {
+                    sending = current.copy(
+                        bytesSent = proved,
+                        stage = shownName,
+                        rateKiBps = if (stopped) 0L else current.rateKiBps,
+                        etaSeconds = if (stopped) null else current.etaSeconds,
+                        epoch = epoch,
+                    )
+                    publish()
+                }
+            },
+            onEpoch = { opened -> epoch = opened },
             progress = { done ->
                 val now = System.currentTimeMillis()
                 if (firstByteAt == 0L && done > 0L) firstByteAt = now
@@ -863,7 +1041,8 @@ class UdbRuntime(private val context: Context) {
                     // Rolling rate over the last couple of seconds, average over the
                     // transfer itself, and an estimate only once both exist to
                     // support one. Time spent waiting for the other side to accept is
-                    // deliberately left out of all three.
+                    // deliberately left out of all three, and a paused transfer has no
+                    // rate at all: no byte moved.
                     val span = now - pace.first().first
                     val windowBytes = done - pace.first().second
                     val rolling = if (span > 100L) windowBytes * 1000 / 1024 / span else 0L
@@ -879,18 +1058,22 @@ class UdbRuntime(private val context: Context) {
                         name = safeName,
                         size = read.bytes,
                         bytesSent = done,
-                        stage = "streaming",
-                        rateKiBps = rolling,
+                        stage = if (stage == "transferring") "streaming" else stage,
+                        rateKiBps = if (stage == "paused" || stage == "pausing") 0L else rolling,
                         avgKiBps = avg,
-                        etaSeconds = eta,
+                        etaSeconds = if (stage == "paused" || stage == "pausing") null else eta,
                         sha256 = read.sha256,
                         error = null,
+                        streamId = streamId,
+                        epoch = epoch,
                     )
                     publish()
                 }
             },
         )
         sendingStreamId = null
+        transferOwner.remove(streamId)
+        connection.clearWish(streamId)
         val ms = System.currentTimeMillis() - startedAt
         when (outcome) {
             is SendOutcome.Verified -> {
@@ -906,6 +1089,8 @@ class UdbRuntime(private val context: Context) {
                     etaSeconds = null,
                     sha256 = outcome.sha256,
                     error = null,
+                    streamId = streamId,
+                    epoch = epoch,
                 )
                 transferNote =
                     "Sent $safeName: ${outcome.bytes} bytes verified by the other device in $ms ms."
@@ -928,6 +1113,8 @@ class UdbRuntime(private val context: Context) {
                     etaSeconds = null,
                     sha256 = read.sha256,
                     error = outcome.reason,
+                    streamId = streamId,
+                    epoch = epoch,
                 )
                 transferNote = "The other device declined $safeName: ${outcome.reason}"
                 SessionLog.line(
@@ -937,22 +1124,51 @@ class UdbRuntime(private val context: Context) {
             }
 
             is SendOutcome.Failed -> {
+                // A send the session cut short is the one failure worth keeping: the
+                // bytes already over there are provable, and a resume is a choice the
+                // user can make in this run. A cancel or a digest refusal keeps nothing,
+                // because there is nothing left to resume from.
+                val sessionDied = !connection.socketOpen
+                if (sessionDied && outcome.bytesSent > 0L && !outcome.reason.contains("cancel")) {
+                    parkedSends[streamId] = ParkedSend(
+                        deviceId = deviceId,
+                        uri = uri,
+                        name = safeName,
+                        size = read.bytes,
+                        sha256 = read.sha256,
+                        chunkSize = DEFAULT_SEND_CHUNK,
+                        offset = outcome.bytesSent,
+                    )
+                }
                 sending = SendingProgress(
                     deviceId = deviceId,
                     name = safeName,
                     size = read.bytes,
                     bytesSent = outcome.bytesSent,
-                    stage = "failed",
+                    stage = when {
+                        sessionDied && outcome.bytesSent > 0L -> "interrupted"
+                        else -> endStateOf(outcome.reason)
+                    },
                     rateKiBps = 0L,
                     avgKiBps = 0L,
                     etaSeconds = null,
                     sha256 = read.sha256,
                     error = outcome.reason,
+                    streamId = streamId,
+                    epoch = epoch,
                 )
-                transferNote = "Send failed: ${outcome.reason}"
+                transferNote = if (sessionDied && parkedSends.containsKey(streamId)) {
+                    "$safeName stopped after ${outcome.bytesSent} bytes; it can be resumed once " +
+                        "the session is back."
+                } else if (endStateOf(outcome.reason) == "cancelled") {
+                    "Send cancelled: ${outcome.reason}"
+                } else {
+                    "Send failed: ${outcome.reason}"
+                }
                 SessionLog.line(
                     "udb-transfer ts=${System.currentTimeMillis()} sid=${connection.sessionId} " +
-                        "stream=$streamId ev=send_failed bytes=${outcome.bytesSent} reason=${outcome.reason}",
+                        "stream=$streamId ev=${endStateOf(outcome.reason)}_send " +
+                        "bytes=${outcome.bytesSent} reason=${outcome.reason}",
                 )
             }
         }
@@ -991,17 +1207,155 @@ class UdbRuntime(private val context: Context) {
         connection: SessionConnection,
         streamId: Long,
         waitMillis: Long,
+        currentEpoch: () -> Long,
     ): Long {
         val deadline = System.currentTimeMillis() + waitMillis
         while (true) {
             if (cancels.contains(streamId) || connection.state != DeviceState.CONNECTED) return -1L
+            // A wish to pause must release this wait immediately: the sender acts on it
+            // at the boundary it is already parked at, and a credit that never comes is
+            // exactly the case where pausing matters.
+            when (connection.wishFor(streamId)) {
+                SessionConnection.WISH_CANCELLED -> return -1L
+                SessionConnection.WISH_PAUSED -> return 0L
+            }
             val left = deadline - System.currentTimeMillis()
             if (left <= 0L) return 0L
             val grant = connection.takeTransferCredit(minOf(left, 500L))
             if (grant != null) {
                 val chunks = TransferSender.parseCredit(grant, streamId)
-                if (chunks > 0L) return chunks
+                val epoch = TransferSender.creditGeneration(grant)
+                // A grant from an epoch this side has left authorizes nothing, so a
+                // pause followed by a resume cannot be undone by a credit that was in
+                // the air before it. A peer that names no epoch predates all of this.
+                if (chunks > 0L && (epoch == null || epoch == currentEpoch())) return chunks
             }
+        }
+    }
+
+    /**
+     * One thing from the session's control inbox, turned into the event a transfer
+     * reacts to. A frame naming another stream is not this conversation's business and
+     * comes back as null; a wish is level-triggered and read separately, so a wish
+     * signal is simply consumed here.
+     */
+    private fun awaitControl(
+        connection: SessionConnection,
+        streamId: Long,
+        waitMillis: Long,
+    ): ControlEvent? {
+        val deadline = System.currentTimeMillis() + waitMillis
+        while (true) {
+            val left = (deadline - System.currentTimeMillis()).coerceAtLeast(0L)
+            // A zero budget is not "ask nothing": it is "whatever is already here",
+            // which is how a pause marker that arrived between two chunks is seen.
+            // Returning before looking made a parked sender look like a dead one.
+            val signal = if (left == 0L) connection.pollTransferSignal()
+            else connection.takeTransferSignal(minOf(left, 200L))
+            if (signal is SessionConnection.TransferSignal.Frame) {
+                controlEventOf(signal.envelope, streamId)?.let { return it }
+            }
+            // A cancel the reader already recorded, or a session that died, releases a
+            // transfer parked in any wait.
+            if (connection.isTransferCancelled(streamId)) {
+                return ControlEvent.Cancelled("cancelled by the other device")
+            }
+            if (!connection.socketOpen) {
+                return ControlEvent.Cancelled("the session ended")
+            }
+            // A sender also hears the receiver's resume answer on the reply queue,
+            // which is where the reader puts every acceptance.
+            val reply = connection.takeTransferReply(0L)
+            if (reply != null && connection.streamIdOf(reply) == streamId) {
+                if (reply.normalizedType() == Protocol.TYPE_TRANSFER_ACCEPT) {
+                    TransferSender.parseAccept(reply)?.let { return ControlEvent.ResumeGranted(it) }
+                }
+                if (reply.normalizedType() == Protocol.TYPE_TRANSFER_RESULT) {
+                    TransferSender.parseResult(reply)?.let { return ControlEvent.Cancelled(it.message) }
+                }
+            }
+            if (left == 0L) return null
+        }
+    }
+
+    private fun controlEventOf(env: Protocol.Envelope, streamId: Long): ControlEvent? {
+        val seen = connectionStream(env) ?: return null
+        if (seen != streamId) return null
+        val generation = env.generationOf()
+        return when (env.normalizedType()) {
+            Protocol.TYPE_TRANSFER_PAUSE -> ControlEvent.PauseRequested(generation ?: 0L)
+            Protocol.TYPE_TRANSFER_PAUSED -> ControlEvent.Paused(env.offsetOf(), generation ?: 0L)
+            Protocol.TYPE_TRANSFER_PAUSE_OK ->
+                ControlEvent.PauseConfirmed(env.offsetOf(), generation ?: 0L)
+            Protocol.TYPE_TRANSFER_RESUME -> ControlEvent.ResumeRequested(generation ?: 0L)
+            Protocol.TYPE_TRANSFER_ACCEPT ->
+                TransferSender.parseAccept(env)?.let { ControlEvent.ResumeGranted(it) }
+            Protocol.TYPE_TRANSFER_CANCEL -> ControlEvent.Cancelled(env.reasonOf())
+            else -> null
+        }
+    }
+
+    private fun connectionStream(env: Protocol.Envelope): Long? =
+        ((env.payload as? Protocol.JsonValue.Obj)?.members?.get("stream_id")
+            as? Protocol.JsonValue.Num)?.literal?.toLongOrNull()
+
+    private fun Protocol.Envelope.generationOf(): Long? =
+        ((payload as? Protocol.JsonValue.Obj)?.members?.get("generation")
+            as? Protocol.JsonValue.Num)?.literal?.toLongOrNull()
+
+    private fun Protocol.Envelope.offsetOf(): Long =
+        ((payload as? Protocol.JsonValue.Obj)?.members?.get("offset")
+            as? Protocol.JsonValue.Num)?.literal?.toLongOrNull() ?: 0L
+
+    private fun Protocol.Envelope.reasonOf(): String =
+        ((payload as? Protocol.JsonValue.Obj)?.members?.get("reason")
+            as? Protocol.JsonValue.Str)?.value ?: "cancelled by the other device"
+
+    // ---------- pausing, resuming and cancelling ----------
+
+    /**
+     * Ask a running transfer - in either direction - to pause, resume or cancel. This
+     * sets a wish, it does not declare a state: the screen keeps showing whatever the
+     * protocol actually reached, which for a pause means an offset the other device
+     * confirmed.
+     */
+    fun pauseTransfer(streamId: Long) = wishTransfer(streamId, SessionConnection.WISH_PAUSED)
+
+    fun resumeTransfer(streamId: Long) = wishTransfer(streamId, SessionConnection.WISH_RUNNING)
+
+    fun cancelTransfer(streamId: Long) = wishTransfer(streamId, SessionConnection.WISH_CANCELLED)
+
+    private fun wishTransfer(streamId: Long, value: String) {
+        val connection = transferOwner[streamId] ?: return
+        connection.postWish(streamId, value)
+        SessionLog.line(
+            "udb-transfer ts=${System.currentTimeMillis()} stream=$streamId ev=wish wish=$value",
+        )
+    }
+
+    /** The session each live transfer belongs to, so a control can find it by id. */
+    private val transferOwner = java.util.concurrent.ConcurrentHashMap<Long, SessionConnection>()
+
+    /**
+     * Resume a send the session cut short, in this run. The offset this device had
+     * reached is only a claim: the receiver answers with the offset it can prove, and
+     * the document is hashed again before another byte of it goes out.
+     */
+    fun resumeSend(streamId: Long) {
+        val parked = parkedSends[streamId] ?: run {
+            transferNote = "There is no interrupted send here to resume."
+            publish()
+            return
+        }
+        io.submit {
+            val connection = liveSession(parked.deviceId) ?: reopen(parked.deviceId)
+            if (connection == null) {
+                transferNote = "No session could be opened to that device; nothing was sent."
+                publish()
+                return@submit
+            }
+            parkedSends.remove(streamId)
+            runSend(connection, parked.deviceId, parked.uri, streamId, parked.offset)
         }
     }
 
@@ -1128,6 +1482,16 @@ class UdbRuntime(private val context: Context) {
             received = receivedFiles.toList(),
             transferNote = transferNote,
             sending = sending,
+            receiving = receiving,
+            resumableSends = parkedSends.entries.map { (streamId, parked) ->
+                ParkedSendView(
+                    streamId = streamId,
+                    deviceId = parked.deviceId,
+                    name = parked.name,
+                    size = parked.size,
+                    offset = parked.offset,
+                )
+            }.sortedBy { it.name },
         )
     }
 

@@ -9,7 +9,13 @@
 //!
 //! ```text
 //! cargo run -p udb-net --example bench_transfer -- --size 33554432 --chunk 65536 --runs 3
+//! cargo run -p udb-net --example bench_transfer -- --size 33554432 --hold-ms 10000
 //! ```
+//!
+//! `--hold-ms` pauses the transfer once the sender has framed `--pause-at-bytes`
+//! (8 MiB by default), keeps it parked for that long, then resumes it: the run then
+//! reports what the pause itself cost, in process CPU and resident memory, alongside
+//! the throughput of the bytes that actually moved.
 
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -23,7 +29,7 @@ use udb_net::{
     Result, Session, TransferIo, TransferProgress, TransferRequest, TransferStage, TlsIdentity,
     DEFAULT_IDLE_TIMEOUT,
 };
-use udb_proto::messages::{TransferAcceptPayload, TransferBeginPayload};
+use udb_proto::messages::TransferBeginPayload;
 use udb_proto::MessageType;
 
 /// A process snapshot, taken before and after each run.
@@ -219,6 +225,134 @@ fn envelope(kind: MessageType, payload: serde_json::Value) -> udb_proto::Envelop
     }
 }
 
+/// What a pause hold measured, as opposed to what the transfer as a whole cost.
+struct Hold {
+    asked: bool,
+    paused_after_ms: u128,
+    /// How long the transfer actually stayed parked, measured inside the hold.
+    held_ms: u128,
+    offset_at_pause: u64,
+    epoch_at_pause: u64,
+    cpu_ms: u128,
+    ws_delta_kb: i64,
+    ticks_during_hold: u64,
+    offset_after_hold: u64,
+    resumed_at_offset: u64,
+    epoch_after_resume: u64,
+}
+
+/// Press pause once the sender has framed `pause_at` bytes, hold it for `hold_ms`,
+/// then resume and watch where the transfer picks up.
+///
+/// The numbers this returns are the ones the milestone is accountable for: a paused
+/// transfer must move no bytes, hash no chunks, and above all must not poll. Process
+/// CPU across the hold window is the direct measurement of that, and the progress
+/// ticks counted inside the window are the proof that nothing was sent.
+async fn watch_pause(
+    control: udb_net::TransferControl,
+    ticks: Arc<std::sync::atomic::AtomicU64>,
+    pause_at: u64,
+    hold_ms: u64,
+    started: Instant,
+) -> Hold {
+    use std::sync::atomic::Ordering;
+    use udb_net::TransferStage;
+    let guard = |s: TransferStage| {
+        matches!(s, TransferStage::Done | TransferStage::Failed | TransferStage::Cancelled | TransferStage::Interrupted)
+    };
+    // Wait for a transfer worth pausing.
+    loop {
+        let st = control.status();
+        if st.peer_controls && st.stage == TransferStage::Streaming && st.offset >= pause_at {
+            break;
+        }
+        if guard(st.stage) || st.stage == TransferStage::AwaitingResult {
+            return Hold { asked: false, ..empty_hold() };
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    control.pause();
+    let wait = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let st = control.status();
+        if st.stage == TransferStage::Paused {
+            break;
+        }
+        if guard(st.stage) || tokio::time::Instant::now() > wait {
+            return Hold {
+                asked: true,
+                paused_after_ms: started.elapsed().as_millis(),
+                offset_at_pause: st.offset,
+                epoch_at_pause: st.generation,
+                ..empty_hold()
+            };
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let before = now();
+    let ticks_at_pause = ticks.load(Ordering::Relaxed);
+    let offset_at_pause = control.status().offset;
+    let epoch_at_pause = control.status().generation;
+    let paused_after_ms = started.elapsed().as_millis();
+    let held_from = Instant::now();
+    tokio::time::sleep(Duration::from_millis(hold_ms)).await;
+    let held_ms = held_from.elapsed().as_millis();
+    let after = now();
+    let ticks_during_hold = ticks.load(Ordering::Relaxed) - ticks_at_pause;
+    let offset_after_hold = control.status().offset;
+    control.resume();
+    let wait = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let st = control.status();
+        if st.stage == TransferStage::Streaming || guard(st.stage) {
+            return Hold {
+                asked: true,
+                paused_after_ms,
+                held_ms,
+                offset_at_pause,
+                epoch_at_pause,
+                cpu_ms: after.cpu_ms.saturating_sub(before.cpu_ms),
+                ws_delta_kb: (after.working_set as i64 - before.working_set as i64) / 1024,
+                ticks_during_hold,
+                offset_after_hold,
+                resumed_at_offset: st.offset,
+                epoch_after_resume: st.generation,
+            };
+        }
+        if tokio::time::Instant::now() > wait {
+            return Hold {
+                asked: true,
+                paused_after_ms,
+                held_ms,
+                offset_at_pause,
+                epoch_at_pause,
+                cpu_ms: after.cpu_ms.saturating_sub(before.cpu_ms),
+                ws_delta_kb: (after.working_set as i64 - before.working_set as i64) / 1024,
+                ticks_during_hold,
+                offset_after_hold,
+                ..empty_hold()
+            };
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn empty_hold() -> Hold {
+    Hold {
+        asked: false,
+        paused_after_ms: 0,
+        held_ms: 0,
+        offset_at_pause: 0,
+        epoch_at_pause: 0,
+        cpu_ms: 0,
+        ws_delta_kb: 0,
+        ticks_during_hold: 0,
+        offset_after_hold: 0,
+        resumed_at_offset: 0,
+        epoch_after_resume: 0,
+    }
+}
+
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -235,6 +369,10 @@ async fn main() {
     let runs = get("--runs", 3);
     let stall_ms = get("--stall-ms", 0);
     let stall_every = get("--stall-every", 8).max(1);
+    // A non-zero hold presses pause in the middle of the run, so the run also
+    // measures what a pause costs: CPU, memory, and whether anything moves at all.
+    let hold_ms = get("--hold-ms", 0);
+    let pause_at = get("--pause-at-bytes", 8_388_608);
 
     let dir = std::env::var("UDB_BENCH_DIR")
         .map(PathBuf::from)
@@ -250,7 +388,8 @@ async fn main() {
     }
     let source_digest = sha256_of(&src);
     eprintln!(
-        "meta size={size} chunk={chunk} runs={runs} stall_ms={stall_ms} stall_every={stall_every} source_sha={source_digest}"
+        "meta size={size} chunk={chunk} runs={runs} stall_ms={stall_ms} stall_every={stall_every} \
+         hold_ms={hold_ms} pause_at_bytes={pause_at} source_sha={source_digest}"
     );
 
     for index in 1..=runs {
@@ -262,11 +401,21 @@ async fn main() {
         let started = Instant::now();
         let phases: Arc<Mutex<(Option<Instant>, Option<Instant>)>> = Arc::new(Mutex::new((None, None)));
 
-        let req = TransferRequest::new(1, &src, chunk);
+        let mut req = TransferRequest::new(1, &src, chunk);
+        let control = udb_net::TransferControl::new();
+        let ticks = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        if hold_ms > 0 {
+            req.control = Some(control.clone());
+        }
+        let monitor = (hold_ms > 0).then(|| {
+            tokio::spawn(watch_pause(control, ticks.clone(), pause_at, hold_ms, started))
+        });
         let send_phases = phases.clone();
         let send_task = tokio::spawn(async move {
+            use std::sync::atomic::Ordering;
             let mut sender = sender;
             let mut progress = move |p: &TransferProgress| {
+                ticks.fetch_add(1, Ordering::Relaxed);
                 let mut guard = send_phases.lock().unwrap();
                 match p.stage {
                     TransferStage::AwaitingAccept => guard.0 = guard.0.or(Some(Instant::now())),
@@ -278,8 +427,12 @@ async fn main() {
             (report, sender)
         });
 
-        // Receive the way the application does: read the announcement, decide,
-        // then hand the stream to the engine.
+        // Receive the way the application does: read the announcement, then hand the
+        // stream to the engine. The engine's answer is the accept - the human consent
+        // step is what is skipped here, not the protocol step - so this side sends no
+        // accept of its own. A second, different accept would be a second authority
+        // over the credit window and the epoch, which is exactly what the transfer
+        // control rules make the receiver's single answer responsible for.
         let begin = loop {
             match receiver.recv_inbound().await.unwrap() {
                 Inbound::Control(env) if env.kind == MessageType::TransferBegin => {
@@ -291,19 +444,6 @@ async fn main() {
                 Inbound::Data(_) => panic!("a chunk arrived before the announcement"),
             }
         };
-        receiver
-            .send_env(&envelope(
-                MessageType::TransferAccept,
-                serde_json::to_value(TransferAcceptPayload {
-                    stream_id: begin.stream_id,
-                    accepted: true,
-                    reason: None,
-                    window_chunks: udb_net::TRANSFER_WINDOW_CHUNKS as u64,
-                })
-                .unwrap(),
-            ))
-            .await
-            .unwrap();
 
         let mut first_byte_ms: Option<u128> = None;
         let mut since_stall = 0u64;
@@ -333,6 +473,11 @@ async fn main() {
         .expect("the receive must succeed");
 
         let (report, sender) = send_task.await.unwrap();
+        let hold = match monitor {
+            Some(m) => m.await.unwrap(),
+            None => empty_hold(),
+        };
+
         let report = report.expect("the send must succeed");
         assert!(report.verified, "the peer reported a mismatch");
         let finished = Instant::now();
@@ -355,33 +500,61 @@ async fn main() {
             }
         };
         let stream_rate = bytes_per_s(stream_ms.max(1));
+        let Hold {
+            asked,
+            paused_after_ms,
+            held_ms,
+            offset_at_pause,
+            epoch_at_pause,
+            cpu_ms: hold_cpu_ms,
+            ws_delta_kb: hold_ws_delta_kb,
+            ticks_during_hold,
+            offset_after_hold,
+            resumed_at_offset,
+            epoch_after_resume,
+        } = hold;
+        // With a pause pressed inside the run, the stream span includes the hold, so
+        // the rate that compares with an uninterrupted run is the one with the hold
+        // subtracted. Both are printed: a hold is a stop, not a slowdown.
+        let rate_moving = bytes_per_s(stream_ms.saturating_sub(held_ms).max(1)) / 1e6;
+        let peak_mb =
+            after.peak_working_set.max(before.peak_working_set) as f64 / (1024.0 * 1024.0);
+        let ttfb = first_byte_ms.unwrap_or(0);
+        let matched = disk_digest == source_digest && received.sha256 == source_digest;
 
         println!(
             "run{index} size={size} chunk={chunk} hash_ms={hash_ms} ttfb_ms={ttfb} \
              stream_ms={stream_ms} verify_ms={verify_ms} total_ms={total_ms} \
-             mb_per_s={:.2} mib_per_s={:.2} send_wait_ms={} send_gap_ms={} \
-             recv_wait_ms={} recv_gap_ms={} cpu_ms={} ws_delta_kb={} peak_ws_mb={:.1} \
-             stall_rounds={} matched={}",
+             mb_per_s={:.2} mib_per_s={:.2} mb_per_s_moving={rate_moving:.2} \
+             send_wait_ms={send_wait} send_gap_ms={send_gap} \
+             recv_wait_ms={recv_wait} recv_gap_ms={recv_gap} cpu_ms={cpu_delta} \
+             ws_delta_kb={ws_delta} peak_ws_mb={peak_mb:.1} stall_rounds={stall_rounds} \
+             pause_asked={asked} paused_after_ms={paused_after_ms} \
+             offset_at_pause={offset_at_pause} epoch_at_pause={epoch_at_pause} \
+             held_ms={held_ms} hold_cpu_ms={hold_cpu_ms} \
+             hold_ws_delta_kb={hold_ws_delta_kb} ticks_during_hold={ticks_during_hold} \
+             offset_after_hold={offset_after_hold} resumed_at_offset={resumed_at_offset} \
+             epoch_after_resume={epoch_after_resume} matched={matched}",
             stream_rate / 1e6,
             stream_rate / (1024.0 * 1024.0),
-            sender.wait.as_millis(),
-            sender.max_gap.as_millis(),
-            receiver.wait.as_millis(),
-            receiver.max_gap.as_millis(),
-            after.cpu_ms.saturating_sub(before.cpu_ms),
-            (after.working_set as i64 - before.working_set as i64) / 1024,
-            after.peak_working_set.max(before.peak_working_set) as f64 / (1024.0 * 1024.0),
-            stall_rounds,
-            disk_digest == source_digest && received.sha256 == source_digest,
             index = index,
             size = size,
             chunk = chunk,
             hash_ms = hash_ms,
-            ttfb = first_byte_ms.unwrap_or(0),
             stream_ms = stream_ms,
             verify_ms = verify_ms,
             total_ms = total_ms,
+            send_wait = sender.wait.as_millis(),
+            send_gap = sender.max_gap.as_millis(),
+            recv_wait = receiver.wait.as_millis(),
+            recv_gap = receiver.max_gap.as_millis(),
+            cpu_delta = after.cpu_ms.saturating_sub(before.cpu_ms),
+            ws_delta = (after.working_set as i64 - before.working_set as i64) / 1024,
         );
-        std::fs::remove_dir_all(&dest_dir).ok();
+        // A handle still open on either side would make this fail on Windows, so the
+        // clean-up is also the leak check: every path this run touched must be free.
+        std::fs::remove_dir_all(&dest_dir)
+            .unwrap_or_else(|e| panic!("run{index} left {} locked: {e}", dest_dir.display()));
+        assert!(!dest_dir.exists(), "run{index} did not clean up its destination");
     }
 }

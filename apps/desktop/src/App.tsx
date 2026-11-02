@@ -138,6 +138,22 @@ type TransferUpdate = {
   peer_sha256: string;
   verified: boolean;
   message: string;
+  stream_id: number;
+  /** The epoch the receiving device opened. Zero means it cannot pause at all. */
+  generation: number;
+  /** Bytes proved: framed here when sending, on disk here when receiving. */
+  paused_offset: number;
+  peer_controls: boolean;
+};
+
+/** What this device's engine says about a transfer, on request. */
+type TransferStatus = {
+  stream_id: number;
+  stage: string;
+  offset: number;
+  generation: number;
+  peer_controls: boolean;
+  message: string;
 };
 
 /** Bytes per second over the most recent `windowMs` of samples. With too few
@@ -203,6 +219,7 @@ export default function App() {
   // the estimate is measured from these and from real byte counts.
   const paceRef = useRef<Array<{ ms: number; bytes: number; total: number }>>([]);
   const [transferBusy, setTransferBusy] = useState(false);
+  const [controlBusy, setControlBusy] = useState(false);
   const [transferError, setTransferError] = useState<string | null>(null);
   const [incoming, setIncoming] = useState<IncomingOffer | null>(null);
   const [receiveBusy, setReceiveBusy] = useState(false);
@@ -431,6 +448,46 @@ export default function App() {
   }
 
   /**
+   * Ask the running transfer to pause, resume or cancel, then show what the engine
+   * actually reached. The reply is the transfer's own state, not the click: a
+   * transfer is `paused` only once the other device has confirmed an offset.
+   */
+  async function controlTransfer(action: "pause" | "resume" | "cancel") {
+    if (!transfer) return;
+    setTransferError(null);
+    setControlBusy(true);
+    try {
+      const status = await invoke<TransferStatus>("control_transfer", {
+        deviceId: transfer.device_id,
+        streamId: transfer.stream_id,
+        action,
+      });
+      setTransfer({ ...transfer, stage: status.stage, paused_offset: status.offset });
+    } catch (e) {
+      setTransferError(String(e));
+    } finally {
+      setControlBusy(false);
+    }
+  }
+
+  /** Resume a send the session cut short, in this run of the application. */
+  async function resumeInterruptedSend() {
+    if (!transfer) return;
+    setTransferError(null);
+    setTransferBusy(true);
+    try {
+      const done = await invoke<TransferUpdate>("resume_paused_send", {
+        streamId: transfer.stream_id,
+      });
+      setTransfer(done);
+    } catch (e) {
+      setTransferError(String(e));
+    } finally {
+      setTransferBusy(false);
+    }
+  }
+
+  /**
    * Accept an offered file. The destination is chosen first, and nothing is
    * asked for until that choice exists: declining the picker leaves the offer
    * pending rather than half-received.
@@ -628,6 +685,71 @@ export default function App() {
             </span>
           </div>
         )}
+        {transfer &&
+          (() => {
+            const bytes =
+              transfer.direction === "from_android"
+                ? transfer.bytes_received
+                : transfer.bytes_sent;
+            const percent =
+              transfer.total_bytes > 0
+                ? Math.min(100, Math.round((bytes * 100) / transfer.total_bytes))
+                : 0;
+            const peer = devices.find((d) => d.device_id === transfer.device_id);
+            const from = transfer.direction === "from_android" ? peer?.name ?? "Device" : "This PC";
+            const to = transfer.direction === "from_android" ? "This PC" : peer?.name ?? "Device";
+            const stage = transfer.stage;
+            const moving =
+              stage === "streaming" ||
+              stage === "receiving" ||
+              stage === "resuming" ||
+              stage === "hashing" ||
+              stage === "awaiting accept" ||
+              stage === "awaiting result" ||
+              stage === "verifying";
+            const paused = stage === "paused";
+            const ended = ["done", "cancelled", "failed", "interrupted"].includes(stage);
+            // A pause is only offered when the peer proved it can honour one, and a
+            // resume only when there is a confirmed offset to come back to. An
+            // interrupted send is the one other thing this screen can restart, and
+            // only this side can do that. `transferBusy`/`receiveBusy` mean a whole
+            // file is in flight - which is exactly what these controls exist for - so
+            // only a second *command* has to wait.
+            const busy = controlBusy;
+            const canPause = (moving || stage === "pausing") && transfer.peer_controls && !busy;
+            const canResume = paused && transfer.peer_controls && !busy;
+            const canRestart =
+              stage === "interrupted" && transfer.direction === "to_android" && !busy;
+            const canCancel = !ended && !busy;
+            return (
+              <>
+                <div className="sub mono">
+                  {from} → {to} · {percent}% of {transfer.total_bytes.toLocaleString()} bytes
+                  {paused
+                    ? ` · paused at ${transfer.paused_offset.toLocaleString()} bytes, confirmed by ${to}`
+                    : ""}
+                  {stage === "pausing" ? " · waiting for the other device to confirm" : ""}
+                  {stage === "interrupted" && transfer.direction === "from_android"
+                    ? " · the bytes this side proved are kept; the other device must send it again"
+                    : ""}
+                </div>
+                <div className="row">
+                  <button onClick={() => controlTransfer("pause")} disabled={!canPause}>
+                    Pause
+                  </button>
+                  <button
+                    onClick={() => (canRestart ? resumeInterruptedSend() : controlTransfer("resume"))}
+                    disabled={!(canResume || canRestart)}
+                  >
+                    {canRestart ? "Resume on this PC" : "Resume"}
+                  </button>
+                  <button onClick={() => controlTransfer("cancel")} disabled={!canCancel}>
+                    Cancel
+                  </button>
+                </div>
+              </>
+            );
+          })()}
         {transfer && (
           <div className="sub mono" title="Both digests, computed independently">
             this device {transfer.sha256 || "—"} · device {transfer.peer_sha256 || "—"}

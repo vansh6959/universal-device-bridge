@@ -20,7 +20,9 @@
         "notify_push", "notify_action",
         "media_command", "media_state",
         "fs_list", "fs_get",
-        "transfer_begin", "transfer_complete", "transfer_resume", "transfer_cancel",
+        "transfer_begin", "transfer_accept", "transfer_complete", "transfer_result",
+        "transfer_credit", "transfer_resume", "transfer_pause", "transfer_paused",
+        "transfer_pause_ok", "transfer_cancel",
         "ack", "error", "ping", "pong"
       ],
       "description": "Unknown types must decode as forward-compatible placeholders, never as an error that drops the session."

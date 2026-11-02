@@ -43,6 +43,38 @@ const val TRANSFER_WINDOW_CHUNKS: Int = 16
 /** Chunks consumed before this side grants more room: a quarter of the window. */
 const val CREDIT_GRANT_CHUNKS: Long = (TRANSFER_WINDOW_CHUNKS / 4).toLong()
 
+/** How long either half of a pause handshake may take. Mirrors `DEFAULT_PAUSE_WAIT`. */
+const val PAUSE_WAIT_MS: Long = 30_000L
+
+/** How long a confirmed pause is held. Mirrors Rust's `DEFAULT_PAUSE_HOLD`. */
+const val PAUSE_HOLD_MS: Long = 3_600_000L
+
+/**
+ * Read the first [len] bytes of a file and return them with the file's real length and
+ * their digest. One buffer at a time, so proving a staged file costs a read and never
+ * a copy. Null when the file is shorter than the length claimed - which is exactly the
+ * case a truncated `.part` file must not be allowed to pass.
+ */
+fun rehashPrefix(file: File, len: Long): Triple<ByteArray, Long, String>? {
+    if (len == 0L) {
+        val empty = MessageDigest.getInstance("SHA-256").digest()
+        return Triple(ByteArray(0), file.length(), Protocol.hex(empty))
+    }
+    val bytes = ByteArray(len.toInt())
+    var read = 0
+    file.inputStream().use { input ->
+        while (read < bytes.size) {
+            val n = input.read(bytes, read, bytes.size - read)
+            if (n < 0) break
+            read += n
+        }
+    }
+    if (read != bytes.size) return null
+    val digest = MessageDigest.getInstance("SHA-256")
+    digest.update(bytes, 0, read)
+    return Triple(bytes, file.length(), Protocol.hex(digest.digest()))
+}
+
 /**
  * Reduce a sender-supplied filename to something that cannot escape a directory.
  *
@@ -67,6 +99,25 @@ fun sanitizeTransferName(raw: String): String {
     return if (kept.isEmpty()) "file.bin" else kept
 }
 
+/**
+ * What this device kept about a staged file it paused or lost a session on, in this
+ * run of the application. `prefixSha256` is the point: it is what makes resuming an
+ * act this device can *prove* rather than a guess that the `.part` file with the right
+ * name is still the one it was writing.
+ */
+data class ParkedStaged(
+    val streamId: Long,
+    val generation: Long,
+    val name: String,
+    val size: Long,
+    val chunkSize: Int,
+    val fileSha256: String,
+    val partFile: File,
+    /** Bytes proved written and flushed before the pause. */
+    val written: Long,
+    val prefixSha256: String,
+)
+
 /** What the sender declared it wants to send. */
 data class TransferOffer(
     val streamId: Long,
@@ -84,6 +135,14 @@ sealed class TransferOutcome {
 
     /** Refused or failed. No file remains at `name`, staged or otherwise. */
     data class Failed(val reason: String, val name: String, val sha256: String) : TransferOutcome()
+
+    /** The session died with a confirmed pause behind it. The staged file stays, with
+     * the proof recorded, and nothing is published. */
+    data class Interrupted(
+        val parked: ParkedStaged,
+        val name: String,
+        val written: Long,
+    ) : TransferOutcome()
 }
 
 class TransferReceiver(private val directory: File) {
@@ -107,11 +166,14 @@ class TransferReceiver(private val directory: File) {
         return TransferOffer(streamId, name, size, chunkSize, sha, resumeFrom)
     }
 
-    /** Null when this offer may be shown to the user, otherwise the refusal reason. */
-    fun check(offer: TransferOffer): String? {
-        if (offer.resumeFrom != 0L) {
-            return "resumed transfer is not supported here; restart the transfer from zero"
-        }
+    /**
+     * Null when this offer may be shown to the user, otherwise the refusal reason.
+     *
+     * A resume claim is checked against what this device parked, not accepted because
+     * the sender asked: the offset in a `transfer_begin` is the sender's story about
+     * this device's disk, and this device is the only authority on it.
+     */
+    fun check(offer: TransferOffer, parked: ParkedStaged? = null): String? {
         if (offer.chunkSize <= 0) return "chunk size must be positive"
         if (offer.size < 0) return "negative declared size"
         if (offer.size > MAX_RECEIVE_BYTES) {
@@ -122,6 +184,19 @@ class TransferReceiver(private val directory: File) {
             !offer.fileSha256.all { it in '0'..'9' || it.lowercaseChar() in 'a'..'f' }
         ) {
             return "declared digest is not a SHA-256"
+        }
+        if (offer.resumeFrom != 0L) {
+            if (parked == null) {
+                return "this device has no paused transfer with that id to resume"
+            }
+            if (parked.streamId != offer.streamId) return "the parked transfer is a different one"
+            if (parked.fileSha256 != offer.fileSha256) return "the resumed digest is not the paused one"
+            if (parked.size != offer.size) return "the resumed size is not the paused one"
+            if (parked.chunkSize != offer.chunkSize) return "the resumed chunk size is not the paused one"
+            if (sanitizeTransferName(parked.name) != sanitizeTransferName(offer.name)) {
+                return "the resumed name is not the paused one"
+            }
+            if (parked.written > offer.size) return "the resume offset is past the end of the file"
         }
         return null
     }
@@ -141,38 +216,94 @@ class TransferReceiver(private val directory: File) {
         return wanted
     }
 
-    fun acceptEnvelope(offer: TransferOffer, accepted: Boolean, reason: String?): Protocol.Envelope =
+    /**
+     * The receiver's answer, which is also the only thing that can open an epoch or
+     * name a resume offset. Mirrors Rust's `accept_envelope`.
+     */
+    fun acceptEnvelope(
+        offer: TransferOffer,
+        accepted: Boolean,
+        reason: String?,
+        resumeFrom: Long = 0L,
+        generation: Long? = null,
+    ): Protocol.Envelope =
         Protocol.Envelope(
             PairingEngine.PROTOCOL_VERSION,
             Protocol.TYPE_TRANSFER_ACCEPT,
-            "accept-${offer.streamId}",
+            "accept-${offer.streamId}-$resumeFrom-${generation ?: 0L}",
             System.currentTimeMillis(),
             Protocol.JsonValue.Obj(
-                mapOf(
-                    "stream_id" to Protocol.JsonValue.of(offer.streamId),
-                    "accepted" to Protocol.JsonValue.Bool(accepted),
-                    "reason" to (reason?.let { Protocol.JsonValue.of(it) } ?: Protocol.JsonValue.JsonNull),
+                buildMap {
+                    put("stream_id", Protocol.JsonValue.of(offer.streamId))
+                    put("accepted", Protocol.JsonValue.Bool(accepted))
+                    put(
+                        "reason",
+                        reason?.let { Protocol.JsonValue.of(it) } ?: Protocol.JsonValue.JsonNull,
+                    )
                     // This side's own bound, in chunks. A sender that honours it can
                     // never put more into the buffer than the buffer can hold, so the
                     // queue stops being the place where a slow disk loses bytes.
-                    "window_chunks" to Protocol.JsonValue.of(
-                        if (accepted) TRANSFER_WINDOW_CHUNKS.toLong() else 0L
-                    ),
-                )
+                    put(
+                        "window_chunks",
+                        Protocol.JsonValue.of(
+                            if (accepted) TRANSFER_WINDOW_CHUNKS.toLong() else 0L
+                        ),
+                    )
+                    put("resume_from", Protocol.JsonValue.of(if (accepted) resumeFrom else 0L))
+                    // Absent tells a peer this side cannot pause, which is the truth
+                    // for a transfer that was offered before an epoch existed.
+                    generation?.let { put("generation", Protocol.JsonValue.of(it)) }
+                }
             ),
         )
 
     /** Receiver -> sender: this many chunks have left this side's buffer. */
-    fun creditEnvelope(streamId: Long, chunks: Long): Protocol.Envelope =
+    fun creditEnvelope(
+        streamId: Long,
+        chunks: Long,
+        generation: Long?,
+        grantNo: Long,
+    ): Protocol.Envelope =
         Protocol.Envelope(
             PairingEngine.PROTOCOL_VERSION,
             Protocol.TYPE_TRANSFER_CREDIT,
-            "credit-$streamId-$chunks",
+            "credit-$streamId-$chunks-${generation ?: 0L}-$grantNo",
+            System.currentTimeMillis(),
+            Protocol.JsonValue.Obj(
+                buildMap {
+                    put("stream_id", Protocol.JsonValue.of(streamId))
+                    put("chunks", Protocol.JsonValue.of(chunks))
+                    generation?.let { put("generation", Protocol.JsonValue.of(it)) }
+                }
+            ),
+        )
+
+    /** Either direction: stop this transfer at its next chunk boundary. */
+    fun pauseEnvelope(streamId: Long, generation: Long): Protocol.Envelope = Protocol.Envelope(
+        PairingEngine.PROTOCOL_VERSION,
+        Protocol.TYPE_TRANSFER_PAUSE,
+        "pause-$streamId-$generation",
+        System.currentTimeMillis(),
+        Protocol.JsonValue.Obj(
+            mapOf(
+                "stream_id" to Protocol.JsonValue.of(streamId),
+                "generation" to Protocol.JsonValue.of(generation),
+            )
+        ),
+    )
+
+    /** Receiver -> sender: this many bytes are on my disk, flushed, for this epoch. */
+    fun pauseOkEnvelope(streamId: Long, generation: Long, offset: Long): Protocol.Envelope =
+        Protocol.Envelope(
+            PairingEngine.PROTOCOL_VERSION,
+            Protocol.TYPE_TRANSFER_PAUSE_OK,
+            "pause-ok-$streamId-$generation-$offset",
             System.currentTimeMillis(),
             Protocol.JsonValue.Obj(
                 mapOf(
                     "stream_id" to Protocol.JsonValue.of(streamId),
-                    "chunks" to Protocol.JsonValue.of(chunks),
+                    "generation" to Protocol.JsonValue.of(generation),
+                    "offset" to Protocol.JsonValue.of(offset),
                 )
             ),
         )
@@ -217,13 +348,19 @@ class TransferReceiver(private val directory: File) {
      * [cancelled] says the sender gave up.
      *
      * [poll] receives how long it may wait for a chunk. It is the session's own
-     * bounded data hand-off, so this never buffers a file and never reads the
-     * socket itself - the single reader keeps reading, and keeps answering
-     * heartbeats, while this runs.
+     * bounded data hand-off, so this never buffers a file and never reads the socket
+     * itself - the single reader keeps reading, and keeps answering heartbeats, while
+     * this runs.
      *
-     * [out] is the session's send path. The verdict is part of the conversation,
-     * so this reports it there: verified only after its own digest agreed, and a
-     * failure with the reason. No caller has to remember to.
+     * [out] is the session's send path. The verdict is part of the conversation, so
+     * this reports it there: verified only after its own digest agreed, and a failure
+     * with the reason. No caller has to remember to.
+     *
+     * [parked] is what this device kept of a paused or interrupted run of the same
+     * transfer: with it the staged file is proven from disk and appended, without it a
+     * resume claim is refused. [wish] is this screen's level-triggered request,
+     * [awaitControl] the peer's frames, and [sessionGone] what turns a stopped transfer
+     * into an interruption with resumable bytes rather than a failure with none.
      */
     fun receiveChunks(
         offer: TransferOffer,
@@ -231,79 +368,315 @@ class TransferReceiver(private val directory: File) {
         cancelled: () -> Boolean = { false },
         out: (Protocol.Envelope) -> Unit,
         idleTimeoutMillis: Long = DEFAULT_IDLE_TIMEOUT_MS,
+        parked: ParkedStaged? = null,
+        wish: () -> String = { SessionConnection.WISH_RUNNING },
+        /** Writes this device's wish for the running transfer, so a pause agreed with
+         * the peer can also be *left* by a press on this screen. */
+        setWish: (String) -> Unit = {},
+        awaitControl: (Long) -> ControlEvent? = { null },
+        sessionGone: () -> Boolean = { false },
+        onStage: (String, Long) -> Unit = { _, _ -> },
     ): TransferOutcome {
         val name = sanitizeTransferName(offer.name)
-        check(offer)?.let { return TransferOutcome.Failed(it, name, "") }
+        check(offer, parked)?.let { return TransferOutcome.Failed(it, name, "") }
+        val resumed = parked != null && offer.resumeFrom != 0L
 
-        val final = destinationFor(offer)
-        val staged = File(final.parentFile, final.name + ".part")
+        val final = if (resumed) publishedOf(parked!!.partFile) else destinationFor(offer)
+        val staged =
+            if (resumed) parked.partFile else File(final.parentFile, final.name + ".part")
         val digest = MessageDigest.getInstance("SHA-256")
         var written = 0L
-        var failure: String? = null
+        // This side opens the epoch, as it opens the window: it is the authority on its
+        // own bytes. A resume continues from the epoch that paused, plus one.
+        var epoch = if (resumed) parked.generation + 1 else 1L
         var sinceGrant = 0L
-        var ignoredForeign = 0L
+        var grants = 0L
+        var failure: String? = null
+        var pausing = false
+        var holding = false
+        var boundary: Long? = null
+        var paused: ParkedStaged? = parked
+        var interrupted = false
+
+        if (resumed) {
+            // Prove the staged file before a single byte is appended to it: the length
+            // must be the offset this side confirmed, and those bytes must hash to the
+            // digest recorded when the pause was agreed. A `.part` file is never
+            // trusted because of its name.
+            val proof = rehashPrefix(staged, parked.written)
+            if (proof == null || proof.second != parked.written ||
+                proof.third != parked.prefixSha256
+            ) {
+                staged.delete()
+                val why = "the staged file no longer matches the transfer it belongs to"
+                out(acceptEnvelope(offer, false, why, 0L, parked.generation))
+                return TransferOutcome.Failed(why, final.name, "")
+            }
+            digest.update(proof.first)
+            written = parked.written
+        }
+        out(acceptEnvelope(offer, true, null, written, epoch))
+        onStage(if (written > 0) "resuming" else "receiving", written)
+
+        var sink = openStaged(staged, written > 0)
+
+        /**
+         * Answer a resume: close, read the staged file back from disk, hash the bytes
+         * this side says it holds, and only then grant a fresh window at that offset.
+         *
+         * The bytes read here are fed into the digest the rest of the file continues
+         * onto, so proving the prefix and resuming the hash are the same pass. A file
+         * truncated, extended or rewritten while paused fails here rather than becoming
+         * a corrupt delivery later.
+         */
+        fun grantResume(): Boolean {
+            val proof = rehashPrefix(staged, written) ?: return false
+            if (proof.second != written) return false
+            digest.reset()
+            digest.update(proof.first)
+            epoch += 1
+            sinceGrant = 0
+            grants = 0
+            out(acceptEnvelope(offer, true, null, written, epoch))
+            SessionLog.line(
+                "udb-transfer ts=${System.currentTimeMillis()} stream=${offer.streamId} " +
+                    "ev=resumed epoch=$epoch offset=$written window=$TRANSFER_WINDOW_CHUNKS",
+            )
+            // The bytes are moving again, so the wish this side wrote when it parked
+            // has to go back: left at PAUSED it would ask for a second pause the moment
+            // the first one ended.
+            setWish(SessionConnection.WISH_RUNNING)
+            onStage("receiving", written)
+            return true
+        }
 
         try {
-            staged.outputStream().buffered(CHUNK_BUFFER_BYTES).use { sink ->
-                while (true) {
-                    if (cancelled()) {
-                        failure = "cancelled by sender"
+            var done = false
+            while (!done) {
+                // 1. This screen's own wish, read at a frame boundary.
+                when (wish()) {
+                    SessionConnection.WISH_CANCELLED -> {
+                        out(TransferSender.cancelEnvelope(offer.streamId, "cancelled by this device"))
+                        failure = "cancelled by this device"
                         break
                     }
-                    val polled = poll(idleTimeoutMillis)
-                    if (polled == null) {
-                        failure = "no chunk received within ${idleTimeoutMillis / 1000}s"
-                        break
+                    SessionConnection.WISH_PAUSED -> if (!pausing && !holding) {
+                        out(pauseEnvelope(offer.streamId, epoch))
+                        pausing = true
+                        onStage("pausing", written)
                     }
-                    val chunk =
-                        if (polled.streamId == offer.streamId) {
-                            polled
-                        } else {
-                            // Another transfer's chunk, still draining from a send
-                            // that was abandoned. It is not part of this file and
-                            // cannot be allowed to fail it: earlier milestones did
-                            // exactly that, and every later transfer on the same
-                            // session then failed behind it.
-                            ignoredForeign++
-                            SessionLog.line(
-                                "udb-transfer ts=${System.currentTimeMillis()} " +
-                                    "stream=${offer.streamId} ev=ignored_chunk " +
-                                    "foreign=${polled.streamId}",
-                            )
-                            continue
+                    SessionConnection.WISH_RUNNING -> if (holding) {
+                        if (!grantResume()) {
+                            failure = "the staged file changed while the transfer was paused"
+                            break
                         }
-                    failure = verifyChunk(chunk, offer, written)
-                    if (failure != null) break
-                    sink.write(chunk.data)
-                    digest.update(chunk.data)
-                    written += chunk.data.size.toLong()
-                    if (chunk.final) {
-                        if (written != offer.size) {
-                            failure = "declared ${offer.size} bytes, received $written"
-                        }
-                        break
-                    }
-                    // Room has been made, so the sender may fill it.
-                    sinceGrant++
-                    if (sinceGrant >= CREDIT_GRANT_CHUNKS) {
-                        out(creditEnvelope(offer.streamId, sinceGrant))
-                        sinceGrant = 0L
+                        holding = false
+                        boundary = null
+                        sink = openStaged(staged, true)
                     }
                 }
+
+                // 2. The drain is finished when this side holds every byte the sender
+                //    said it framed. Confirm then, and only then: the number in the
+                //    answer is what this device can prove on its own disk.
+                val b = boundary
+                if (pausing && !holding && b != null) {
+                    if (written > b) {
+                        failure = "more bytes arrived than the pause boundary accounted for"
+                        break
+                    }
+                    if (written == b) {
+                        runCatching { sink.flush() }
+                        runCatching { sink.close() }
+                        val prefix = rehashPrefix(staged, written)
+                        if (prefix == null || prefix.second != written) {
+                            failure = "the staged file is not what this side just confirmed"
+                            break
+                        }
+                        paused = ParkedStaged(
+                            streamId = offer.streamId, generation = epoch, name = offer.name,
+                            size = offer.size, chunkSize = offer.chunkSize,
+                            fileSha256 = offer.fileSha256, partFile = staged,
+                            written = written, prefixSha256 = prefix.third,
+                        )
+                        out(pauseOkEnvelope(offer.streamId, epoch, written))
+                        SessionLog.line(
+                            "udb-transfer ts=${System.currentTimeMillis()} stream=${offer.streamId} " +
+                                "ev=paused epoch=$epoch offset=$written",
+                        )
+                        onStage("paused", written)
+                        pausing = false
+                        holding = true
+                        // Whoever asked for it, this device is parked now, and its wish
+                        // says so. The next time that wish reads RUNNING it can only be
+                        // a press on this screen, which is what ends the hold - a wish
+                        // that never left RUNNING must not resume a peer's pause.
+                        setWish(SessionConnection.WISH_PAUSED)
+                    }
+                }
+
+                // 3. While paused nothing is written and nothing is queued: the window
+                //    this side named is empty, so the only things that matter are the
+                //    peer's control frames and this screen's wish.
+                if (holding) {
+                    // Nothing should be arriving at all. The drain rule means every
+                    // chunk the sender framed before the boundary was already written
+                    // before this side confirmed, so anything in the queue now was
+                    // sent after the pause was agreed - and the resume will send it
+                    // again, which is exactly the duplication this check exists to
+                    // refuse. Rust's receiver ends the transfer on the same breach.
+                    poll(0L)?.let {
+                        failure = "a chunk crossed a confirmed pause boundary"
+                        return@let
+                    }
+                    if (failure != null) break
+                    when (val ev = awaitControl(500L)) {
+                        is ControlEvent.ResumeRequested, is ControlEvent.ResumeGranted -> {
+                            if (!grantResume()) {
+                                failure = "the staged file changed while the transfer was paused"
+                                break
+                            }
+                            holding = false
+                            boundary = null
+                            sink = openStaged(staged, true)
+                        }
+                        is ControlEvent.Cancelled -> {
+                            failure = ev.why
+                            break
+                        }
+                        is ControlEvent.PauseRequested ->
+                            // Asked again while already paused: the answer is the same
+                            // confirmed number, so a lost acknowledgement heals itself.
+                            out(pauseOkEnvelope(offer.streamId, epoch, written))
+                        else -> if (sessionGone()) {
+                            interrupted = true
+                            break
+                        }
+                    }
+                    continue
+                }
+
+                // 4. Wait for the next thing: a chunk, or a control frame. Sliced, so a
+                //    pause asked for while no data is coming is seen within half a
+                //    second while the idle bound still says when a sender is dead.
+                //    A known boundary does not end this wait - the bytes behind it
+                //    still have to be drained, and confirming before they arrive would
+                //    name an offset this device cannot prove.
+                var waited = 0L
+                var piece: Protocol.Chunk? = null
+                var stopped = false
+                while (!stopped && piece == null && waited < idleTimeoutMillis &&
+                    written < (boundary ?: Long.MAX_VALUE)
+                ) {
+                    if (cancelled()) {
+                        failure = "cancelled by sender"
+                        stopped = true
+                        break
+                    }
+                    val slice = (idleTimeoutMillis - waited).coerceAtMost(500L)
+                    val polled = poll(slice)
+                    if (polled != null) {
+                        piece = polled
+                    } else {
+                        waited += slice
+                        when (val ev = awaitControl(0)) {
+                            is ControlEvent.PauseRequested -> if (!pausing) {
+                                pausing = true
+                                onStage("pausing", written)
+                            }
+                            is ControlEvent.Paused -> if (ev.generation == epoch) {
+                                boundary = ev.offset
+                            }
+                            is ControlEvent.Cancelled -> {
+                                failure = ev.why
+                                stopped = true
+                            }
+                            else -> if (sessionGone()) {
+                                interrupted = true
+                                stopped = true
+                            }
+                        }
+                    }
+                }
+                if (failure != null || interrupted) break
+                if (piece == null) {
+                    // The boundary just became known: go round again so it can be
+                    // confirmed, rather than mistaking a drained queue for a dead
+                    // sender. This is the drain rule doing its job.
+                    if (boundary != null) continue
+                    failure = "no chunk received within ${idleTimeoutMillis / 1000}s"
+                    break
+                }
+                val chunk = piece
+                if (chunk.streamId != offer.streamId) {
+                    // Another transfer's chunk, still draining from a send that was
+                    // abandoned. It is not part of this file and cannot be allowed to
+                    // fail it: earlier milestones did exactly that, and every later
+                    // transfer on the same session failed behind it.
+                    SessionLog.line(
+                        "udb-transfer ts=${System.currentTimeMillis()} " +
+                            "stream=${offer.streamId} ev=ignored_chunk foreign=${chunk.streamId}",
+                    )
+                    continue
+                }
+                if (holding) {
+                    // A byte after a confirmed boundary was authorized by no window and
+                    // no epoch: the sender broke the pause agreement.
+                    failure = "a chunk crossed a confirmed pause boundary"
+                    break
+                }
+                failure = verifyChunk(chunk, offer, written)
+                if (failure != null) break
+                sink.write(chunk.data)
+                digest.update(chunk.data)
+                written += chunk.data.size.toLong()
+                if (chunk.final) {
+                    if (written != offer.size) {
+                        failure = "declared ${offer.size} bytes, received $written"
+                    }
+                    done = true
+                    break
+                }
+                sinceGrant++
+                if (sinceGrant >= CREDIT_GRANT_CHUNKS) {
+                    grants++
+                    out(creditEnvelope(offer.streamId, sinceGrant, epoch, grants))
+                    sinceGrant = 0L
+                }
+                onStage("receiving", written)
             }
         } catch (e: IOException) {
             failure = "could not write the file: ${e.message}"
+        } finally {
+            runCatching { sink.flush() }
+            runCatching { sink.close() }
         }
 
-        val actual = Protocol.hex(digest.digest())
-        if (failure == null && actual != offer.fileSha256) {
-            failure = "digest mismatch: expected ${offer.fileSha256}, computed $actual"
+        val record = paused
+        if (interrupted && record != null && record.prefixSha256.isNotEmpty()) {
+            // The session died with provable bytes behind a confirmed pause. They stay,
+            // because this device can account for them; nothing else does.
+            return TransferOutcome.Interrupted(record, final.name, written)
         }
         if (failure != null) {
             // Nothing that looks complete may survive a failure.
             staged.delete()
-            out(resultEnvelope(offer, false, actual, written, failure))
-            return TransferOutcome.Failed(failure, final.name, actual)
+            out(resultEnvelope(offer, false, Protocol.hex(digest.digest()), written, failure))
+            return TransferOutcome.Failed(failure, final.name, "")
+        }
+
+        val actual = Protocol.hex(digest.digest())
+        if (actual != offer.fileSha256) {
+            staged.delete()
+            out(
+                resultEnvelope(
+                    offer, false, actual, written,
+                    "digest mismatch: expected ${offer.fileSha256}, computed $actual",
+                )
+            )
+            return TransferOutcome.Failed(
+                "digest mismatch: expected ${offer.fileSha256}, computed $actual", final.name, actual,
+            )
         }
         if (!staged.renameTo(final)) {
             staged.delete()
@@ -311,8 +684,19 @@ class TransferReceiver(private val directory: File) {
             return TransferOutcome.Failed("could not publish the verified file", final.name, actual)
         }
         out(resultEnvelope(offer, true, actual, written, "verified"))
+        onStage("done", written)
         return TransferOutcome.Verified(final, final.name, written, actual)
     }
+
+    /** The destination a staged file will be renamed into: its name minus `.part`. */
+    private fun publishedOf(part: File): File {
+        val n = part.name
+        return if (n.endsWith(".part")) File(part.parentFile, n.removeSuffix(".part")) else part
+    }
+
+    /** Open the staged file, appending when bytes of this transfer are already in it. */
+    private fun openStaged(staged: File, append: Boolean): java.io.BufferedOutputStream =
+        java.io.BufferedOutputStream(java.io.FileOutputStream(staged, append), CHUNK_BUFFER_BYTES)
 
     private fun verifyChunk(chunk: Protocol.Chunk, offer: TransferOffer, written: Long): String? {
         if (chunk.data.size > MAX_CHUNK_BYTES) {

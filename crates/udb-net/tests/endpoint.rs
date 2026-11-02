@@ -1056,8 +1056,11 @@ async fn peer_receives(
             Some(decline_reason.to_string())
         },
         // A peer in these tests is an M1/M2 device: it does not do flow control,
-        // so the sender must not wait for credit that will never come.
+        // so the sender must not wait for credit that will never come, and it opens
+        // no epoch, which also means it cannot pause.
         window_chunks: 0,
+        resume_from: 0,
+        generation: None,
     };
     peer.send_envelope(&Envelope::new(
         MessageType::TransferAccept,
@@ -1176,6 +1179,7 @@ async fn one_transfer(
         resume_from: 0,
         accept_timeout: Duration::from_secs(60),
         result_timeout: Duration::from_secs(60),
+        control: None,
     };
     let (report, arrived) = tokio::join!(
         send_transfer(&mut io, &req, &mut noop),
@@ -1266,6 +1270,7 @@ async fn a_real_file_streams_over_a_live_authenticated_session() {
         resume_from: 0,
         accept_timeout: Duration::from_secs(30),
         result_timeout: Duration::from_secs(30),
+        control: None,
     };
     let (report, declined) = tokio::join!(
         send_transfer(&mut io, &req, &mut noop),

@@ -673,6 +673,75 @@ class SessionConnection private constructor(
         transferCredits.poll(timeoutMillis, java.util.concurrent.TimeUnit.MILLISECONDS)
 
     /**
+     * One thing a transfer needs to react to: a frame the peer sent, or a wish this
+     * device's own user set. Both arrive through this one bounded inbox, so a button
+     * press and a wire message cannot overtake each other and the transfer cannot
+     * miss one while it is parked waiting for the other.
+     */
+    sealed class TransferSignal {
+        /** A transfer control frame from the peer. */
+        data class Frame(val envelope: Protocol.Envelope) : TransferSignal()
+
+        /** This device's user asked for a state: `pause`, `resume` or `cancel`. */
+        data class Wish(val streamId: Long, val wish: String) : TransferSignal()
+    }
+
+    /**
+     * Pause, paused, pause-confirmed, resume and cancel frames, plus this screen's own
+     * wishes. Bounded at 32: a transfer conversation produces a handful of these, and
+     * a full inbox is counted and traced rather than allowed to grow.
+     */
+    private val transferSignals = java.util.concurrent.ArrayBlockingQueue<TransferSignal>(32)
+
+    /** The wish this screen holds for each stream, by id. Cleared when the transfer
+     * ends, so it can never outlive the thing it was about. */
+    private val transferWishes = java.util.concurrent.ConcurrentHashMap<Long, String>()
+
+    /** The next thing the running transfer must react to, or null after the wait. */
+    fun takeTransferSignal(timeoutMillis: Long): TransferSignal? =
+        transferSignals.poll(timeoutMillis, java.util.concurrent.TimeUnit.MILLISECONDS)
+
+    /** Whatever is already waiting, without blocking. */
+    fun pollTransferSignal(): TransferSignal? = transferSignals.poll()
+
+    /** How many signals were refused because nothing was reading them. */
+    val droppedSignals: Long get() = transferSignalsDropped
+
+    @Volatile
+    private var transferSignalsDropped = 0L
+
+    /** The user's wish for a transfer, as this screen knows it. Read level-triggered
+     * by the transfer task, so pressing the same button twice is one wish. */
+    fun wishFor(streamId: Long): String = transferWishes[streamId] ?: WISH_RUNNING
+
+    /** Set the wish and hand the transfer a signal telling it so. */
+    fun postWish(streamId: Long, wish: String) {
+        // A stop that has been asked for is not taken back. Both engines write this slot
+        // when they spend a pause, and a cancel pressed a moment earlier must not be
+        // lifted by that write - ending a transfer spends it.
+        if (transferWishes[streamId] == WISH_CANCELLED && wish != WISH_CANCELLED) return
+        transferWishes[streamId] = wish
+        if (!transferSignals.offer(TransferSignal.Wish(streamId, wish))) {
+            transferSignalsDropped++
+            trace.emit("transfer_signal_dropped")
+        }
+    }
+
+    /** Forget the wish once the transfer is over, so a stale press cannot reach the
+     * next file that happens to reuse nothing (ids are monotonic, but the map must
+     * not grow). */
+    fun clearWish(streamId: Long) {
+        transferWishes.remove(streamId)
+    }
+
+    private fun offerSignal(envelope: Protocol.Envelope) {
+        if (!transferSignals.offer(TransferSignal.Frame(envelope))) {
+            transferSignalsDropped++
+            trace.emit("transfer_signal_dropped")
+        }
+    }
+
+    /**
      * Put one file chunk on the session as a data frame. It goes through the same
      * serialized writer as every other frame, so a chunk cannot splice into the
      * middle of a ping or a pong.
@@ -740,6 +809,9 @@ class SessionConnection private constructor(
                 Protocol.TYPE_TRANSFER_CANCEL -> {
                     streamIdOf(envelope)?.let { cancelledStreams.add(it) }
                     trace.emit("transfer_cancel_recv")
+                    // Also into the inbox: a transfer parked in a pause has to wake on
+                    // this, or the peer's cancel would arrive after the wait ended.
+                    offerSignal(envelope)
                 }
                 Protocol.TYPE_TRANSFER_ACCEPT, Protocol.TYPE_TRANSFER_RESULT -> {
                     // Answers to a transfer this side started. The reader only
@@ -752,6 +824,14 @@ class SessionConnection private constructor(
                     // Room the receiver has made for a transfer this side is sending.
                     trace.emit("transfer_credit")
                     if (!transferCredits.offer(envelope)) trace.emit("transfer_credit_dropped")
+                }
+                Protocol.TYPE_TRANSFER_PAUSE, Protocol.TYPE_TRANSFER_PAUSED,
+                Protocol.TYPE_TRANSFER_PAUSE_OK, Protocol.TYPE_TRANSFER_RESUME -> {
+                    // Transfer control: pause, its boundary, its confirmation and a
+                    // resume request. The reader only hands them over; the transfer
+                    // decides what they mean, and a stale one changes nothing.
+                    trace.emit(kind)
+                    offerSignal(envelope)
                 }
                 Protocol.TYPE_DISCONNECT -> {
                     trace.emit("disconnect_recv")
@@ -881,6 +961,12 @@ class SessionConnection private constructor(
 
         /** Chunks buffered for the consumer. Matches Rust's `DATA_QUEUE_DEPTH`. */
         const val MAX_HANDED_DATA = 16
+
+        /** The three states a transfer's own screen can wish it into. Mirrors Rust's
+         * `TransferIntent`, and is read level-triggered by the transfer task. */
+        const val WISH_RUNNING = "running"
+        const val WISH_PAUSED = "paused"
+        const val WISH_CANCELLED = "cancelled"
 
         /**
          * Adopt the pipe a completed pairing run was speaking on, instead of

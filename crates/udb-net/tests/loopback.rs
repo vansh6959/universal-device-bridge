@@ -1,10 +1,12 @@
 use std::io::Write;
+use std::time::Duration;
 use tokio::io::duplex;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use udb_net::{
-    client_config, receive_file, send_file, server_config, server_name, sha256_hex, Inbound,
-    Session, TlsIdentity,
+    client_config, receive_announced_file_with, receive_file, send_file, server_config,
+    server_name, sha256_hex, Inbound, ParkedReceive, ReceiveOptions, Session, TlsIdentity,
 };
+use udb_proto::messages::TransferBeginPayload;
 use udb_proto::{Chunk, Envelope, FrameKind, MessageType};
 
 /// Build a TLS client+server session pair over an in-memory duplex, with the
@@ -86,27 +88,295 @@ async fn file_transfer_verifies_integrity() {
     assert_eq!(std::fs::read(&received.path).unwrap(), payload);
 }
 
+/// A sender's `resume_from` is a claim, not a fact. With no record of a paused
+/// transfer behind it, this side refuses the announcement and writes nothing, which
+/// is the rule M4 exists to enforce: the receiver alone decides where its own file
+/// continues from.
 #[tokio::test]
-async fn resume_from_partial_file() {    let dir = tempfile::tempdir().unwrap();
+async fn a_resume_claim_with_nothing_to_prove_it_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
     let payload: Vec<u8> = (0..100_000u32).map(|i| (i % 197) as u8).collect();
-    let src = temp_file(dir.path(), "big.bin", &payload);
+    let src = temp_file(dir.path(), "claimed.bin", &payload);
 
-    // Pre-seed the destination with the first 40 KiB (chunk-aligned).
     let chunk = 8 * 1024u64;
-    let resume_from = 5 * chunk; // 40960
-    let dest = dir.path().join("resume.bin");
-    std::fs::write(&dest, &payload[..resume_from as usize]).unwrap();
+    let dest = dir.path().join("claimed-dest.bin");
+    std::fs::create_dir_all(dir.path()).unwrap();
 
     let (mut client, mut server) = tls_pair().await;
     let (send_res, recv_res) = tokio::join!(
-        send_file(&mut client, 7, &src, chunk as u32, resume_from),
+        send_file(&mut client, 7, &src, chunk as u32, 5 * chunk),
         receive_file(&mut server, &dest),
     );
-    send_res.unwrap();
+    let send_err = send_res.expect_err("a refusal is not a delivery");
+    assert!(
+        send_err.to_string().contains("no paused transfer"),
+        "the sender must be told why: {send_err}"
+    );
+    assert!(recv_res.is_err(), "the receiver refuses the claim");
+    assert!(!dest.exists(), "a refused resume may not create a destination");
+    assert!(
+        !dir.path().join("claimed-dest.bin.part").exists(),
+        "and may not leave a staged file behind either"
+    );
+}
+
+/// The same transfer, resumed with the record this process parked: the staged file
+/// is proven, the sender seeks to the offset named here, and the finished file has
+/// the digest an uninterrupted transfer would have had.
+#[tokio::test]
+async fn a_parked_record_resumes_a_partial_file_to_the_same_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload: Vec<u8> = (0..100_000u32).map(|i| (i % 197) as u8).collect();
+    let src = temp_file(dir.path(), "big.bin", &payload);
+
+    let chunk = 8 * 1024u64;
+    let written = 5 * chunk;
+    let dest = dir.path().join("resume.bin");
+    let part = dir.path().join("resume.bin.part");
+    std::fs::write(&part, &payload[..written as usize]).unwrap();
+
+    let parked = ParkedReceive {
+        stream_id: 8,
+        generation: 1,
+        name: "big.bin".into(),
+        size: payload.len() as u64,
+        chunk_size: chunk as u32,
+        file_sha256: sha256_hex(&payload),
+        part_path: part.clone(),
+        written,
+        prefix_sha256: sha256_hex(&payload[..written as usize]),
+    };
+    let opts = ReceiveOptions {
+        control: None,
+        parked: Some(parked),
+    };
+
+    let (mut client, mut server) = tls_pair().await;
+    let receiver = async {
+        let begin = match server.next_inbound().await.unwrap() {
+            Inbound::Control(env) if env.kind == MessageType::TransferBegin => {
+                serde_json::from_value::<TransferBeginPayload>(env.payload).unwrap()
+            }
+            other => panic!("expected the announcement, got {other:?}"),
+        };
+        assert_eq!(
+            begin.resume_from, written,
+            "the sender states its claim, and this side checks it"
+        );
+        receive_announced_file_with(
+            &mut server,
+            &begin,
+            &dest,
+            Duration::from_secs(10),
+            &mut |_| {},
+            &opts,
+        )
+        .await
+    };
+    let (send_res, recv_res) = tokio::join!(
+        send_file(&mut client, 8, &src, chunk as u32, written),
+        receiver,
+    );
+    let sent_sha = send_res.unwrap();
     let received = recv_res.unwrap();
     assert_eq!(received.size, payload.len() as u64);
     assert_eq!(received.sha256, sha256_hex(&payload));
+    assert_eq!(received.sha256, sent_sha);
     assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    assert!(
+        !part.exists(),
+        "the staged file is renamed into place, not copied and left behind"
+    );
+}
+
+/// A resume must name the *same transfer*, not merely the same id. A peer that
+/// re-announces a different digest, size or chunking onto bytes this side wrote for
+/// another file is refused before a byte is appended.
+#[tokio::test]
+async fn a_resume_that_reannounces_a_different_file_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let paused: Vec<u8> = (0..100_000u32).map(|i| (i % 197) as u8).collect();
+
+    let chunk = 8 * 1024u64;
+    let written = 5 * chunk;
+    let dest = dir.path().join("swapped-dest.bin");
+    let part = dir.path().join("swapped-dest.bin.part");
+    std::fs::write(&part, &paused[..written as usize]).unwrap();
+
+    let parked = ParkedReceive {
+        stream_id: 11,
+        generation: 1,
+        name: "swapped.bin".into(),
+        size: paused.len() as u64,
+        chunk_size: chunk as u32,
+        // The announcement this side actually paused on.
+        file_sha256: sha256_hex(&paused),
+        part_path: part.clone(),
+        written,
+        prefix_sha256: sha256_hex(&paused[..written as usize]),
+    };
+    let opts = ReceiveOptions {
+        control: None,
+        parked: Some(parked),
+    };
+
+    // The same name and the same size, different bytes: one file wearing the identity
+    // of the one that paused.
+    let mut other: Vec<u8> = (0..100_000u32).map(|i| (i % 197) as u8).collect();
+    other[0] ^= 0x01;
+    let src = temp_file(dir.path(), "swapped.bin", &other);
+
+    let (mut client, mut server) = tls_pair().await;
+    let receiver = async {
+        let begin = match server.next_inbound().await.unwrap() {
+            Inbound::Control(env) if env.kind == MessageType::TransferBegin => {
+                serde_json::from_value::<TransferBeginPayload>(env.payload).unwrap()
+            }
+            other => panic!("expected the announcement, got {other:?}"),
+        };
+        assert_eq!(begin.name, "swapped.bin", "the name is not what gives it away");
+        assert_eq!(begin.size, paused.len() as u64, "nor is the size");
+        assert_ne!(
+            begin.file_sha256,
+            sha256_hex(&paused),
+            "the digest is the claim this side parked, and it does not match"
+        );
+        receive_announced_file_with(&mut server, &begin, &dest, Duration::from_secs(10), &mut |_| {}, &opts)
+            .await
+    };
+    let (send_res, recv_res) = tokio::join!(
+        send_file(&mut client, 11, &src, chunk as u32, written),
+        receiver,
+    );
+    assert!(recv_res.is_err(), "a re-announced file is not the paused transfer");
+    assert!(send_res.is_err(), "and the sender is told, not streamed at");
+    assert!(
+        part.exists(),
+        "the bytes this side proved are not deleted over a claim it never accepted"
+    );
+    assert!(!dest.exists(), "and nothing is published");
+}
+
+/// A staged file truncated while paused is shorter than the offset this side
+/// confirmed, and that is caught by its length before anything is appended.
+#[tokio::test]
+async fn a_truncated_staged_file_is_discarded_and_the_resume_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload: Vec<u8> = (0..100_000u32).map(|i| (i % 197) as u8).collect();
+    let src = temp_file(dir.path(), "trunc-src.bin", &payload);
+
+    let chunk = 8 * 1024u64;
+    let written = 5 * chunk;
+    let dest = dir.path().join("trunc.bin");
+    let part = dir.path().join("trunc.bin.part");
+    // Someone cut the staged file down after the pause.
+    std::fs::write(&part, &payload[..(written - chunk) as usize]).unwrap();
+
+    let parked = ParkedReceive {
+        stream_id: 12,
+        generation: 1,
+        name: "trunc-src.bin".into(),
+        size: payload.len() as u64,
+        chunk_size: chunk as u32,
+        file_sha256: sha256_hex(&payload),
+        part_path: part.clone(),
+        written,
+        prefix_sha256: sha256_hex(&payload[..written as usize]),
+    };
+    let opts = ReceiveOptions {
+        control: None,
+        parked: Some(parked),
+    };
+
+    let (mut client, mut server) = tls_pair().await;
+    let receiver = async {
+        let begin = match server.next_inbound().await.unwrap() {
+            Inbound::Control(env) if env.kind == MessageType::TransferBegin => {
+                serde_json::from_value::<TransferBeginPayload>(env.payload).unwrap()
+            }
+            other => panic!("expected the announcement, got {other:?}"),
+        };
+        receive_announced_file_with(
+            &mut server,
+            &begin,
+            &dest,
+            Duration::from_secs(10),
+            &mut |_| {},
+            &opts,
+        )
+        .await
+    };
+    let (send_res, recv_res) = tokio::join!(
+        send_file(&mut client, 12, &src, chunk as u32, written),
+        receiver,
+    );
+    assert!(recv_res.is_err(), "a file shorter than its own offset cannot be resumed");
+    assert!(send_res.is_err(), "and the sender learns before it streams a file");
+    assert!(!part.exists(), "the unprovable staged file is discarded");
+    assert!(!dest.exists(), "and no partial file is published");
+}
+
+/// A staged file whose bytes changed while nobody was looking is not the transfer
+/// this device paused, and the proof of that is its own digest.
+#[tokio::test]
+async fn a_tampered_staged_file_is_discarded_and_the_resume_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload: Vec<u8> = (0..100_000u32).map(|i| (i % 197) as u8).collect();
+    let src = temp_file(dir.path(), "tampered-src.bin", &payload);
+
+    let chunk = 8 * 1024u64;
+    let written = 5 * chunk;
+    let dest = dir.path().join("tampered.bin");
+    let part = dir.path().join("tampered.bin.part");
+    let mut lying = payload[..written as usize].to_vec();
+    lying[0] ^= 0xff;
+    std::fs::write(&part, &lying).unwrap();
+
+    let parked = ParkedReceive {
+        stream_id: 9,
+        generation: 1,
+        name: "tampered-src.bin".into(),
+        size: payload.len() as u64,
+        chunk_size: chunk as u32,
+        file_sha256: sha256_hex(&payload),
+        part_path: part.clone(),
+        written,
+        prefix_sha256: sha256_hex(&payload[..written as usize]),
+    };
+    let opts = ReceiveOptions {
+        control: None,
+        parked: Some(parked),
+    };
+
+    let (mut client, mut server) = tls_pair().await;
+    let receiver = async {
+        let begin = match server.next_inbound().await.unwrap() {
+            Inbound::Control(env) if env.kind == MessageType::TransferBegin => {
+                serde_json::from_value::<TransferBeginPayload>(env.payload).unwrap()
+            }
+            other => panic!("expected the announcement, got {other:?}"),
+        };
+        receive_announced_file_with(
+            &mut server,
+            &begin,
+            &dest,
+            Duration::from_secs(10),
+            &mut |_| {},
+            &opts,
+        )
+        .await
+    };
+    let (send_res, recv_res) = tokio::join!(
+        send_file(&mut client, 9, &src, chunk as u32, written),
+        receiver,
+    );
+    assert!(recv_res.is_err(), "a proven-changed file cannot be resumed");
+    assert!(
+        send_res.is_err(),
+        "and the sender learns that rather than streaming into a refusal"
+    );
+    assert!(!part.exists(), "the unprovable staged file is discarded");
+    assert!(!dest.exists(), "and nothing is published in its place");
 }
 
 // ---------- M0: frame demultiplexing at the reader seam ----------

@@ -677,10 +677,105 @@ private fun TransfersSection(runtime: UdbRuntime, snapshot: RuntimeSnapshot) {
                     color = if (s.error != null) Palette.Bad else Palette.Muted,
                     style = MaterialTheme.typography.bodySmall,
                 )
-                if (s.stage == "awaiting accept" || s.stage == "streaming") {
+                // The controls follow the protocol, not the other way round: Pause is
+                // offered only once the other device has opened an epoch it can stop
+                // at, Resume only while the pause is confirmed, and Cancel until the
+                // transfer has reached an end it cannot leave.
+                val moving = s.stage in setOf("awaiting accept", "streaming", "resuming", "pausing")
+                val done = s.stage in setOf("verified", "declined", "failed", "cancelled", "interrupted")
+                if (!done) {
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(top = 4.dp)) {
-                        OutlinedButton(onClick = { runtime.cancelSend() }) {
+                        OutlinedButton(
+                            onClick = { runtime.pauseTransfer(s.streamId) },
+                            enabled = s.epoch > 0L && moving,
+                        ) {
+                            Text("Pause", color = Palette.Foreground)
+                        }
+                        OutlinedButton(
+                            onClick = { runtime.resumeTransfer(s.streamId) },
+                            enabled = s.stage == "paused",
+                        ) {
+                            Text("Resume", color = Palette.Foreground)
+                        }
+                        OutlinedButton(onClick = { runtime.cancelTransfer(s.streamId) }) {
                             Text("Cancel", color = Palette.Foreground)
+                        }
+                    }
+                }
+            }
+        }
+        snapshot.receiving?.let { r ->
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Palette.Field, MaterialTheme.shapes.medium)
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text("Receiving", color = Palette.Foreground, style = MaterialTheme.typography.titleSmall)
+                LabeledValue(
+                    "From",
+                    snapshot.paired.firstOrNull { it.deviceId == r.deviceId }?.name ?: r.deviceId,
+                )
+                LabeledValue("File", r.name)
+                LabeledValue("Size", "${r.size} bytes")
+                LabeledValue("Received", "${r.bytesReceived} bytes (${r.percent}%)")
+                if (r.stage == "paused") {
+                    LabeledValue("Paused at", "${r.bytesReceived} bytes, confirmed here")
+                }
+                LabeledValue("Expected digest", r.sha256)
+                Text(
+                    r.error?.let { "${r.stage}: $it" } ?: r.stage,
+                    color = if (r.error != null) Palette.Bad else Palette.Muted,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                val live = r.stage in setOf("receiving", "resuming", "pausing", "paused")
+                if (live) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(top = 4.dp)) {
+                        OutlinedButton(
+                            onClick = { runtime.pauseTransfer(r.streamId) },
+                            enabled = r.stage != "paused",
+                        ) {
+                            Text("Pause", color = Palette.Foreground)
+                        }
+                        OutlinedButton(
+                            onClick = { runtime.resumeTransfer(r.streamId) },
+                            enabled = r.stage == "paused",
+                        ) {
+                            Text("Resume", color = Palette.Foreground)
+                        }
+                        OutlinedButton(onClick = { runtime.cancelTransfer(r.streamId) }) {
+                            Text("Cancel", color = Palette.Foreground)
+                        }
+                    }
+                }
+            }
+        }
+        if (snapshot.resumableSends.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Palette.Field, MaterialTheme.shapes.medium)
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    "Interrupted sends",
+                    color = Palette.Foreground,
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                snapshot.resumableSends.forEach { parked ->
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "${parked.name}: ${parked.offset} of ${parked.size} bytes",
+                            color = Palette.Muted,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        OutlinedButton(onClick = { runtime.resumeSend(parked.streamId) }) {
+                            Text("Resume", color = Palette.Foreground)
                         }
                     }
                 }

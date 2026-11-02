@@ -368,7 +368,7 @@ class TransferReceiverTest {
         val o = offer(size = 8, sha = "b".repeat(64))
         val accept = receiver.acceptEnvelope(o, true, null)
         assertEquals(Protocol.TYPE_TRANSFER_ACCEPT, accept.type)
-        assertEquals("accept-7", accept.id)
+        assertEquals("accept-7-0-0", accept.id)
         val payload = accept.payload as Protocol.JsonValue.Obj
         assertEquals(7L, (payload.members["stream_id"] as Protocol.JsonValue.Num).literal.toLong())
         assertEquals(true, (payload.members["accepted"] as Protocol.JsonValue.Bool).value)

@@ -66,6 +66,15 @@ object Protocol {
      * into a dropped chunk. */
     const val TYPE_TRANSFER_CREDIT = "transfer_credit"
     const val TYPE_TRANSFER_RESUME = "transfer_resume"
+    /** Either endpoint -> peer: stop scheduling this transfer at its next boundary.
+     * Mirrors Rust's `MessageType::TransferPause`. */
+    const val TYPE_TRANSFER_PAUSE = "transfer_pause"
+    /** Sender -> receiver: the pause boundary, and how many bytes were framed.
+     * Mirrors Rust's `MessageType::TransferPaused`. */
+    const val TYPE_TRANSFER_PAUSED = "transfer_paused"
+    /** Receiver -> sender: this many bytes are on my disk for this epoch, and a
+     * resume starts there. Mirrors Rust's `MessageType::TransferPauseOk`. */
+    const val TYPE_TRANSFER_PAUSE_OK = "transfer_pause_ok"
     const val TYPE_TRANSFER_CANCEL = "transfer_cancel"
     const val TYPE_ACK = "ack"
     const val TYPE_ERROR = "error"
@@ -90,7 +99,8 @@ object Protocol {
         TYPE_MEDIA_STATE, TYPE_FS_LIST, TYPE_FS_GET, TYPE_TRANSFER_BEGIN,
         TYPE_TRANSFER_ACCEPT, TYPE_TRANSFER_COMPLETE, TYPE_TRANSFER_RESULT,
         TYPE_TRANSFER_CREDIT,
-        TYPE_TRANSFER_RESUME, TYPE_TRANSFER_CANCEL,
+        TYPE_TRANSFER_RESUME, TYPE_TRANSFER_PAUSE, TYPE_TRANSFER_PAUSED,
+        TYPE_TRANSFER_PAUSE_OK, TYPE_TRANSFER_CANCEL,
         TYPE_ACK, TYPE_ERROR, TYPE_PING, TYPE_PONG,
     )
 

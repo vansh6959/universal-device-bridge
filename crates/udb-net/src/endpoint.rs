@@ -2629,6 +2629,9 @@ impl SessionIo {
                 accepted: false,
                 reason: Some(reason.to_string()),
                 window_chunks: 0,
+                // A refusal opens nothing: no epoch, and no bytes already held.
+                resume_from: 0,
+                generation: None,
             })
             .map_err(NetError::Json)?,
         );

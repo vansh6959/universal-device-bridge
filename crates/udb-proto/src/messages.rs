@@ -34,25 +34,63 @@ pub struct TransferBeginPayload {
     pub chunk_size: u32,
     /// hex SHA-256 of the whole file.
     pub file_sha256: String,
-    /// Byte offset the sender will resume from (0 for a fresh transfer).
+    /// Byte offset the sender claims the receiver already holds. Zero for a fresh
+    /// transfer. This is a claim to check, never a position to write at: the
+    /// receiver answers with its own proven `resume_from` in the acceptance.
     #[serde(default)]
     pub resume_from: u64,
     #[serde(default)]
     pub mime: Option<String>,
 }
 
+/// Either endpoint -> peer: this transfer should stop at the next chunk boundary.
+///
+/// The request names the epoch it applies to. A pause for an epoch this side has
+/// already left is stale and is ignored, which is what makes a duplicate or late
+/// pause command unable to stop a transfer that has moved on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferPausePayload {
+    pub stream_id: u64,
+    #[serde(default)]
+    pub generation: u64,
+}
+
+/// The same shape answers in both directions of a pause, and the direction is
+/// carried by the message type:
+///
+/// - `transfer_paused`, sender -> receiver: no further data chunk will be sent for
+///   this epoch, and `offset` is how many file bytes were framed onto the session
+///   in total. The receiver drains to exactly that number before it confirms, so
+///   chunks that were already on the wire are accounted for rather than discarded.
+/// - `transfer_pause_ok`, receiver -> sender: `offset` is how many bytes are
+///   durably written on this device's disk. That number, not the sender's, is
+///   where a resume starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferPausedPayload {
+    pub stream_id: u64,
+    #[serde(default)]
+    pub generation: u64,
+    pub offset: u64,
+}
+
+/// Sender -> receiver: this paused transfer should continue, and the receiver
+/// answers with a `transfer_accept` carrying the offset to resume from.
+///
+/// There is deliberately no offset here. A resume position is a fact about the
+/// receiver's disk, so only the receiver may state one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferResumePayload {
     pub stream_id: u64,
-    /// Bytes already durably received by the receiver.
-    pub received_bytes: u64,
+    #[serde(default)]
+    pub generation: u64,
 }
 
 /// Receiver -> sender, after `transfer_begin` and before any byte is written.
 ///
 /// The receiver is the one that decides: a sender cannot make this device start
 /// writing a file it has not agreed to, and `accepted = false` means no chunk is
-/// ever put on the wire.
+/// ever put on the wire. The same envelope is the answer to a `transfer_resume`,
+/// and there it also carries the proven `resume_from`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferAcceptPayload {
     pub stream_id: u64,
@@ -66,6 +104,14 @@ pub struct TransferAcceptPayload {
     /// is what an M1 or M2 receiver sends, and the sender then behaves as before.
     #[serde(default)]
     pub window_chunks: u64,
+    /// Bytes this side already holds for this transfer and has proved. Zero for a
+    /// fresh transfer. The sender must seek here rather than to its own claim.
+    #[serde(default)]
+    pub resume_from: u64,
+    /// The epoch this answer opens. Absent means a peer that predates M4, which
+    /// cannot pause, so the transfer runs with M3's behaviour and no epoch filter.
+    #[serde(default)]
+    pub generation: Option<u64>,
 }
 
 /// Receiver -> sender: this many chunks have left the receiver's buffer, so the
@@ -76,6 +122,25 @@ pub struct TransferAcceptPayload {
 pub struct TransferCreditPayload {
     pub stream_id: u64,
     pub chunks: u64,
+    /// The epoch the grant belongs to. A credit from before a pause cannot
+    /// authorize data after the resume that followed it, so a sender applies a
+    /// grant only when this matches the epoch it is sending under.
+    #[serde(default)]
+    pub generation: Option<u64>,
+}
+
+/// Either endpoint -> peer: stop this transfer, for the reason given.
+///
+/// A cancellation is never epoch-filtered: whatever state a transfer is in, being
+/// told to stop must be believed, because the alternative is a peer that waits for
+/// bytes that will never come.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferCancelPayload {
+    pub stream_id: u64,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub generation: Option<u64>,
 }
 
 /// Receiver -> sender, after hashing the bytes it actually received.

@@ -110,9 +110,12 @@ formatting a real emitted offer cannot contain its own secret.
   session that pairing established.
 - Refused and failed transfers write nothing. Fresh transfers are staged as
   `<name>.part` and renamed only after the digest matches, so a failure cannot leave
-  a file that looks complete. A process killed mid-write can leave a `.part` (it is
-  never published and never renamed); cleaning those up belongs to restart recovery,
-  which is not implemented.
+  a file that looks complete. A staged file survives only while the device can still
+  prove it: a pause that was confirmed records the length and the SHA-256 of exactly
+  those bytes, and that proof is re-computed from disk before anything continues. A
+  `.part` that fails the proof - truncated, extended, rewritten, or belonging to no
+  confirmed pause - is deleted and the resume is refused. Cleaning up what a killed
+  process leaves behind belongs to restart recovery, which is not implemented.
 - Filenames are the sender's claim, so they are reduced before use: the directory
   part is dropped (`../../etc/passwd` → `passwd`), control characters and Windows
   reserved characters are removed, surrounding dots and spaces are trimmed, the name
@@ -125,6 +128,26 @@ formatting a real emitted offer cannot contain its own secret.
   buffer. The bound is explicit: `window_chunks × MAX_ROUTED_CHUNK_BYTES` per direction
   (16 MiB worst case, ~1 MiB at the default 64 KiB chunk), so a fast peer and a slow
   disk cannot grow a process's memory without limit.
+- Pause, resume and cancel are pacing and consent, not new authority. They ride the same
+  authenticated session, so only a peer this device already trusts can ask for them, and
+  none of the three can make this side write, publish or overwrite anything it would not
+  have agreed to without them:
+  - the **receiver** owns the resume offset. `transfer_begin.resume_from` and a sender's
+    own `transfer_paused` boundary are claims to check, never numbers to obey; what a
+    transfer continues from is the offset the receiver flushed, re-read and hashed.
+  - every control frame names the **generation** the receiver opened. A pause, boundary,
+    credit grant or resume from an epoch this transfer has already left is inert, so a
+    replayed or late frame from either peer cannot authorize data, reopen a finished
+    transfer, or move a completed file. A credit grant issued under an epoch cannot be
+    applied twice.
+  - a pause is not a completion and not a disconnect: heartbeats keep running, unrelated
+    control traffic keeps flowing, and a parked transfer holds no unbounded queue.
+  - a cancel releases both directions and removes the staged bytes. Publication is the
+    commit point, so a transfer whose verdict has already gone out is reported as
+    delivered, never as cancelled - and a delivered file is never taken back.
+- A session that dies during a transfer is reported as interrupted, never as paused, and
+  nothing partial is published from it. Reconnect uses the Phase 1 path on the same pin;
+  the resume a user then chooses is validated against the same proof as any other resume.
 - Android writes to app-private storage (`files/received`, mode `0600`) and requests
   no storage permission. Received files are not opened, executed, or media-scanned.
 - Both directions are covered by the same rules: Windows is now also a receiver, and

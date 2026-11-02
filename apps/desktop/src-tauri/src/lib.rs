@@ -264,6 +264,18 @@ struct TransferUpdate {
     peer_sha256: String,
     verified: bool,
     message: String,
+    /// Which transfer this update is about, so the screen can address a control at
+    /// the right one instead of at "whatever is moving".
+    stream_id: u64,
+    /// The epoch the peer opened. Zero means the other device cannot pause a
+    /// transfer at all, and the controls for it stay unavailable rather than lying.
+    generation: u64,
+    /// Bytes this side can prove: framed here as a sender, on disk here as a
+    /// receiver. A paused transfer's offset is the peer's confirmed number.
+    paused_offset: u64,
+    /// True when the peer named an epoch, which is the only evidence that a pause
+    /// asked for on this screen will be honoured on the other one.
+    peer_controls: bool,
 }
 
 /// How often a transfer may report itself to the screen. The data path is never
@@ -283,7 +295,26 @@ fn stage_name(stage: udb_net::TransferStage) -> &'static str {
         S::AwaitingAccept => "awaiting accept",
         S::Streaming => "streaming",
         S::AwaitingResult => "awaiting result",
+        S::Pausing => "pausing",
+        S::Paused => "paused",
+        S::Resuming => "resuming",
+        S::Verifying => "verifying",
+        S::Cancelling => "cancelling",
+        S::Cancelled => "cancelled",
+        S::Interrupted => "interrupted",
+        S::Failed => "failed",
         S::Done => "done",
+    }
+}
+
+/// The word the screen shows for an engine state. Taking bytes is `receiving` on the
+/// receiving side, not `streaming`: the same engine state, described from the side of
+/// the conversation this device happens to be on.
+fn shown_stage(stage: udb_net::TransferStage) -> &'static str {
+    if stage == udb_net::TransferStage::Streaming {
+        "receiving"
+    } else {
+        stage_name(stage)
     }
 }
 
@@ -303,16 +334,23 @@ fn wall_ms() -> u64 {
 /// no separate trust path. The bytes ride the session Phase 1 established, on the
 /// single reader/writer task that already carries its heartbeats. If the peer does
 /// not accept the file, no file byte is sent at all.
+///
+/// `resume_from` and `stream_id` are only set by a resume of a transfer this device
+/// already started: the offset is a claim the receiver checks against its own disk,
+/// and reusing the id is what lets both ends keep talking about the same file.
 #[tauri::command]
 async fn send_file_to_device(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     device_id: String,
     path: String,
+    resume_from: Option<u64>,
+    stream_id: Option<u64>,
 ) -> Result<TransferUpdate, String> {
     use tauri::Emitter;
     use udb_net::{send_transfer, DeviceState, TransferRequest};
 
+    let resume_from = resume_from.unwrap_or(0);
     let ep = state.require()?;
     let view = ep
         .list_devices()
@@ -343,9 +381,22 @@ async fn send_file_to_device(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file.bin".into());
     // Unique per run and per peer: a stream id must never be reused while another
-    // transfer on the same session could still be in flight.
-    let stream_id = state.next_stream_id();
+    // transfer on the same session could still be in flight. A resume keeps the id
+    // the peer already knows this file by.
+    let stream_id = stream_id.unwrap_or_else(|| state.next_stream_id());
     let started = std::time::Instant::now();
+
+    // The handle this transfer is paused, resumed and cancelled through, and the
+    // state the screen is allowed to show. Registered before the engine starts so a
+    // press that arrives in the first millisecond reaches it.
+    let control = udb_net::TransferControl::new();
+    state.register(
+        stream_id,
+        LiveTransfer {
+            device_id: device_id.clone(),
+            control: control.clone(),
+        },
+    );
 
     let mut base = TransferUpdate {
         device_id: device_id.clone(),
@@ -360,9 +411,20 @@ async fn send_file_to_device(
         peer_sha256: String::new(),
         verified: false,
         message: String::new(),
+        stream_id,
+        generation: 0,
+        paused_offset: 0,
+        peer_controls: false,
     };
-    let req = TransferRequest::new(stream_id, source, udb_net::DEFAULT_CHUNK_SIZE);
+    let mut req = TransferRequest::new(stream_id, source, udb_net::DEFAULT_CHUNK_SIZE);
+    req.control = Some(control.clone());
+    if resume_from > 0 {
+        // A claim about the far side's disk, nothing more. The receiver answers with
+        // its own proven number and this side seeks there.
+        req.resume_from = resume_from;
+    }
     let emit_app = app.clone();
+    let live_control = control.clone();
     // One line per stage change, never per chunk: the phases are what a benchmark
     // needs to separate hashing from streaming from verification, and a log line per
     // chunk would measure the logging instead of the transfer.
@@ -370,6 +432,7 @@ async fn send_file_to_device(
     let mut first_byte = false;
     let mut last_emit: Option<std::time::Instant> = None;
     let mut progress = |p: &udb_net::TransferProgress| {
+        let status = live_control.status();
         let stage = stage_name(p.stage);
         let elapsed = started.elapsed();
         let sent = p.bytes_sent;
@@ -377,7 +440,8 @@ async fn send_file_to_device(
             last_stage = stage;
             eprintln!(
                 "udb-transfer ts={} peer={device_id} stream={stream_id} ev=stage stage={stage} \
-                 bytes={sent} ms={}",
+                 bytes={sent} epoch={} ms={}",
+                status.generation,
                 wall_ms(),
                 elapsed.as_millis()
             );
@@ -398,9 +462,14 @@ async fn send_file_to_device(
         base.stage = stage;
         base.bytes_sent = sent;
         base.elapsed_ms = elapsed.as_millis() as u64;
+        base.generation = status.generation;
+        base.peer_controls = status.peer_controls;
+        base.paused_offset = status.offset;
         let _ = emit_app.emit("udb-transfer", base.clone());
     };
     let result = send_transfer(&mut io, &req, &mut progress).await;
+    let final_status = control.status();
+    state.unregister(stream_id);
 
     match result {
         Ok(report) => {
@@ -425,6 +494,10 @@ async fn send_file_to_device(
                         0
                     }
                 ),
+                stream_id,
+                generation: final_status.generation,
+                paused_offset: report.bytes_sent,
+                peer_controls: final_status.peer_controls,
             };
             let _ = app.emit("udb-transfer", update.clone());
             eprintln!(
@@ -442,12 +515,27 @@ async fn send_file_to_device(
             Ok(update)
         }
         Err(e) => {
+            // A session that died leaves bytes on the other device this side can
+            // account for, so keep what is known about them for a deliberate resume.
+            // A cancel or an integrity failure keeps nothing: there is nothing to
+            // resume from.
+            if final_status.stage == udb_net::TransferStage::Interrupted {
+                state.park_send(
+                    stream_id,
+                    ParkedSend {
+                        device_id: device_id.clone(),
+                        path: path.clone(),
+                        name: name.clone(),
+                        offset: final_status.offset,
+                    },
+                );
+            }
             let update = TransferUpdate {
                 device_id,
                 name,
-                stage: "failed",
+                stage: stage_name(final_status.stage),
                 direction: "to_android",
-                bytes_sent: base.bytes_sent,
+                bytes_sent: final_status.offset,
                 bytes_received: 0,
                 total_bytes: total,
                 elapsed_ms: started.elapsed().as_millis() as u64,
@@ -455,13 +543,18 @@ async fn send_file_to_device(
                 peer_sha256: String::new(),
                 verified: false,
                 message: e.to_string(),
+                stream_id,
+                generation: final_status.generation,
+                paused_offset: final_status.offset,
+                peer_controls: final_status.peer_controls,
             };
             let _ = app.emit("udb-transfer", update.clone());
             eprintln!(
-                "udb-transfer ts={} peer={} stream={stream_id} ev=failed name={} bytes={} ms={} \
+                "udb-transfer ts={} peer={} stream={stream_id} ev={} name={} bytes={} ms={} \
                  reason={}",
                 wall_ms(),
                 update.device_id,
+                update.stage,
                 update.name,
                 update.bytes_sent,
                 started.elapsed().as_millis(),
@@ -470,6 +563,140 @@ async fn send_file_to_device(
             Err(e.to_string())
         }
     }
+}
+
+/// Pause or resume a transfer this device is running, in either direction.
+///
+/// The command sets a wish and returns; the state the screen sees afterwards comes
+/// from the engine's own record, so `paused` appears only once the peer has confirmed
+/// the offset rather than at the moment the button was pressed.
+#[tauri::command]
+async fn control_transfer(
+    state: tauri::State<'_, AppState>,
+    device_id: String,
+    stream_id: u64,
+    action: String,
+) -> Result<TransferStatusDto, String> {
+    // One lock answers both questions: is this transfer running here, and does it
+    // belong to the pairing the screen addressed. A control aimed at the wrong peer
+    // is refused rather than applied to whoever happens to hold the stream id.
+    let (control, belongs) = state
+        .live
+        .lock()
+        .map(|m| match m.get(&stream_id) {
+            Some(t) => (Some(t.control.clone()), t.device_id == device_id),
+            None => (None, false),
+        })
+        .map_err(|_| "the transfer registry is unavailable")?;
+    let control = control.ok_or("that transfer is not running on this device")?;
+    if !belongs {
+        return Err("that transfer does not belong to this device pairing".into());
+    }
+    match action.as_str() {
+        "pause" => {
+            if !control.status().peer_controls {
+                return Err("the other device does not support pausing transfers".into());
+            }
+            control.pause();
+        }
+        "resume" => {
+            if !control.status().peer_controls {
+                return Err("the other device does not support pausing transfers".into());
+            }
+            control.resume();
+        }
+        "cancel" => control.cancel(),
+        other => return Err(format!("unknown transfer action: {other}")),
+    }
+    Ok(status_dto(&control.status(), stream_id))
+}
+
+/// What this side knows about a transfer right now, for the screen to decide which
+/// controls are legal.
+#[derive(Clone, Serialize)]
+struct TransferStatusDto {
+    stream_id: u64,
+    stage: &'static str,
+    offset: u64,
+    generation: u64,
+    peer_controls: bool,
+    message: String,
+}
+
+fn status_dto(status: &udb_net::TransferStatus, stream_id: u64) -> TransferStatusDto {
+    TransferStatusDto {
+        stream_id,
+        stage: stage_name(status.stage),
+        offset: status.offset,
+        generation: status.generation,
+        peer_controls: status.peer_controls,
+        message: status.message.clone().unwrap_or_default(),
+    }
+}
+
+/// The screen's question before it offers a resume: is there anything on this device
+/// that a resume could legitimately continue?
+#[tauri::command]
+fn transfer_status(
+    state: tauri::State<'_, AppState>,
+    stream_id: u64,
+) -> Result<TransferStatusDto, String> {
+    if let Some(control) = state.control(stream_id) {
+        return Ok(status_dto(&control.status(), stream_id));
+    }
+    if let Some(parked) = state.take_parked_send(stream_id) {
+        // Put it back: asking is not consuming. The resume command takes it.
+        let dto = TransferStatusDto {
+            stream_id,
+            stage: "interrupted",
+            offset: parked.offset,
+            generation: 0,
+            peer_controls: true,
+            message: format!("{} can be resumed", parked.name),
+        };
+        state.park_send(stream_id, parked);
+        return Ok(dto);
+    }
+    Err("no transfer with that id is known to this device".into())
+}
+
+/// Resume a send the session cut short, in the same run of this application.
+///
+/// This is a deliberate act, not a recovery: the bytes on the other device are
+/// proven there, and the offset they name is the one this side seeks to. If the
+/// source is gone or has changed, the engine cancels the resume rather than sending
+/// a file that no longer matches the digest it announced.
+#[tauri::command]
+async fn resume_paused_send(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    stream_id: u64,
+) -> Result<TransferUpdate, String> {
+    let parked = state
+        .take_parked_send(stream_id)
+        .ok_or("this device has no interrupted send with that id to resume")?;
+    let view = state
+        .require()?
+        .list_devices()
+        .into_iter()
+        .find(|d| d.device_id == parked.device_id)
+        .ok_or("that device is not known to this runtime")?;
+    if view.state != udb_net::DeviceState::Connected {
+        state.park_send(stream_id, parked);
+        return Err("the session must be reconnected before this can be resumed".into());
+    }
+    if !std::path::Path::new(&parked.path).is_file() {
+        return Err("the source file is gone, so this must be sent again from the start".into());
+    }
+    send_file_to_device(
+        app,
+        state,
+        parked.device_id,
+        parked.path,
+        Some(parked.offset),
+        Some(stream_id),
+    )
+    .await
 }
 
 /// Refuse a file another device offered to send.
@@ -501,6 +728,10 @@ async fn decline_incoming_transfer(
 /// The metadata is taken from what this process published as the offer, not from
 /// what the renderer sends back, so a tampered UI cannot invent a size or digest;
 /// and the offer is single-use, so the same stream cannot be accepted twice.
+///
+/// An offer that claims a resume is accepted only against a record this device
+/// parked for that stream, and then the destination is the one already committed to:
+/// a peer cannot point this side's staged bytes at a different file.
 #[tauri::command]
 async fn accept_incoming_transfer(
     app: tauri::AppHandle,
@@ -510,21 +741,40 @@ async fn accept_incoming_transfer(
     dest_path: String,
 ) -> Result<TransferUpdate, String> {
     use tauri::Emitter;
-    use udb_net::receive_announced_file;
+    use udb_net::receive_announced_file_with;
 
     let ep = state.require()?;
     let begin = state
         .take_offer(&device_id, stream_id)
         .ok_or("that offer is no longer pending")?;
-    if begin.resume_from != 0 {
+    let parked = state.take_parked_receive(stream_id);
+    if begin.resume_from != 0 && parked.is_none() {
         let mut io = ep
             .transfer_receiver(&device_id)
             .await
             .ok_or("no live session for that device")?;
-        let _ = io.decline_offer(stream_id, "resumed transfers are not supported").await;
-        return Err("resumed transfers are not supported".into());
+        let why = "this device has no paused transfer with that id to resume";
+        let _ = io.decline_offer(stream_id, why).await;
+        return Err(why.into());
     }
-    let dest = std::path::PathBuf::from(&dest_path);
+    if begin.resume_from == 0 {
+        // The sender chose to start over, so the bytes from the paused run are not
+        // part of any transfer this device will ever resume. They go.
+        if let Some(p) = &parked {
+            let _ = std::fs::remove_file(&p.part_path);
+        }
+    }
+    let parked = if begin.resume_from == 0 {
+        None
+    } else {
+        parked
+    };
+    let dest = match &parked {
+        // A resume keeps the destination this side already chose at the original
+        // accept; the dialog is not asked again, and cannot retarget the bytes.
+        Some(p) => published_destination(&p.part_path),
+        None => std::path::PathBuf::from(&dest_path),
+    };
     if dest.parent().map(|p| !p.is_dir()).unwrap_or(true) {
         return Err("the chosen destination is not inside a directory".into());
     }
@@ -532,6 +782,15 @@ async fn accept_incoming_transfer(
         .transfer_receiver(&device_id)
         .await
         .ok_or("no live session for that device")?;
+
+    let control = udb_net::TransferControl::new();
+    state.register(
+        stream_id,
+        LiveTransfer {
+            device_id: device_id.clone(),
+            control: control.clone(),
+        },
+    );
 
     let total = begin.size;
     let name = begin.name.clone();
@@ -549,14 +808,20 @@ async fn accept_incoming_transfer(
         peer_sha256: String::new(),
         verified: false,
         message: String::new(),
+        stream_id,
+        generation: 0,
+        paused_offset: 0,
+        peer_controls: false,
     };
     let emit_app = app.clone();
+    let live_control = control.clone();
     // Same discipline as the sending side: a line when the first byte lands and a
     // line at the verdict, nothing in between. The receive phase split is what the
     // benchmark needs, and the peer's own log supplies the rest.
     let mut first_byte = false;
     let mut last_emit: Option<std::time::Instant> = None;
     let mut progress = |done: u64| {
+        let status = live_control.status();
         let elapsed = started.elapsed();
         if !first_byte && done > 0 {
             first_byte = true;
@@ -568,23 +833,49 @@ async fn accept_incoming_transfer(
                 begin.size,
             );
         }
+        if status.stage == udb_net::TransferStage::Paused
+            || status.stage == udb_net::TransferStage::Pausing
+        {
+            // A pause is a state change worth its own line, and the byte count that
+            // goes with it is the offset this side proved, not a progress tick.
+            eprintln!(
+                "udb-transfer ts={} peer={device_id} stream={stream_id} ev={} epoch={} \
+                 offset={done}",
+                wall_ms(),
+                stage_name(status.stage),
+                status.generation,
+            );
+        }
         let edge = done == 0 || done >= total;
-        if !worth_emitting(last_emit.map(|t| t.elapsed()), edge) {
+        let stage = shown_stage(status.stage);
+        let stage_changed = stage != base.stage;
+        if !edge && !stage_changed && !worth_emitting(last_emit.map(|t| t.elapsed()), false) {
             return;
         }
         last_emit = Some(std::time::Instant::now());
+        base.stage = stage;
         base.bytes_received = done;
         base.elapsed_ms = elapsed.as_millis() as u64;
+        base.generation = status.generation;
+        base.peer_controls = status.peer_controls;
+        base.paused_offset = status.offset;
         let _ = emit_app.emit("udb-transfer", base.clone());
     };
-    let result = receive_announced_file(
+    let opts = udb_net::ReceiveOptions {
+        control: Some(control.clone()),
+        parked: parked.clone(),
+    };
+    let result = receive_announced_file_with(
         &mut io,
         &begin,
         &dest,
         udb_net::DEFAULT_IDLE_TIMEOUT,
         &mut progress,
+        &opts,
     )
     .await;
+    let final_status = control.status();
+    state.unregister(stream_id);
     drop(io);
 
     match result {
@@ -611,6 +902,10 @@ async fn accept_incoming_transfer(
                     },
                     received.path.display()
                 ),
+                stream_id,
+                generation: final_status.generation,
+                paused_offset: received.size,
+                peer_controls: final_status.peer_controls,
             };
             let _ = app.emit("udb-transfer", update.clone());
             eprintln!(
@@ -628,26 +923,54 @@ async fn accept_incoming_transfer(
             Ok(update)
         }
         Err(e) => {
+            // A session that died leaves provable bytes behind when a pause had been
+            // confirmed on them, and that record is what makes a later resume of this
+            // same file something this device can check rather than hope about.
+            if final_status.stage == udb_net::TransferStage::Interrupted {
+                if let (Some(part), Some(prefix)) =
+                    (final_status.part_path.clone(), final_status.prefix_sha256.clone())
+                {
+                    state.park_receive(
+                        stream_id,
+                        udb_net::ParkedReceive {
+                            stream_id,
+                            generation: final_status.generation,
+                            name: begin.name.clone(),
+                            size: begin.size,
+                            chunk_size: begin.chunk_size,
+                            file_sha256: begin.file_sha256.clone(),
+                            part_path: part,
+                            written: final_status.offset,
+                            prefix_sha256: prefix,
+                        },
+                    );
+                }
+            }
             let update = TransferUpdate {
                 device_id,
                 name,
-                stage: "failed",
+                stage: stage_name(final_status.stage),
                 direction: "from_android",
                 bytes_sent: 0,
-                bytes_received: base.bytes_received,
+                bytes_received: final_status.offset,
                 total_bytes: total,
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 sha256: begin.file_sha256.clone(),
                 peer_sha256: String::new(),
                 verified: false,
                 message: e.to_string(),
+                stream_id,
+                generation: final_status.generation,
+                paused_offset: final_status.offset,
+                peer_controls: final_status.peer_controls,
             };
             let _ = app.emit("udb-transfer", update.clone());
             eprintln!(
-                "udb-transfer ts={} peer={} stream={stream_id} ev=failed name={} bytes={} ms={} \
+                "udb-transfer ts={} peer={} stream={stream_id} ev={} name={} bytes={} ms={} \
                  reason={}",
                 wall_ms(),
                 update.device_id,
+                update.stage,
                 update.name,
                 update.bytes_received,
                 started.elapsed().as_millis(),
@@ -656,6 +979,20 @@ async fn accept_incoming_transfer(
             Err(e.to_string())
         }
     }
+}
+
+/// A staged file's destination: the name it will be renamed into once verified.
+fn published_destination(part: &std::path::Path) -> std::path::PathBuf {
+    let name = part
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file.bin".into());
+    let stem = name
+        .strip_suffix(".part")
+        .unwrap_or(name.as_str());
+    part.parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join(stem)
 }
 
 /// The live runtime event, flattened into something the frontend can render.
@@ -753,6 +1090,24 @@ fn map_event(e: RuntimeEvent) -> UiEvent {
     }
 }
 
+/// A transfer this device is running right now, and the handle its controls go to.
+struct LiveTransfer {
+    device_id: String,
+    control: udb_net::TransferControl,
+}
+
+/// What this side kept of a send the session cut short, so that a deliberate resume
+/// can re-announce the same file. In memory only, for this run: M5 owns anything that
+/// has to survive the application closing.
+struct ParkedSend {
+    device_id: String,
+    path: String,
+    name: String,
+    /// Bytes this side framed before the session went away. A claim toward the
+    /// receiver, never a position this side writes at.
+    offset: u64,
+}
+
 struct AppState {
     endpoint: Mutex<Option<Arc<Endpoint>>>,
     /// Stream ids handed out this run. Seeded from the clock so an id from a
@@ -762,6 +1117,53 @@ struct AppState {
     /// command reads the metadata back from here rather than trusting the
     /// renderer, and a taken offer is gone: one decision per file.
     offers: Mutex<std::collections::HashMap<String, udb_proto::messages::TransferBeginPayload>>,
+    /// Transfers in progress, by stream id. One per session at a time, so this map
+    /// holds a handful of entries for a handful of paired devices - it is not a queue
+    /// and nothing accumulates in it.
+    live: Mutex<std::collections::HashMap<u64, LiveTransfer>>,
+    parked_sends: Mutex<std::collections::HashMap<u64, ParkedSend>>,
+    parked_receives: Mutex<std::collections::HashMap<u64, udb_net::ParkedReceive>>,
+}
+
+impl AppState {
+    fn register(&self, stream_id: u64, transfer: LiveTransfer) {
+        if let Ok(mut m) = self.live.lock() {
+            m.insert(stream_id, transfer);
+        }
+    }
+
+    fn unregister(&self, stream_id: u64) {
+        if let Ok(mut m) = self.live.lock() {
+            m.remove(&stream_id);
+        }
+    }
+
+    fn control(&self, stream_id: u64) -> Option<udb_net::TransferControl> {
+        self.live
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&stream_id).map(|t| t.control.clone()))
+    }
+
+    fn park_send(&self, stream_id: u64, parked: ParkedSend) {
+        if let Ok(mut m) = self.parked_sends.lock() {
+            m.insert(stream_id, parked);
+        }
+    }
+
+    fn take_parked_send(&self, stream_id: u64) -> Option<ParkedSend> {
+        self.parked_sends.lock().ok().and_then(|mut m| m.remove(&stream_id))
+    }
+
+    fn park_receive(&self, stream_id: u64, parked: udb_net::ParkedReceive) {
+        if let Ok(mut m) = self.parked_receives.lock() {
+            m.insert(stream_id, parked);
+        }
+    }
+
+    fn take_parked_receive(&self, stream_id: u64) -> Option<udb_net::ParkedReceive> {
+        self.parked_receives.lock().ok().and_then(|mut m| m.remove(&stream_id))
+    }
 }
 
 impl Default for AppState {
@@ -775,6 +1177,9 @@ impl Default for AppState {
             endpoint: Mutex::new(None),
             stream_seq: std::sync::atomic::AtomicU64::new(seed),
             offers: Mutex::new(std::collections::HashMap::new()),
+            live: Mutex::new(std::collections::HashMap::new()),
+            parked_sends: Mutex::new(std::collections::HashMap::new()),
+            parked_receives: Mutex::new(std::collections::HashMap::new()),
         }
     }
 }
@@ -1011,6 +1416,9 @@ pub fn run() {
             send_file_to_device,
             accept_incoming_transfer,
             decline_incoming_transfer,
+            control_transfer,
+            transfer_status,
+            resume_paused_send,
             forget_device,
             revoke_device,
             device_states,
