@@ -49,6 +49,8 @@ data class RuntimeSnapshot(
     val received: List<ReceivedFile> = emptyList(),
     /** The last transfer outcome, in words. Cleared when a new one starts. */
     val transferNote: String? = null,
+    /** The file this device is sending right now, or the last one it tried. */
+    val sending: SendingProgress? = null,
 )
 
 /**
@@ -67,6 +69,28 @@ data class IncomingTransfer(
 
 /** A file this device wrote, hashed and verified. */
 data class ReceivedFile(val name: String, val bytes: Long, val sha256: String, val path: String)
+
+/**
+ * A file this device is sending. Every number is measured here: `bytesSent` is
+ * what has been framed onto the session, `size` is the length the read pass
+ * counted, and `rateKiBps` comes from real elapsed time. Nothing is estimated, and
+ * the stage names what is actually happening - including waiting for the other
+ * device to accept.
+ */
+data class SendingProgress(
+    val deviceId: String,
+    val name: String,
+    val size: Long,
+    val bytesSent: Long,
+    val stage: String,
+    val rateKiBps: Long,
+    val sha256: String,
+    val error: String?,
+) {
+    val percent: Int
+        get() = if (size <= 0L) (if (stage == "verified") 100 else 0)
+        else ((bytesSent * 100) / size).toInt().coerceAtMost(100)
+}
 
 /**
  * The runtime the UI reads. It owns the identity, the trust store, discovery and the
@@ -105,6 +129,21 @@ class UdbRuntime(private val context: Context) {
     private val decisions = java.util.concurrent.ConcurrentHashMap<Long, String>()
 
     private val receivedFiles = java.util.concurrent.CopyOnWriteArrayList<ReceivedFile>()
+
+    /** Streams the user has asked to stop, by id. */
+    private val cancels = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
+
+    @Volatile
+    private var sending: SendingProgress? = null
+
+    /** The stream the current send is using, so Cancel can name it. */
+    @Volatile
+    private var sendingStreamId: Long? = null
+
+    /** Seeded from the clock so a stream id from a previous run is never reused. */
+    private val streamSeq = java.util.concurrent.atomic.AtomicLong(
+        (System.currentTimeMillis() / 1000L) % (1L shl 40) shl 20
+    )
 
     @Volatile
     private var transferNote: String? = null
@@ -483,26 +522,39 @@ class UdbRuntime(private val context: Context) {
             publish()
             return
         }
-        if (live.containsKey(deviceId)) return
+        if (liveSession(deviceId) != null) return
         states[deviceId] = DeviceState.RECONNECTING
         publish()
         io.submit { openSession(record) }
     }
 
-    private fun openSession(record: DeviceRecord) {
+    /**
+     * The session this device is speaking on right now, forgetting the entry when
+     * the socket behind it is gone. Without this a closed session keeps its place
+     * in [live] forever: Connect then finds one already there and does nothing, so
+     * the app could only recover by being restarted.
+     */
+    private fun liveSession(deviceId: String): SessionConnection? {
+        val current = live[deviceId] ?: return null
+        if (current.socketOpen) return current
+        live.remove(deviceId, current)
+        return null
+    }
+
+    private fun openSession(record: DeviceRecord): SessionConnection? {
         val endpoint = endpoints[record.id] ?: record.reconnectEndpoint
         if (endpoint == null) {
             states[record.id] = DeviceState.OFFLINE
             notes[record.id] = "no known endpoint"
             publish()
-            return
+            return null
         }
         val parts = endpoint.split(':')
         if (parts.size != 2) {
             states[record.id] = DeviceState.CONNECTION_FAILED
             notes[record.id] = "bad stored endpoint"
             publish()
-            return
+            return null
         }
         try {
             val connection = SessionConnection.open(
@@ -528,11 +580,14 @@ class UdbRuntime(private val context: Context) {
             // socket itself - the reader hands it chunks - so heartbeats keep running
             // while a file arrives.
             io.submit { transferPump(connection) }
+            publish()
+            return connection
         } catch (e: Exception) {
             states[record.id] = DeviceState.CONNECTION_FAILED
             notes[record.id] = describe(e)
+            publish()
+            return null
         }
-        publish()
     }
 
     /** Called when pairing finished, so the session starts on the same verified pin. */
@@ -675,6 +730,211 @@ class UdbRuntime(private val context: Context) {
         decisions[streamId] = DECLINE
     }
 
+    // ---------- outgoing transfers ----------
+
+    /**
+     * Send the document at [uri] to a connected device. It is called from the
+     * system file picker's result, so the user has already chosen this exact file.
+     *
+     * The work runs on the IO pool: the document is hashed in bounded pieces, then
+     * streamed, while the session's own reader keeps the connection alive and
+     * answers heartbeats.
+     */
+    fun sendFile(deviceId: String, uri: android.net.Uri) {
+        val busy = sending?.stage in listOf("awaiting accept", "streaming", "awaiting verdict")
+        if (busy) {
+            transferNote = "One transfer at a time per session."
+            publish()
+            return
+        }
+        io.submit {
+            // Choosing the file puts another app in the foreground for as long as the
+            // user takes, and on Android that can cost this session its socket. A dead
+            // session must not be written to, so reopen on the same trusted pin first.
+            val connection = liveSession(deviceId) ?: reopen(deviceId)
+            if (connection == null) {
+                transferNote = "No session could be opened to that device."
+                publish()
+                return@submit
+            }
+            runSend(connection, deviceId, uri)
+        }
+    }
+
+    /** Reconnect a trusted device using the endpoint and pin already stored for it. */
+    private fun reopen(deviceId: String): SessionConnection? {
+        val record = store.getDevice(deviceId) ?: return null
+        if (record.trustStatus != TrustStatus.TRUSTED) return null
+        return openSession(record)
+    }
+
+    /** Stop the send in progress. The receiver is told, so it stops waiting. */
+    fun cancelSend() {
+        sendingStreamId?.let { cancels.add(it) }
+    }
+
+    private fun runSend(connection: SessionConnection, deviceId: String, uri: android.net.Uri) {
+        val resolver = appContext.contentResolver
+        val streamId = streamSeq.incrementAndGet()
+        sendingStreamId = streamId
+        val displayName =
+            queryName(uri) ?: (uri.lastPathSegment?.substringAfterLast('/') ?: "document.bin")
+        val safeName = sanitizeTransferName(displayName)
+
+        // One bounded pass gives the digest and the real length: a content URI is
+        // not obliged to report a size, and the announcement must not guess one.
+        val read = try {
+            val stream = resolver.openInputStream(uri)
+                ?: throw java.io.IOException("the document could not be opened")
+            stream.use { TransferSender.digestOf(it) }
+        } catch (e: Exception) {
+            transferNote = "Could not read $safeName: ${e.message}"
+            sending = SendingProgress(deviceId, safeName, 0L, 0L, "failed", 0L, "", e.message)
+            sendingStreamId = null
+            publish()
+            return
+        }
+
+        sending = SendingProgress(
+            deviceId = deviceId,
+            name = safeName,
+            size = read.bytes,
+            bytesSent = 0L,
+            stage = "awaiting accept",
+            rateKiBps = 0L,
+            sha256 = read.sha256,
+            error = null,
+        )
+        transferNote = null
+        publish()
+        SessionLog.line(
+            "udb-transfer ts=${System.currentTimeMillis()} sid=${connection.sessionId} " +
+                "stream=$streamId ev=sending name=$safeName size=${read.bytes}",
+        )
+
+        val startedAt = System.currentTimeMillis()
+        var lastPublishedAt = 0L
+        val outcome = TransferSender.send(
+            streamId = streamId,
+            name = safeName,
+            size = read.bytes,
+            declaredSha = read.sha256,
+            chunkSize = DEFAULT_SEND_CHUNK,
+            open = {
+                resolver.openInputStream(uri)
+                    ?: throw java.io.IOException("the document is no longer available")
+            },
+            out = { connection.sendTransferFrame(it) },
+            dataOut = { connection.sendTransferChunk(it) },
+            awaitAccept = { wait -> awaitAnswer(connection, streamId, Protocol.TYPE_TRANSFER_ACCEPT, wait) },
+            awaitResult = { wait -> awaitAnswer(connection, streamId, Protocol.TYPE_TRANSFER_RESULT, wait) },
+            cancelled = {
+                cancels.remove(streamId) || connection.state != DeviceState.CONNECTED
+            },
+            progress = { done ->
+                val now = System.currentTimeMillis()
+                if (now - lastPublishedAt >= 250L || done == read.bytes) {
+                    lastPublishedAt = now
+                    val ms = (now - startedAt).coerceAtLeast(1L)
+                    sending = SendingProgress(
+                        deviceId = deviceId,
+                        name = safeName,
+                        size = read.bytes,
+                        bytesSent = done,
+                        stage = "streaming",
+                        rateKiBps = done * 1000 / 1024 / ms,
+                        sha256 = read.sha256,
+                        error = null,
+                    )
+                    publish()
+                }
+            },
+        )
+        sendingStreamId = null
+        val ms = System.currentTimeMillis() - startedAt
+        when (outcome) {
+            is SendOutcome.Verified -> {
+                sending = SendingProgress(
+                    deviceId, safeName, outcome.bytes, outcome.bytes, "verified",
+                    if (ms > 0) outcome.bytes * 1000 / 1024 / ms else 0L,
+                    outcome.sha256, null,
+                )
+                transferNote =
+                    "Sent $safeName: ${outcome.bytes} bytes verified by the other device in $ms ms."
+                SessionLog.line(
+                    "udb-transfer ts=${System.currentTimeMillis()} sid=${connection.sessionId} " +
+                        "stream=$streamId ev=verified name=$safeName bytes=${outcome.bytes} " +
+                        "sha=${outcome.sha256} ms=$ms",
+                )
+            }
+
+            is SendOutcome.Declined -> {
+                sending = SendingProgress(
+                    deviceId, safeName, read.bytes, 0L, "declined", 0L, read.sha256, outcome.reason,
+                )
+                transferNote = "The other device declined $safeName: ${outcome.reason}"
+                SessionLog.line(
+                    "udb-transfer ts=${System.currentTimeMillis()} sid=${connection.sessionId} " +
+                        "stream=$streamId ev=peer_declined reason=${outcome.reason}",
+                )
+            }
+
+            is SendOutcome.Failed -> {
+                sending = SendingProgress(
+                    deviceId, safeName, read.bytes, outcome.bytesSent, "failed", 0L,
+                    read.sha256, outcome.reason,
+                )
+                transferNote = "Send failed: ${outcome.reason}"
+                SessionLog.line(
+                    "udb-transfer ts=${System.currentTimeMillis()} sid=${connection.sessionId} " +
+                        "stream=$streamId ev=send_failed bytes=${outcome.bytesSent} reason=${outcome.reason}",
+                )
+            }
+        }
+        publish()
+    }
+
+    /** The document's own display name, as its provider reports it. */
+    private fun queryName(uri: android.net.Uri): String? = try {
+        appContext.contentResolver.query(
+            uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val index = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                if (index >= 0 && !cursor.isNull(index)) cursor.getString(index) else null
+            } else null
+        }
+    } catch (e: Exception) {
+        null
+    }
+
+    /**
+     * Wait for the peer's answer about *this* stream. A reply about another stream
+     * is not ours to consume, so it is logged and skipped rather than mistaken for
+     * an answer: a transfer must never be called delivered on someone else's
+     * verdict.
+     */
+    private fun awaitAnswer(
+        connection: SessionConnection,
+        streamId: Long,
+        wantType: String,
+        waitMillis: Long,
+    ): Protocol.Envelope? {
+        val deadline = System.currentTimeMillis() + waitMillis
+        while (System.currentTimeMillis() < deadline) {
+            val left = (deadline - System.currentTimeMillis()).coerceAtLeast(1L)
+            val envelope = connection.takeTransferReply(left) ?: continue
+            if (envelope.normalizedType() == wantType && connection.streamIdOf(envelope) == streamId) {
+                return envelope
+            }
+            SessionLog.line(
+                "udb-transfer ts=${System.currentTimeMillis()} sid=${connection.sessionId} " +
+                    "stream=$streamId ev=ignored_reply type=${envelope.normalizedType()}",
+            )
+        }
+        return null
+    }
+
     private fun awaitDecision(streamId: Long, timeoutMillis: Long): String? {
         val deadline = System.currentTimeMillis() + timeoutMillis
         while (System.currentTimeMillis() < deadline) {
@@ -776,6 +1036,7 @@ class UdbRuntime(private val context: Context) {
             incoming = incoming.values.sortedBy { it.streamId },
             received = receivedFiles.toList(),
             transferNote = transferNote,
+            sending = sending,
         )
     }
 
@@ -890,6 +1151,9 @@ class UdbRuntime(private val context: Context) {
 
         /** Only the newest files are listed; the rest stay on disk. */
         private const val MAX_RECEIVED_SHOWN = 20
+
+        /** Chunk size for outgoing files, matching the desktop's default. */
+        private const val DEFAULT_SEND_CHUNK = 64 * 1024
 
         fun phaseLabel(phase: PairPhase): String = when (phase) {
             PairPhase.START -> "Ready"

@@ -99,7 +99,16 @@ handshake, no separate trust path.
   the gate, and it is only sent after this side has validated the metadata and its
   user has agreed. On Android the reader surfaces the offer on a bounded queue and a
   worker on the IO pool waits for the UI's decision; the reader keeps reading and
-  answering pings the whole time.
+  answering pings the whole time. On Windows the same shape holds: the serve loop
+  publishes the offer as a `RuntimeEvent::TransferOffered`, the UI shows it, and
+  `accept_incoming_transfer` claims the receive queue only after the user picks a
+  destination. A decline sends `transfer_accept{accepted: false}` and asks for no bytes.
+- **Inbound chunks share the conversation's queue.** When a Windows transfer is live,
+  `route_data` sends that session's data frames into the transfer's ordered
+  `ReplySink` instead of the M0 per-device chunk sink, so control and data keep the
+  order they were received in. The flag is set when the queue is claimed and cleared
+  when the `SessionIo` is dropped, so an idle session's data frames still go to
+  `subscribe_data` consumers.
 - **`TransferIo`** is the seam that lets the same protocol run over a raw `Session`
   (tests, the self-test command) and over those channels (production). It is not an
   abstraction for its own sake: without it the transfer engine would have to own the
@@ -110,9 +119,16 @@ handshake, no separate trust path.
 - **Publish-on-verify.** Bytes go to `<name>.part`; only a matching independently
   computed SHA-256 renames it. Refusals write nothing.
 - Android's receiver lives in `TransferReceiver.kt` (pure JVM, no Android imports, so
-  the rules are unit-testable) and writes to `files/received`. The Kotlin and Rust
-  receivers enforce the same chunk rules; they differ only in that Android refuses
-  `resume_from != 0` while the Rust receiver still supports it for the pre-M1 test.
+  the rules are unit-testable) and writes to `files/received`. Android's sender lives
+  beside it in `TransferSender.kt`, also pure JVM: it is handed an `() -> InputStream`
+  and two frame-emitting closures, so the ContentResolver, `FrameWriter` and socket
+  plumbing stay in `UdbRuntime`/`SessionRuntime` where they can be tested against a
+  fake. `UdbRuntime.sendFile` digests the content URI in one bounded pass, then drives
+  the same lifecycle Windows → Android used, in reverse.
+- The Rust and Kotlin receivers enforce the same chunk rules. They differ only in that
+  both *applications* refuse a resumed transfer — Android at metadata validation,
+  Windows in the accept command, which declines before it reads a chunk — while the
+  Rust receive engine still honours `resume_from` because a pre-M1 test covers it.
 
 ## Connectivity model
 

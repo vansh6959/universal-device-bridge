@@ -120,6 +120,15 @@ formatting a real emitted offer cannot contain its own secret.
   overwritten — a collision takes a numbered name.
 - Android writes to app-private storage (`files/received`, mode `0600`) and requests
   no storage permission. Received files are not opened, executed, or media-scanned.
+- Both directions are covered by the same rules: Windows is now also a receiver, and
+  Android also a sender. On Windows the destination directory is not a peer choice and
+  not a renderer choice — the user names the full path in the native save dialog after
+  seeing the offer, and the Rust command re-reads the declared size, digest and resume
+  offset from the endpoint's own single-use offer cache instead of trusting arguments
+  passed in from the UI. A stale or replayed stream id therefore has no metadata to act
+  on. The Windows receive queue is claimed by exactly one transfer at a time and is
+  returned to the session when the transfer ends, so a second concurrent receiver cannot
+  split one conversation's frames.
 
 ## Filesystem safety
 - Received files are written to conflict-safe unique paths, never executed, and

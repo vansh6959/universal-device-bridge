@@ -46,7 +46,9 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use udb_core::pairing::{PairingRegistry, PairingSession, PAIRING_SECRET_BYTES};
 use udb_core::store::TrustStatus;
-use udb_proto::messages::{PairBeginPayload, Platform};
+use udb_proto::messages::{
+    PairBeginPayload, Platform, TransferAcceptPayload, TransferBeginPayload,
+};
 use udb_proto::{Chunk, Envelope, Frame, FrameKind, MessageType, ProtoError, PROTOCOL_VERSION};
 
 use crate::discovery::{
@@ -54,20 +56,20 @@ use crate::discovery::{
 };
 use crate::error::{NetError, Result};
 use crate::pair::{
-    auth_failure_envelope, commit_paired, disconnect_envelope, LocalMaterial, PairedOutcome,
-    PairEngine, PeerInfo, EXPORTER_LABEL,
+    auth_failure_envelope, commit_paired, disconnect_envelope, LocalMaterial, PairEngine,
+    PairedOutcome, PeerInfo, EXPORTER_LABEL,
 };
 use crate::runtime::{
-    accept_session, bind, chrono_now, open_session, DeviceState, DeviceView, Heartbeat, LocalNode,
-    LiveSession, RuntimeEvent, SessionTrace, SessionTable, CHANNEL_BINDING_LEN,
+    accept_session, bind, chrono_now, open_session, DeviceState, DeviceView, Heartbeat,
+    LiveSession, LocalNode, RuntimeEvent, SessionTable, SessionTrace, CHANNEL_BINDING_LEN,
     HEARTBEAT_INTERVAL_MS, HEARTBEAT_TIMEOUT_MS, PAIRING_TIMEOUT_MS,
 };
 use crate::session::{Inbound, Session};
-use crate::transfer::TransferIo;
 use crate::tls::{
     channel_binding_client, channel_binding_server, client_config, pairing_client_config,
     server_config, server_name, PeerCertCapture, TlsIdentity,
 };
+use crate::transfer::TransferIo;
 
 /// Scheme tag of the canonical QR offer string.
 /// Every UDB pairing code begins with this; the version travels in the prefix.
@@ -145,7 +147,10 @@ impl std::fmt::Debug for ParsedQr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ParsedQr")
             .field("sid", &self.sid)
-            .field("secret", &format_args!("[{} byte pairing secret redacted]", self.secret.len()))
+            .field(
+                "secret",
+                &format_args!("[{} byte pairing secret redacted]", self.secret.len()),
+            )
             .field("host", &self.host)
             .field("port", &self.port)
             .field("device_id", &self.device_id)
@@ -288,8 +293,9 @@ pub fn parse_qr_at(text: &str, now: u64) -> Result<ParsedQr> {
     let (host, port) = endpoint
         .rsplit_once(':')
         .ok_or_else(|| NetError::State("qr: endpoint must be ip:port".into()))?;
-    let addr: std::net::Ipv4Addr =
-        host.parse().map_err(|_| NetError::State("qr: host is not IPv4".into()))?;
+    let addr: std::net::Ipv4Addr = host
+        .parse()
+        .map_err(|_| NetError::State("qr: host is not IPv4".into()))?;
     let port: u16 = port
         .parse()
         .map_err(|_| NetError::State("qr: port is not a number".into()))?;
@@ -318,7 +324,9 @@ pub fn parse_qr_at(text: &str, now: u64) -> Result<ParsedQr> {
             return Err(NetError::State("qr: this pairing code has expired".into()));
         }
         if expires_at - now > QR_MAX_TTL_SECS {
-            return Err(NetError::State("qr: expiry is implausibly far in the future".into()));
+            return Err(NetError::State(
+                "qr: expiry is implausibly far in the future".into(),
+            ));
         }
     }
 
@@ -383,13 +391,23 @@ struct DataSink {
     /// Chunks refused because the queue was full or the chunk was oversized.
     /// Counted and traced, never silently dropped.
     dropped: u64,
+    /// True while an incoming transfer owns this session's frames. Then chunks go
+    /// to the transfer's queue instead, so a file's data and its control frames
+    /// keep the order the peer sent them in - see [`ReplySink`].
+    to_transfer: bool,
 }
 
-/// Where one session's unanswered control envelopes go.
+/// Where one session's transfer-conversation frames go: the control frames the
+/// heartbeat arms did not consume *and*, while an incoming file is being
+/// received, its data frames.
+///
+/// One queue for both kinds is the whole point. Two queues would let
+/// `transfer_complete` overtake the last chunk, and the receiver could only read
+/// that as a truncated file - the same ordering fact M1 had to fix on the way out.
 struct ReplySink {
-    tx: mpsc::Sender<Envelope>,
-    /// Envelopes refused because nothing was reading them. A dropped acceptance
-    /// is not silently lost: the waiting sender times out and says so.
+    tx: mpsc::Sender<Inbound>,
+    /// Frames refused because nothing was reading them. A dropped acceptance is
+    /// not silently lost: the waiting sender times out and says so.
     dropped: u64,
 }
 
@@ -414,9 +432,11 @@ struct Shared {
     /// writes them in is the order the peer reads them in.
     pending_frame_rx: HashMap<String, mpsc::Receiver<OutFrame>>,
     /// Inbound control envelopes the heartbeat arms did not consume, for the one
-    /// caller waiting on an answer (a transfer acceptance or result).
+    /// caller waiting on an answer (a transfer acceptance or result). While an
+    /// incoming file is being received this same queue carries its data frames, so
+    /// the conversation keeps the peer's order.
     replies: HashMap<String, ReplySink>,
-    pending_reply_rx: HashMap<String, mpsc::Receiver<Envelope>>,
+    pending_reply_rx: HashMap<String, mpsc::Receiver<Inbound>>,
     /// Per-device transient pairing phase shown to the UI.
     pairing: HashMap<String, DeviceState>,
     /// Lifecycle records for correlation with the peer's log, keyed by the id
@@ -477,7 +497,12 @@ pub fn detect_primary_ipv4() -> Option<IpAddr> {
 impl Endpoint {
     /// Build an endpoint from local node material, the TLS identity it presents,
     /// the host to advertise / put in QR offers, and the TCP port to bind.
-    pub fn new(node: LocalNode, identity: TlsIdentity, host: String, port: u16) -> Result<Arc<Self>> {
+    pub fn new(
+        node: LocalNode,
+        identity: TlsIdentity,
+        host: String,
+        port: u16,
+    ) -> Result<Arc<Self>> {
         let acceptor = TlsAcceptor::from(server_config(&identity)?);
         Ok(Arc::new(Self {
             node: Arc::new(node),
@@ -516,7 +541,9 @@ impl Endpoint {
     }
 
     fn emit(&self, e: RuntimeEvent) {
-        let Ok(mut s) = self.shared.lock() else { return };
+        let Ok(mut s) = self.shared.lock() else {
+            return;
+        };
         s.subs.retain(|tx| tx.send(e.clone()).is_ok());
     }
 
@@ -547,7 +574,10 @@ impl Endpoint {
         let ep = self.clone();
         let (tx, rx) = std::sync::mpsc::channel::<Result<SocketAddr>>();
         std::thread::spawn(move || {
-            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
                 Ok(rt) => rt,
                 Err(e) => {
                     let _ = tx.send(Err(NetError::State(e.to_string())));
@@ -574,7 +604,10 @@ impl Endpoint {
             .map_err(|_| NetError::State("accept thread exited before binding".into()))??;
 
         {
-            let mut s = self.shared.lock().map_err(|_| NetError::State("poisoned".into()))?;
+            let mut s = self
+                .shared
+                .lock()
+                .map_err(|_| NetError::State("poisoned".into()))?;
             s.bound = Some(bound);
             s.firewall_note = firewall_diagnostic(bound.port());
         }
@@ -616,7 +649,9 @@ impl Endpoint {
         .map_err(|e| NetError::State(e.to_string()))?
         .enable_addr_auto();
         let daemon = ServiceDaemon::new().map_err(|e| NetError::State(e.to_string()))?;
-        daemon.register(info).map_err(|e| NetError::State(e.to_string()))?;
+        daemon
+            .register(info)
+            .map_err(|e| NetError::State(e.to_string()))?;
         if let Ok(mut s) = self.shared.lock() {
             s.advertise_daemon = Some(daemon);
         }
@@ -636,13 +671,17 @@ impl Endpoint {
         loop {
             match rx.recv_timeout(Duration::from_millis(600)) {
                 Ok(ServiceEvent::ServiceResolved(info)) => {
-                    let Some(rec) = parse_service(&info) else { continue };
+                    let Some(rec) = parse_service(&info) else {
+                        continue;
+                    };
                     if rec.device_id == self_id {
                         continue;
                     }
                     let did = rec.device_id.clone();
                     let changed = {
-                        let Ok(mut s) = self.shared.lock() else { continue };
+                        let Ok(mut s) = self.shared.lock() else {
+                            continue;
+                        };
                         matches!(s.roster.apply(rec), Some(DiscoveryEvent::Seen(_)))
                     };
                     if changed {
@@ -651,7 +690,9 @@ impl Endpoint {
                 }
                 Ok(ServiceEvent::ServiceRemoved(_, fullname)) => {
                     let lost = {
-                        let Ok(mut s) = self.shared.lock() else { continue };
+                        let Ok(mut s) = self.shared.lock() else {
+                            continue;
+                        };
                         s.roster.lost_by_instance(&fullname)
                     };
                     if let Some(id) = lost {
@@ -679,10 +720,16 @@ impl Endpoint {
                 s.sessions.stale_ids(&hb)
             };
             for id in stale {
-                self.close_local(&id, DeviceState::Reconnecting, Some("heartbeat lost".into()));
+                self.close_local(
+                    &id,
+                    DeviceState::Reconnecting,
+                    Some("heartbeat lost".into()),
+                );
             }
             let lost = {
-                let Ok(mut s) = self.shared.lock() else { continue };
+                let Ok(mut s) = self.shared.lock() else {
+                    continue;
+                };
                 s.roster.prune(Duration::from_secs(STALE_AFTER_SECS))
             };
             for id in lost {
@@ -728,8 +775,12 @@ impl Endpoint {
                 return Ok(());
             }
         };
-        let cb =
-            channel_binding_server(server_conn, EXPORTER_LABEL, &cb_context, CHANNEL_BINDING_LEN)?;
+        let cb = channel_binding_server(
+            server_conn,
+            EXPORTER_LABEL,
+            &cb_context,
+            CHANNEL_BINDING_LEN,
+        )?;
 
         let mut session = Session::new(PushStream::new(raw, stream));
         match first.kind {
@@ -737,7 +788,9 @@ impl Endpoint {
                 // The pairing path never runs `accept_session`; a session is
                 // only ever established over the normal (non-pairing) server
                 // config on the `hello` branch below.
-                let (id, sid) = self.run_pairing(&mut session, cb, peer.ip().to_string()).await?;
+                let (id, sid) = self
+                    .run_pairing(&mut session, cb, peer.ip().to_string())
+                    .await?;
                 self.serve_live(session, id, sid, "inbound").await;
                 Ok(())
             }
@@ -766,7 +819,10 @@ impl Endpoint {
     /// the UI needs to render its QR and start the countdown.
     pub fn start_pairing_offer(&self, ttl_secs: u64) -> Result<QrOffer> {
         let now = chrono_now() as u64;
-        let mut s = self.shared.lock().map_err(|_| NetError::State("poisoned".into()))?;
+        let mut s = self
+            .shared
+            .lock()
+            .map_err(|_| NetError::State("poisoned".into()))?;
         let sid = s.registry.create(now, ttl_secs);
         // Extract the session (its secret) for display; consume keeps it one-time.
         let session = s
@@ -794,7 +850,9 @@ impl Endpoint {
 
     /// Cancel the live offer (its countdown hit zero or the user dismissed it).
     pub fn cancel_pairing_offer(&self) {
-        let Ok(mut s) = self.shared.lock() else { return };
+        let Ok(mut s) = self.shared.lock() else {
+            return;
+        };
         if let Some(sess) = s.active_offer.take() {
             s.registry.cancel(&sess.sid);
         }
@@ -847,7 +905,9 @@ impl Endpoint {
                 s.registry.rate_limited(&peer_ip, now)
             };
             if rate_limited {
-                let _ = session.send_envelope(&auth_failure_envelope("rate_limited")).await;
+                let _ = session
+                    .send_envelope(&auth_failure_envelope("rate_limited"))
+                    .await;
                 self.fail_pairing_offer("", &peer_ip, MessageType::PairBegin, "rate_limited");
                 return Err(NetError::Denied("rate limited".into()));
             }
@@ -859,9 +919,11 @@ impl Endpoint {
                 return Err(NetError::State("poisoned".into()));
             };
             match s.active_offer.take() {
-                Some(offer) if offer.is_live(chrono_now() as u64) => {
-                    Ok((offer.secret.expose().to_vec(), offer.sid.clone(), offer.expires_at))
-                }
+                Some(offer) if offer.is_live(chrono_now() as u64) => Ok((
+                    offer.secret.expose().to_vec(),
+                    offer.sid.clone(),
+                    offer.expires_at,
+                )),
                 Some(offer) => Err(("pairing_expired", offer.sid.clone())),
                 None => Err(("no_active_offer", String::new())),
             }
@@ -895,7 +957,9 @@ impl Endpoint {
             }
         };
 
-        let outcome = self.drive_pairing(session, &mut engine, &peer_ip, "inbound").await?;
+        let outcome = self
+            .drive_pairing(session, &mut engine, &peer_ip, "inbound")
+            .await?;
 
         self.commit_outcome(&outcome)?;
         {
@@ -950,7 +1014,12 @@ impl Endpoint {
         let tcp = match TcpStream::connect(addr).await {
             Ok(t) => t,
             Err(e) => {
-                self.fail_pairing_offer(&qr.sid, &peer_ip, MessageType::PairBegin, "connection_lost");
+                self.fail_pairing_offer(
+                    &qr.sid,
+                    &peer_ip,
+                    MessageType::PairBegin,
+                    "connection_lost",
+                );
                 return Err(NetError::from(e));
             }
         };
@@ -958,7 +1027,12 @@ impl Endpoint {
         let connector = match pairing_client_config(capture.clone()) {
             Ok(cfg) => TlsConnector::from(cfg),
             Err(e) => {
-                self.fail_pairing_offer(&qr.sid, &peer_ip, MessageType::PairBegin, "internal_error");
+                self.fail_pairing_offer(
+                    &qr.sid,
+                    &peer_ip,
+                    MessageType::PairBegin,
+                    "internal_error",
+                );
                 return Err(e);
             }
         };
@@ -967,7 +1041,12 @@ impl Endpoint {
             Err(e) => {
                 // A pairing handshake that will not complete is a lost connection
                 // as far as the user is concerned; the code says which layer.
-                self.fail_pairing_offer(&qr.sid, &peer_ip, MessageType::PairBegin, "connection_lost");
+                self.fail_pairing_offer(
+                    &qr.sid,
+                    &peer_ip,
+                    MessageType::PairBegin,
+                    "connection_lost",
+                );
                 return Err(NetError::from(e));
             }
         };
@@ -980,10 +1059,20 @@ impl Endpoint {
             self.fail_pairing_offer(&qr.sid, &peer_ip, MessageType::PairBegin, "pin_mismatch");
             return Err(NetError::PinMismatch);
         }
-        let cb = match channel_binding_client(stream.get_ref().1, EXPORTER_LABEL, &qr.sid, CHANNEL_BINDING_LEN) {
+        let cb = match channel_binding_client(
+            stream.get_ref().1,
+            EXPORTER_LABEL,
+            &qr.sid,
+            CHANNEL_BINDING_LEN,
+        ) {
             Ok(cb) => cb,
             Err(e) => {
-                self.fail_pairing_offer(&qr.sid, &peer_ip, MessageType::PairBegin, "internal_error");
+                self.fail_pairing_offer(
+                    &qr.sid,
+                    &peer_ip,
+                    MessageType::PairBegin,
+                    "internal_error",
+                );
                 return Err(e);
             }
         };
@@ -1001,7 +1090,9 @@ impl Endpoint {
             expires_at: qr.expires_at,
         };
         let mut engine = PairEngine::claimant(material, self.node.keypair.clone());
-        let outcome = self.drive_pairing(&mut session, &mut engine, &peer_ip, "outbound").await?;
+        let outcome = self
+            .drive_pairing(&mut session, &mut engine, &peer_ip, "outbound")
+            .await?;
         self.commit_outcome(&outcome)?;
         {
             let Ok(mut s) = self.shared.lock() else {
@@ -1041,7 +1132,11 @@ impl Endpoint {
             return Ok(()); // already live
         }
         let (peer_pk, pinned, last_endpoint) = {
-            let store = self.node.store.lock().map_err(|_| NetError::State("store poisoned".into()))?;
+            let store = self
+                .node
+                .store
+                .lock()
+                .map_err(|_| NetError::State("store poisoned".into()))?;
             let device = store
                 .get_device(device_id)
                 .map_err(|_| NetError::Denied("device is not paired".into()))?;
@@ -1050,7 +1145,9 @@ impl Endpoint {
             }
             (
                 device.public_key.clone(),
-                store.pinned_ca_certs().map_err(|e| NetError::State(e.to_string()))?,
+                store
+                    .pinned_ca_certs()
+                    .map_err(|e| NetError::State(e.to_string()))?,
                 device.last_endpoint.clone(),
             )
         };
@@ -1079,7 +1176,12 @@ impl Endpoint {
             );
             NetError::Io(e)
         })?;
-        let cb = channel_binding_client(stream.get_ref().1, EXPORTER_LABEL, SESSION_CB_CONTEXT, CHANNEL_BINDING_LEN)?;
+        let cb = channel_binding_client(
+            stream.get_ref().1,
+            EXPORTER_LABEL,
+            SESSION_CB_CONTEXT,
+            CHANNEL_BINDING_LEN,
+        )?;
         let mut session = Session::new(stream);
         let live = open_session(&self.node, &mut session, &cb, device_id, &peer_pk)
             .await
@@ -1103,7 +1205,9 @@ impl Endpoint {
 
     fn resolve_endpoint(&self, device_id: &str, last_endpoint: Option<&str>) -> Result<SocketAddr> {
         let roster_hit = {
-            let Ok(s) = self.shared.lock() else { return Err(NetError::State("poisoned".into())) };
+            let Ok(s) = self.shared.lock() else {
+                return Err(NetError::State("poisoned".into()));
+            };
             s.roster.get(device_id).and_then(|r| r.endpoint())
         };
         if let Some((ip, port)) = roster_hit {
@@ -1125,7 +1229,9 @@ impl Endpoint {
     /// Politely disconnect a live session: send `disconnect`, then close.
     pub fn disconnect(&self, device_id: &str) {
         let tx = {
-            let Ok(mut s) = self.shared.lock() else { return };
+            let Ok(mut s) = self.shared.lock() else {
+                return;
+            };
             s.senders.remove(device_id).map(|a| a.tx)
         };
         if let Some(tx) = tx {
@@ -1135,7 +1241,11 @@ impl Endpoint {
             // the socket either way, which is what the user asked for.
             let _ = tx.try_send(disconnect_envelope("user_disconnect"));
         }
-        self.set_flag(device_id, DeviceState::Offline, Some("Disconnected locally".into()));
+        self.set_flag(
+            device_id,
+            DeviceState::Offline,
+            Some("Disconnected locally".into()),
+        );
         self.emit_view_for(device_id);
     }
 
@@ -1143,7 +1253,9 @@ impl Endpoint {
     pub fn forget(&self, device_id: &str) -> Result<()> {
         self.close_live(device_id);
         {
-            let Ok(mut s) = self.shared.lock() else { return Err(NetError::State("poisoned".into())) };
+            let Ok(mut s) = self.shared.lock() else {
+                return Err(NetError::State("poisoned".into()));
+            };
             s.roster.forget(device_id);
             s.flags.remove(device_id);
             s.pairing.remove(device_id);
@@ -1154,7 +1266,9 @@ impl Endpoint {
             .map_err(|_| NetError::State("store poisoned".into()))?
             .remove_device(device_id)
             .map_err(|e| NetError::State(e.to_string()))?;
-        self.emit(RuntimeEvent::DeviceRemoved { device_id: device_id.to_string() });
+        self.emit(RuntimeEvent::DeviceRemoved {
+            device_id: device_id.to_string(),
+        });
         Ok(())
     }
 
@@ -1163,8 +1277,13 @@ impl Endpoint {
     pub fn revoke(&self, device_id: &str) -> Result<()> {
         self.close_live(device_id);
         {
-            let Ok(mut s) = self.shared.lock() else { return Err(NetError::State("poisoned".into())) };
-            s.flags.insert(device_id.to_string(), (DeviceState::Unpaired, Some("Revoked".into())));
+            let Ok(mut s) = self.shared.lock() else {
+                return Err(NetError::State("poisoned".into()));
+            };
+            s.flags.insert(
+                device_id.to_string(),
+                (DeviceState::Unpaired, Some("Revoked".into())),
+            );
         }
         self.node
             .store
@@ -1181,7 +1300,9 @@ impl Endpoint {
     pub fn list_devices(&self) -> Vec<DeviceView> {
         let mut ids: Vec<String> = Vec::new();
         {
-            let Ok(s) = self.shared.lock() else { return Vec::new() };
+            let Ok(s) = self.shared.lock() else {
+                return Vec::new();
+            };
             for r in s.roster.list() {
                 if r.device_id != self.node.device_id() && !ids.contains(&r.device_id) {
                     ids.push(r.device_id.clone());
@@ -1221,13 +1342,7 @@ impl Endpoint {
     }
 
     fn view_for(&self, device_id: &str) -> Option<DeviceView> {
-        let record = self
-            .node
-            .store
-            .lock()
-            .ok()?
-            .get_device(device_id)
-            .ok();
+        let record = self.node.store.lock().ok()?.get_device(device_id).ok();
         let shared = self.shared.lock().ok()?;
         let in_roster = shared.roster.get(device_id).cloned();
         let live = {
@@ -1276,7 +1391,9 @@ impl Endpoint {
             DeviceState::Offline
         };
 
-        let note = flag.and_then(|(_, n)| n).or_else(|| revoked.then(|| "Trust revoked".to_string()));
+        let note = flag
+            .and_then(|(_, n)| n)
+            .or_else(|| revoked.then(|| "Trust revoked".to_string()));
 
         let endpoint = in_roster
             .as_ref()
@@ -1297,7 +1414,10 @@ impl Endpoint {
                 .unwrap_or_default(),
             state,
             endpoint,
-            last_seen: record.as_ref().map(|r| r.last_seen).unwrap_or_else(chrono_now),
+            last_seen: record
+                .as_ref()
+                .map(|r| r.last_seen)
+                .unwrap_or_else(chrono_now),
             last_connected_at: record.as_ref().map(|r| r.last_connected_at).unwrap_or(0),
             capabilities: record
                 .as_ref()
@@ -1315,27 +1435,36 @@ impl Endpoint {
     fn register_session(&self, live: LiveSession, endpoint: Option<&str>, direction: &str) {
         let (tx, rx) = mpsc::channel::<Envelope>(CONTROL_QUEUE_DEPTH);
         let (dtx, drx) = mpsc::channel::<Chunk>(DATA_QUEUE_DEPTH);
-        // Both directions of a transfer's traffic get their own bounded queue:
-        // the transfer's frames leave through `frame`, and control frames the
-        // heartbeat arms do not consume arrive on `oreply` for whoever is waiting
-        // on them.
         let (frame_tx, frame_rx) = mpsc::channel::<OutFrame>(DATA_QUEUE_DEPTH);
-        let (oreply, ireply) = mpsc::channel::<Envelope>(CONTROL_QUEUE_DEPTH);
+        let (oreply, ireply) = mpsc::channel::<Inbound>(CONTROL_QUEUE_DEPTH);
         let id = live.device_id.clone();
         let sid = live.session_id.clone();
         let old_tx = {
-            let Ok(mut s) = self.shared.lock() else { return };
-            let old = s
-                .senders
-                .insert(id.clone(), Active { tx, frame_tx });
+            let Ok(mut s) = self.shared.lock() else {
+                return;
+            };
+            let old = s.senders.insert(id.clone(), Active { tx, frame_tx });
             s.sessions.insert(live);
             s.flags.remove(&id);
             s.pairing.remove(&id);
             s.pending_rx.insert(id.clone(), rx);
-            s.data.insert(id.clone(), DataSink { tx: dtx, dropped: 0 });
+            s.data.insert(
+                id.clone(),
+                DataSink {
+                    tx: dtx,
+                    dropped: 0,
+                    to_transfer: false,
+                },
+            );
             s.pending_data_rx.insert(id.clone(), drx);
             s.pending_frame_rx.insert(id.clone(), frame_rx);
-            s.replies.insert(id.clone(), ReplySink { tx: oreply, dropped: 0 });
+            s.replies.insert(
+                id.clone(),
+                ReplySink {
+                    tx: oreply,
+                    dropped: 0,
+                },
+            );
             s.pending_reply_rx.insert(id.clone(), ireply);
             old
         };
@@ -1471,27 +1600,66 @@ impl Endpoint {
         const SUMMARY_MS: u64 = 30_000;
         let now = Self::now_ms();
         let line = {
-            let Ok(mut s) = self.shared.lock() else { return };
+            let Ok(mut s) = self.shared.lock() else {
+                return;
+            };
             // (accepted, refusal reason, running drop total)
             let mut accepted = false;
             let mut reason = "no_consumer";
             let mut dropped_total = 0u64;
-            if let Some(sink) = s.data.get_mut(device_id) {
-                if chunk.data.len() > MAX_ROUTED_CHUNK_BYTES {
-                    reason = "too_large";
-                } else if sink.tx.try_send(chunk).is_err() {
+            // Decide where this chunk belongs before borrowing anything mutably,
+            // so the two possible destinations cannot overlap.
+            let to_transfer = s
+                .data
+                .get(device_id)
+                .map(|d| d.to_transfer)
+                .unwrap_or(false);
+            let has_sink = s.data.contains_key(device_id);
+            if !has_sink {
+                // Nothing consumes this session's data at all.
+            } else if chunk.data.len() > MAX_ROUTED_CHUNK_BYTES {
+                reason = "too_large";
+            } else if to_transfer {
+                // An incoming transfer owns this session's frames right now. They
+                // go into the conversation's own ordered queue, so the file cannot
+                // overtake its completion frame.
+                match s.replies.get_mut(device_id) {
+                    Some(replies) if replies.tx.try_send(Inbound::Data(chunk)).is_ok() => {
+                        accepted = true;
+                    }
+                    Some(replies) => {
+                        replies.dropped += 1;
+                        dropped_total = replies.dropped;
+                        reason = "transfer_queue_full";
+                    }
+                    None => reason = "no_consumer",
+                }
+            } else {
+                // `has_sink` was checked above.
+                let sink = s.data.get_mut(device_id).expect("checked");
+                if sink.tx.try_send(chunk).is_err() {
                     reason = "queue_full";
                 } else {
                     accepted = true;
                 }
+            }
+            if let Some(sink) = s.data.get_mut(device_id) {
                 if !accepted {
                     sink.dropped += 1;
                 }
-                dropped_total = sink.dropped;
+                if dropped_total == 0 {
+                    dropped_total = sink.dropped;
+                }
             }
             let local = self.node.device_id();
             let t = s.traces.entry(sid.to_string()).or_insert_with(|| {
-                SessionTrace::new(sid.to_string(), local, device_id.to_string(), direction, now)
+                SessionTrace::new(
+                    sid.to_string(),
+                    local,
+                    device_id.to_string(),
+                    direction,
+                    now,
+                )
             });
             let event = if accepted {
                 let before = t.data_recv;
@@ -1515,17 +1683,34 @@ impl Endpoint {
     }
 
     /// Pass a control frame the heartbeat arms did not consume to the caller that
-    /// is waiting on it, if one holds this session's reply queue.
+    /// is waiting on it, and publish the two kinds an application must act on.
     ///
     /// `try_send`, never `send().await`: this runs on the task that reads the
     /// socket, and parking there would stop the session from answering pings. If
-    /// the queue is full the envelope is counted and dropped, and the waiting
-    /// sender reports a timeout instead of this task silently stalling.
+    /// the queue is full the frame is counted and dropped, and the waiting
+    /// transfer reports a timeout instead of this task silently stalling.
+    ///
+    /// An offer is published whether or not anything is reading the queue: the
+    /// decision belongs to a human, and the frame itself is not consumed by the
+    /// event, so a later receiver still sees the rest of the conversation.
     fn forward_reply(&self, sid: &str, device_id: &str, direction: &str, env: Envelope) {
+        let kind = env.kind;
+        if kind == MessageType::TransferBegin {
+            // The offer is delivered to the application, once. It is not queued as
+            // well: a receiver is handed the announced payload explicitly, and a
+            // frame it has already been told about must not come back later looking
+            // like a second transfer.
+            self.publish_offer(device_id, &env);
+            return;
+        } else if kind == MessageType::TransferCancel {
+            self.publish_cancel(device_id, &env);
+        }
         let dropped = {
-            let Ok(mut s) = self.shared.lock() else { return };
+            let Ok(mut s) = self.shared.lock() else {
+                return;
+            };
             match s.replies.get_mut(device_id) {
-                Some(sink) if sink.tx.try_send(env).is_ok() => {
+                Some(sink) if sink.tx.try_send(Inbound::Control(env)).is_ok() => {
                     s.traces
                         .entry(sid.to_string())
                         .or_insert_with(|| {
@@ -1555,6 +1740,94 @@ impl Endpoint {
         }
     }
 
+    /// Hand the sender's claim to the application, unchanged and unverified. The
+    /// name and size in here are what the peer says they are; the UI shows them so
+    /// the user can judge, and the receiver checks them against the bytes that
+    /// actually arrive.
+    fn publish_offer(&self, device_id: &str, env: &Envelope) {
+        let Ok(p) = serde_json::from_value::<TransferBeginPayload>(env.payload.clone()) else {
+            eprintln!(
+                "udb-transfer ts={} peer={device_id} ev=malformed_begin",
+                Self::now_ms()
+            );
+            return;
+        };
+        self.emit(RuntimeEvent::TransferOffered {
+            device_id: device_id.to_string(),
+            stream_id: p.stream_id,
+            name: p.name,
+            size: p.size,
+            chunk_size: p.chunk_size,
+            file_sha256: p.file_sha256,
+            resume_from: p.resume_from,
+        });
+    }
+
+    fn publish_cancel(&self, device_id: &str, env: &Envelope) {
+        let Some(stream_id) = env.payload.get("stream_id").and_then(|v| v.as_u64()) else {
+            return;
+        };
+        self.emit(RuntimeEvent::TransferCancelled {
+            device_id: device_id.to_string(),
+            stream_id,
+        });
+    }
+
+    /// Take the incoming half of a transfer conversation: the session's reply
+    /// queue, and sole say over where its data frames go.
+    ///
+    /// While this is held, inbound chunks are routed into the same ordered queue
+    /// as the conversation's control frames, so a file's data cannot pass its own
+    /// `transfer_complete`. Taking it also takes the outbound seam's queue, which
+    /// is what makes "one transfer conversation per session at a time" a fact: a
+    /// second caller - in either direction - gets `None`.
+    pub async fn transfer_receiver(self: &Arc<Self>, device_id: &str) -> Option<SessionIo> {
+        let frame_tx = {
+            let Ok(s) = self.shared.lock() else {
+                return None;
+            };
+            let a = s.senders.get(device_id)?;
+            a.frame_tx.clone()
+        };
+        let claimed_routing = {
+            let Ok(mut s) = self.shared.lock() else {
+                return None;
+            };
+            match s.data.get_mut(device_id) {
+                Some(sink) => {
+                    sink.to_transfer = true;
+                    true
+                }
+                None => false,
+            }
+        };
+        if !claimed_routing {
+            return None;
+        }
+        let reply_rx = {
+            let Ok(mut s) = self.shared.lock() else {
+                return None;
+            };
+            s.pending_reply_rx.remove(device_id)
+        };
+        let Some(reply_rx) = reply_rx else {
+            // Nothing to read from: give the routing back exactly as we found it.
+            if let Ok(mut s) = self.shared.lock() {
+                if let Some(sink) = s.data.get_mut(device_id) {
+                    sink.to_transfer = false;
+                }
+            }
+            return None;
+        };
+        Some(SessionIo {
+            endpoint: Arc::clone(self),
+            device_id: device_id.to_string(),
+            frame_tx,
+            reply_rx: Some(reply_rx),
+            owns_incoming: true,
+        })
+    }
+
     /// Take the transfer conversation for a live session, or `None` when no
     /// session is live or another transfer already holds it.
     ///
@@ -1565,12 +1838,16 @@ impl Endpoint {
     /// next transfer on the same session works.
     pub async fn transfer_io(self: &Arc<Self>, device_id: &str) -> Option<SessionIo> {
         let frame_tx = {
-            let Ok(s) = self.shared.lock() else { return None };
+            let Ok(s) = self.shared.lock() else {
+                return None;
+            };
             let a = s.senders.get(device_id)?;
             a.frame_tx.clone()
         };
         let reply_rx = {
-            let Ok(mut s) = self.shared.lock() else { return None };
+            let Ok(mut s) = self.shared.lock() else {
+                return None;
+            };
             s.pending_reply_rx.remove(device_id)
         }?;
         Some(SessionIo {
@@ -1578,6 +1855,7 @@ impl Endpoint {
             device_id: device_id.to_string(),
             frame_tx,
             reply_rx: Some(reply_rx),
+            owns_incoming: false,
         })
     }
 
@@ -1586,7 +1864,9 @@ impl Endpoint {
     /// taking it means this side is the one applying backpressure.
     pub async fn data_frames(&self, device_id: &str) -> Option<mpsc::Receiver<Chunk>> {
         let parked = {
-            let Ok(mut s) = self.shared.lock() else { return None };
+            let Ok(mut s) = self.shared.lock() else {
+                return None;
+            };
             s.pending_data_rx.remove(device_id)
         };
         if parked.is_some() {
@@ -1598,7 +1878,9 @@ impl Endpoint {
     }
 
     fn touch(&self, device_id: &str, session_id: &str) {
-        let Ok(mut s) = self.shared.lock() else { return };
+        let Ok(mut s) = self.shared.lock() else {
+            return;
+        };
         if let Some(mut sess) = s.sessions.remove(device_id) {
             if sess.session_id == session_id {
                 sess.last_seen_beat = Instant::now();
@@ -1652,8 +1934,14 @@ impl Endpoint {
     /// down a newer one.
     fn close_peer(&self, device_id: &str, session_id: &str) {
         let owned = {
-            let Ok(mut s) = self.shared.lock() else { return };
-            if s.sessions.get(device_id).map(|x| x.session_id == session_id).unwrap_or(false) {
+            let Ok(mut s) = self.shared.lock() else {
+                return;
+            };
+            if s.sessions
+                .get(device_id)
+                .map(|x| x.session_id == session_id)
+                .unwrap_or(false)
+            {
                 s.senders.remove(device_id);
                 s.sessions.remove(device_id);
                 s.data.remove(device_id);
@@ -1669,7 +1957,11 @@ impl Endpoint {
         };
         if owned {
             self.trace_close(session_id, "peer_socket_closed", "peer");
-            self.set_flag(device_id, DeviceState::Offline, Some("Peer disconnected".into()));
+            self.set_flag(
+                device_id,
+                DeviceState::Offline,
+                Some("Peer disconnected".into()),
+            );
             self.emit_view_for(device_id);
         }
     }
@@ -1734,7 +2026,9 @@ impl Endpoint {
     ) {
         let now = Self::now_ms();
         let line = {
-            let Ok(mut s) = self.shared.lock() else { return };
+            let Ok(mut s) = self.shared.lock() else {
+                return;
+            };
             let local = self.node.device_id();
             let t = s.traces.entry(sid.to_string()).or_insert_with(|| {
                 SessionTrace::new(sid.to_string(), local, peer.to_string(), direction, now)
@@ -1750,7 +2044,9 @@ impl Endpoint {
     fn trace_rekey(&self, from: &str, to: &str, peer: &str, direction: &str, event: &str) {
         let now = Self::now_ms();
         let line = {
-            let Ok(mut s) = self.shared.lock() else { return };
+            let Ok(mut s) = self.shared.lock() else {
+                return;
+            };
             let local = self.node.device_id();
             let mut t = s.traces.remove(from).unwrap_or_else(|| {
                 SessionTrace::new(to.to_string(), local, peer.to_string(), direction, now)
@@ -1769,7 +2065,9 @@ impl Endpoint {
         const SUMMARY_MS: u64 = 30_000;
         let now = Self::now_ms();
         let line = {
-            let Ok(mut s) = self.shared.lock() else { return };
+            let Ok(mut s) = self.shared.lock() else {
+                return;
+            };
             let local = self.node.device_id();
             let t = s.traces.entry(sid.to_string()).or_insert_with(|| {
                 SessionTrace::new(sid.to_string(), local, peer.to_string(), direction, now)
@@ -1820,7 +2118,9 @@ impl Endpoint {
     fn trace_close(&self, sid: &str, reason: &str, side: &str) {
         let now = Self::now_ms();
         let line = {
-            let Ok(mut s) = self.shared.lock() else { return };
+            let Ok(mut s) = self.shared.lock() else {
+                return;
+            };
             match s.traces.get_mut(sid) {
                 Some(t) => {
                     t.closed_at_ms = Some(now);
@@ -1844,9 +2144,22 @@ impl Endpoint {
     /// peer's device id once known, and a coarse code. The pairing secret,
     /// SPAKE2+ material and certificate bytes never appear here, and nothing is
     /// sent to the peer from it.
-    fn fail_pairing(&self, engine: &PairEngine, peer_ip: &str, message_type: MessageType, code: &str) {
+    fn fail_pairing(
+        &self,
+        engine: &PairEngine,
+        peer_ip: &str,
+        message_type: MessageType,
+        code: &str,
+    ) {
         let device_id = engine.peer_info().map(|p| p.device_id);
-        self.fail_pairing_at(engine.sid(), engine.phase_name(), device_id, peer_ip, message_type, code);
+        self.fail_pairing_at(
+            engine.sid(),
+            engine.phase_name(),
+            device_id,
+            peer_ip,
+            message_type,
+            code,
+        );
     }
 
     /// Same, for a failure with no inbound frame (timeout or the socket closing).
@@ -1883,7 +2196,11 @@ impl Endpoint {
     /// never lives inside an async generator (which would make the caller's
     /// future non-`Send`).
     fn commit_outcome(&self, outcome: &PairedOutcome) -> Result<()> {
-        let store = self.node.store.lock().map_err(|_| NetError::State("store poisoned".into()))?;
+        let store = self
+            .node
+            .store
+            .lock()
+            .map_err(|_| NetError::State("store poisoned".into()))?;
         commit_paired(&store, outcome, chrono_now())
     }
 
@@ -1915,7 +2232,9 @@ impl Endpoint {
             while let Some(e) = outbox.pop_front() {
                 if e.kind == MessageType::SessionReady {
                     let now = Self::now_ms();
-                    self.trace(&psid, "", direction, "ready_sent", |t| t.ready_sent_ms = Some(now));
+                    self.trace(&psid, "", direction, "ready_sent", |t| {
+                        t.ready_sent_ms = Some(now)
+                    });
                 }
                 if let Err(err) = session.send_envelope(&e).await {
                     // The socket died while we were flushing our own frame, so
@@ -1942,14 +2261,18 @@ impl Endpoint {
             };
             if env.kind == MessageType::SessionReady {
                 let now = Self::now_ms();
-                self.trace(&psid, "", direction, "ready_recv", |t| t.ready_recv_ms = Some(now));
+                self.trace(&psid, "", direction, "ready_recv", |t| {
+                    t.ready_recv_ms = Some(now)
+                });
             }
 
             let step = match engine.on_envelope(&env) {
                 Ok(s) => s,
                 Err(e) => {
                     self.fail_pairing(engine, peer_ip, env.kind, "invalid_transition");
-                    let _ = session.send_envelope(&auth_failure_envelope("pairing_failed")).await;
+                    let _ = session
+                        .send_envelope(&auth_failure_envelope("pairing_failed"))
+                        .await;
                     self.clear_pairing_for(engine);
                     return Err(e);
                 }
@@ -1974,7 +2297,9 @@ impl Endpoint {
                 while let Some(e) = outbox.pop_front() {
                     if e.kind == MessageType::SessionReady {
                         let now = Self::now_ms();
-                        self.trace(&psid, "", direction, "ready_sent", |t| t.ready_sent_ms = Some(now));
+                        self.trace(&psid, "", direction, "ready_sent", |t| {
+                            t.ready_sent_ms = Some(now)
+                        });
                     }
                     if let Err(err) = session.send_envelope(&e).await {
                         self.fail_pairing_no_message(engine, peer_ip, "connection_lost");
@@ -1995,7 +2320,9 @@ impl Endpoint {
                 // once the peer's identity is known. A later `awaiting_user`
                 // means the engine is waiting on the peer's message, not us, so
                 // the loop simply keeps reading inbound.
-                let Some(peer) = engine.peer_info().filter(|_| !consented) else { continue };
+                let Some(peer) = engine.peer_info().filter(|_| !consented) else {
+                    continue;
+                };
                 consented = true;
                 self.set_pairing_state(&peer, DeviceState::AwaitingApproval);
                 self.emit(RuntimeEvent::PairingRequested { peer: peer.clone() });
@@ -2102,7 +2429,8 @@ impl Endpoint {
 // ---------- helpers ----------
 
 fn payload<T: serde::de::DeserializeOwned>(e: &Envelope) -> Result<T> {
-    serde_json::from_value(e.payload.clone()).map_err(|_| NetError::State("malformed payload".into()))
+    serde_json::from_value(e.payload.clone())
+        .map_err(|_| NetError::State("malformed payload".into()))
 }
 
 /// Read exactly one framed message from the raw stream, returning its encoded
@@ -2117,11 +2445,17 @@ where
     let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
     let kind = FrameKind::from_u8(header[4])?;
     if len > kind.limit() {
-        return Err(NetError::Proto(ProtoError::TooLarge { len, limit: kind.limit() }));
+        return Err(NetError::Proto(ProtoError::TooLarge {
+            len,
+            limit: kind.limit(),
+        }));
     }
     let mut payload = vec![0u8; len];
     if len > 0 {
-        stream.read_exact(&mut payload).await.map_err(NetError::Io)?;
+        stream
+            .read_exact(&mut payload)
+            .await
+            .map_err(NetError::Io)?;
     }
     let mut raw = header.to_vec();
     raw.extend_from_slice(&payload);
@@ -2141,7 +2475,10 @@ struct PushStream<S> {
 
 impl<S> PushStream<S> {
     fn new(pushed: Vec<u8>, inner: S) -> Self {
-        Self { pending: VecDeque::from(pushed), inner }
+        Self {
+            pending: VecDeque::from(pushed),
+            inner,
+        }
     }
 }
 
@@ -2199,7 +2536,14 @@ fn firewall_diagnostic(port: u16) -> Option<String> {
              protocol=UDP localport=5353."
         );
         let Ok(show) = std::process::Command::new("netsh")
-            .args(["advfirewall", "firewall", "show", "rule", "name=all", "dir=in"])
+            .args([
+                "advfirewall",
+                "firewall",
+                "show",
+                "rule",
+                "name=all",
+                "dir=in",
+            ])
             .output()
         else {
             return Some(guidance);
@@ -2209,13 +2553,16 @@ fn firewall_diagnostic(port: u16) -> Option<String> {
             .args(["advfirewall", "show", "allprofiles", "state"])
             .output()
             .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains("on"))
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .to_lowercase()
+                    .contains("on")
+            })
             .unwrap_or(true);
         if !enabled {
             return None;
         }
-        let covered =
-            text.contains(&format!("localport={port}")) || text.contains("localport any");
+        let covered = text.contains(&format!("localport={port}")) || text.contains("localport any");
         if covered {
             None
         } else {
@@ -2240,19 +2587,51 @@ pub struct SessionIo {
     endpoint: Arc<Endpoint>,
     device_id: String,
     frame_tx: mpsc::Sender<OutFrame>,
-    reply_rx: Option<mpsc::Receiver<Envelope>>,
+    reply_rx: Option<mpsc::Receiver<Inbound>>,
+    /// True when this seam is the incoming half: it took the session's data
+    /// routing as well as its reply queue, and must give both back.
+    owns_incoming: bool,
 }
 
 impl Drop for SessionIo {
     fn drop(&mut self) {
-        // Give the reply queue back so the next transfer on this session can
-        // take it. If the session is gone there is nothing to hand back to.
-        let Some(rx) = self.reply_rx.take() else { return };
+        // Give the queues back so the next transfer on this session - in either
+        // direction - can take them. If the session is gone there is nothing to
+        // hand back to, and inbound chunks fall back to the M0 consumer's queue.
+        if self.owns_incoming {
+            if let Ok(mut s) = self.endpoint.shared.lock() {
+                if let Some(sink) = s.data.get_mut(&self.device_id) {
+                    sink.to_transfer = false;
+                }
+            }
+        }
+        let Some(rx) = self.reply_rx.take() else {
+            return;
+        };
         if let Ok(mut s) = self.endpoint.shared.lock() {
             if s.sessions.get(&self.device_id).is_some() {
                 s.pending_reply_rx.insert(self.device_id.clone(), rx);
             }
         }
+    }
+}
+
+impl SessionIo {
+    /// Refuse an incoming offer: no acceptance means the sender is not allowed to
+    /// put a single data frame on the wire, and this side has written nothing.
+    pub async fn decline_offer(&mut self, stream_id: u64, reason: &str) -> Result<()> {
+        let env = Envelope::new(
+            MessageType::TransferAccept,
+            format!("accept-{stream_id}"),
+            0,
+            serde_json::to_value(TransferAcceptPayload {
+                stream_id,
+                accepted: false,
+                reason: Some(reason.to_string()),
+            })
+            .map_err(NetError::Json)?,
+        );
+        self.send_env(&env).await
     }
 }
 
@@ -2274,7 +2653,7 @@ impl TransferIo for SessionIo {
     async fn recv_inbound(&mut self) -> Result<Inbound> {
         match self.reply_rx.as_mut() {
             Some(rx) => match rx.recv().await {
-                Some(env) => Ok(Inbound::Control(env)),
+                Some(frame) => Ok(frame),
                 None => Err(NetError::Closed),
             },
             None => Err(NetError::State("transfer io already consumed".into())),

@@ -26,19 +26,23 @@ universal-device-bridge/
 
 ## Status
 
-Phase 0 (foundation) only: identity, protocol, networking skeleton, storage, design system, and both app shells. The six product systems are specified but not yet implemented. See [DEVELOPMENT.md](./DEVELOPMENT.md) for the phase plan and [PROTOCOL.md](./PROTOCOL.md) for the wire format.
+Phase 1 (device ecosystem) is complete and Phase 2 is underway: QR pairing with SPAKE2+ and certificate pinning, a live authenticated session with heartbeats, and real file transfer in **both** directions between the Windows desktop app and the Android app, each side hashing the bytes itself and each receiver deciding before a byte moves. Clipboard, notifications, media control, shared folders and device management are specified but not yet implemented. See [DEVELOPMENT.md](./DEVELOPMENT.md) for the phase plan and [PROTOCOL.md](./PROTOCOL.md) for the wire format.
 
-### Verified builds (this machine, 2026-11-01)
+### Verified builds (this machine, 2026-11-02)
 
-- **Rust workspace** — `cargo test --workspace`: **14 tests pass**
-  (`udb-proto` 6, `udb-core` 3, `udb-net` 5). `udb-net` includes a real TLS
-  handshake with certificate pinning, a wrong-pin rejection test, and a chunked
-  file transfer with SHA-256 integrity + resume, all over an in-memory socket.
+- **Rust workspace** — `cargo test --workspace`: **163 tests pass, 0 fail**,
+  including a real TLS handshake with certificate pinning, a wrong-pin rejection
+  test, the pairing transcript, live-session frame demultiplexing, and transfer
+  tests that cover both directions, the accept gate, corrupted and reordered
+  chunks, and every refusal path.
 - **Desktop** — `npm run build` (tsc + Vite) succeeds; `cargo build` produces
   `apps/desktop/src-tauri/target/debug/desktop.exe`.
 - **Android** — `./gradlew assembleDebug testDebugUnitTest` is **BUILD
-  SUCCESSFUL**: `app-debug.apk` (~9.4 MB) and 3 JVM tests pass, including the
+  SUCCESSFUL**: `app-debug.apk` (~33 MB) and 135 JVM tests pass, including the
   shared framing vector `00000002016869` proving the Kotlin mirror matches Rust.
+- **Between the two real apps** — text, 1 MiB and 32 MiB files verified in both
+  directions with matching SHA-256 on each side, checked afterwards by
+  `Get-FileHash` and by the device's own `sha256sum`, not by the apps.
 
 
 ## Build prerequisites

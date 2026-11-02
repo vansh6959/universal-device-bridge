@@ -610,6 +610,11 @@ class SessionConnection private constructor(
     var state: DeviceState = DeviceState.CONNECTED
         private set
 
+    /** Still able to carry a frame. A session whose pipe died is history, not a
+     * connection: callers must not queue bytes onto it. */
+    val socketOpen: Boolean
+        get() = state == DeviceState.CONNECTED && pipe.isOpen
+
     /**
      * Bounded hand-off buffer between the single reader and whoever consumes
      * chunks. Its capacity is the whole memory ceiling for inbound data on a
@@ -643,6 +648,30 @@ class SessionConnection private constructor(
 
     /** Put one transfer frame (an acceptance or a result) on the session. */
     fun sendTransferFrame(envelope: Protocol.Envelope) = send(envelope)
+
+    /**
+     * Answers to a transfer this side started: the peer's acceptance, then its
+     * verdict. Bounded and short because one conversation produces two.
+     */
+    private val transferReplies =
+        java.util.concurrent.ArrayBlockingQueue<Protocol.Envelope>(4)
+
+    /** The peer's next answer to our offer, or null after the wait. */
+    fun takeTransferReply(timeoutMillis: Long): Protocol.Envelope? =
+        transferReplies.poll(timeoutMillis, java.util.concurrent.TimeUnit.MILLISECONDS)
+
+    /**
+     * Put one file chunk on the session as a data frame. It goes through the same
+     * serialized writer as every other frame, so a chunk cannot splice into the
+     * middle of a ping or a pong.
+     */
+    fun sendTransferChunk(payload: ByteArray) {
+        try {
+            pipe.sendDataFrame(payload)
+        } catch (e: IOException) {
+            transition(DeviceState.RECONNECTING, "write failed")
+        }
+    }
 
     /** The stream id a transfer frame refers to, or null when it carries none. */
     fun streamIdOf(envelope: Protocol.Envelope): Long? =
@@ -700,7 +729,12 @@ class SessionConnection private constructor(
                     streamIdOf(envelope)?.let { cancelledStreams.add(it) }
                     trace.emit("transfer_cancel_recv")
                 }
-                Protocol.TYPE_TRANSFER_RESULT, Protocol.TYPE_TRANSFER_ACCEPT,
+                Protocol.TYPE_TRANSFER_ACCEPT, Protocol.TYPE_TRANSFER_RESULT -> {
+                    // Answers to a transfer this side started. The reader only
+                    // hands them over; the sender decides what they mean.
+                    trace.emit(if (kind == Protocol.TYPE_TRANSFER_ACCEPT) "transfer_accept" else "transfer_result")
+                    if (!transferReplies.offer(envelope)) trace.emit("transfer_reply_dropped")
+                }
                 Protocol.TYPE_TRANSFER_COMPLETE -> Unit
                 Protocol.TYPE_DISCONNECT -> {
                     trace.emit("disconnect_recv")

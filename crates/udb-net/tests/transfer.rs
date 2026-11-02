@@ -12,7 +12,8 @@ use std::time::Duration;
 use tokio::io::duplex;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use udb_net::transfer::{
-    receive_file, sanitize_transfer_name, send_transfer, TransferRequest, TransferStage,
+    receive_announced_file, receive_file, sanitize_transfer_name, send_transfer, TransferRequest,
+    TransferStage,
 };
 use udb_net::{
     client_config, server_config, server_name, sha256_hex, Inbound, NetError, Session, TlsIdentity,
@@ -34,7 +35,8 @@ async fn tls_pair() -> (Client, Server) {
     let server_id = TlsIdentity::generate().unwrap();
     let (client_io, server_io) = duplex(64 * 1024);
     let acceptor = TlsAcceptor::from(server_config(&server_id).unwrap());
-    let connector = TlsConnector::from(client_config(std::slice::from_ref(&server_id.ca_der)).unwrap());
+    let connector =
+        TlsConnector::from(client_config(std::slice::from_ref(&server_id.ca_der)).unwrap());
     let (srv, cli) = tokio::join!(
         acceptor.accept(server_io),
         connector.connect(server_name(), client_io)
@@ -78,7 +80,13 @@ fn silent(_: &udb_net::transfer::TransferProgress) {}
 // Hand-built protocol frames, so each receiver rule can be tested on its own.
 // ---------------------------------------------------------------------------
 
-fn begin_frame(stream_id: u64, name: &str, declared_size: u64, chunk_size: u32, sha: &str) -> Envelope {
+fn begin_frame(
+    stream_id: u64,
+    name: &str,
+    declared_size: u64,
+    chunk_size: u32,
+    sha: &str,
+) -> Envelope {
     let p = TransferBeginPayload {
         stream_id,
         name: name.to_string(),
@@ -149,7 +157,11 @@ async fn read_begin(s: &mut Server) -> TransferBeginPayload {
 
 async fn read_accept(s: &mut Client) -> TransferAcceptPayload {
     let env = s.next_envelope().await.unwrap();
-    assert_eq!(env.kind, MessageType::TransferAccept, "the gate must answer");
+    assert_eq!(
+        env.kind,
+        MessageType::TransferAccept,
+        "the gate must answer"
+    );
     serde_json::from_value(env.payload).unwrap()
 }
 
@@ -204,18 +216,30 @@ async fn no_file_byte_crosses_before_the_receiver_accepts() {
     let b = read_begin(&mut server).await;
     assert_eq!(b.stream_id, 11);
     assert_eq!(b.size, payload.len() as u64);
-    assert_eq!(b.file_sha256, sha256_hex(&payload), "metadata must be complete");
+    assert_eq!(
+        b.file_sha256,
+        sha256_hex(&payload),
+        "metadata must be complete"
+    );
 
     // The sender has the bytes and the digest and must still be holding them.
     assert_no_chunk(&mut server, Duration::from_millis(250)).await;
 
-    server.send_envelope(&accept_frame(11, true, None)).await.unwrap();
+    server
+        .send_envelope(&accept_frame(11, true, None))
+        .await
+        .unwrap();
     match server.next_inbound().await.unwrap() {
         Inbound::Data(c) => assert_eq!(c.data, payload),
         Inbound::Control(e) => panic!("expected the first chunk, got {:?}", e.kind),
     }
     server
-        .send_envelope(&result_frame(11, true, &sha256_hex(&payload), payload.len() as u64))
+        .send_envelope(&result_frame(
+            11,
+            true,
+            &sha256_hex(&payload),
+            payload.len() as u64,
+        ))
         .await
         .unwrap();
     let report = send.await.unwrap().unwrap();
@@ -239,7 +263,10 @@ async fn a_declined_transfer_sends_no_bytes_and_names_the_reason() {
         .unwrap();
 
     let text = send.await.unwrap().unwrap_err().to_string();
-    assert!(text.contains("user declined"), "reason must reach the sender: {text}");
+    assert!(
+        text.contains("user declined"),
+        "reason must reach the sender: {text}"
+    );
     assert_no_chunk(&mut server, Duration::from_millis(200)).await;
 }
 
@@ -252,17 +279,17 @@ async fn a_sender_that_never_hears_back_times_out_instead_of_hanging() {
     req.accept_timeout = SHORT;
 
     let mut sink = silent;
-    let err = tokio::join!(
-        send_transfer(&mut client, &req, &mut sink),
-        async {
-            // Read the begin frame so it is buffered on the peer side, then say nothing.
-            let _ = read_begin(&mut server).await;
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        },
-    )
+    let err = tokio::join!(send_transfer(&mut client, &req, &mut sink), async {
+        // Read the begin frame so it is buffered on the peer side, then say nothing.
+        let _ = read_begin(&mut server).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    },)
     .0
     .unwrap_err();
-    assert!(matches!(err, NetError::Timeout), "expected a timeout, got {err:?}");
+    assert!(
+        matches!(err, NetError::Timeout),
+        "expected a timeout, got {err:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -272,7 +299,9 @@ async fn a_sender_that_never_hears_back_times_out_instead_of_hanging() {
 #[tokio::test]
 async fn a_small_text_file_transfers_and_both_digests_match() {
     let dir = tempfile::tempdir().unwrap();
-    let payload = "transfer over the authenticated session\n".repeat(40).into_bytes();
+    let payload = "transfer over the authenticated session\n"
+        .repeat(40)
+        .into_bytes();
     let src = write_temp(dir.path(), "note.txt", &payload);
     let dest = dir.path().join("note.txt");
     let (mut client, mut server) = tls_pair().await;
@@ -286,9 +315,15 @@ async fn a_small_text_file_transfers_and_both_digests_match() {
     let received = got.unwrap();
 
     assert_eq!(report.sha256, sha256_hex(&payload));
-    assert_eq!(received.sha256, report.sha256, "both sides must agree independently");
+    assert_eq!(
+        received.sha256, report.sha256,
+        "both sides must agree independently"
+    );
     assert!(report.verified, "the receiver's verdict must be verified");
-    assert_eq!(report.received_sha256, report.sha256, "the result must carry the receiver's digest");
+    assert_eq!(
+        report.received_sha256, report.sha256,
+        "the result must carry the receiver's digest"
+    );
     assert_eq!(received.size, payload.len() as u64);
     assert_eq!(std::fs::read(&received.path).unwrap(), payload);
     assert_left_nothing(dir.path(), "note.txt.part");
@@ -310,13 +345,198 @@ async fn an_empty_file_transfers_and_verifies() {
     let received = got.unwrap();
     assert_eq!(report.size, 0);
     assert_eq!(
-        received.sha256,
-        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        received.sha256, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         "the published digest of the empty input"
     );
     assert_eq!(report.sha256, received.sha256);
     assert!(report.verified);
     assert_eq!(std::fs::read(&received.path).unwrap(), Vec::<u8>::new());
+}
+
+#[tokio::test]
+async fn an_announced_transfer_is_received_and_reports_real_progress() {
+    // The entry point the desktop application uses: the offer has already been
+    // shown to a human, so this starts from the metadata and reports the bytes it
+    // has actually written.
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("announced.bin");
+    let payload: Vec<u8> = (0..40_000u32).map(|i| (i % 131) as u8).collect();
+    let sha = sha256_hex(&payload);
+    let (mut client, mut server) = tls_pair().await;
+
+    let begin = udb_proto::messages::TransferBeginPayload {
+        stream_id: 60,
+        name: "announced.bin".into(),
+        size: payload.len() as u64,
+        chunk_size: 8 * 1024,
+        file_sha256: sha.clone(),
+        resume_from: 0,
+        mime: None,
+    };
+    let mut marks: Vec<u64> = Vec::new();
+    let mut note = |done: u64| marks.push(done);
+    let (_, recv_res) = tokio::join!(
+        async {
+            for (seq, piece) in payload.chunks(8 * 1024).enumerate() {
+                let offset = seq as u64 * 8 * 1024;
+                let last = (offset as usize + piece.len()) == payload.len();
+                client
+                    .send_chunk(&Chunk::new(60, seq as u64, offset, piece.to_vec(), last))
+                    .await
+                    .unwrap();
+            }
+            client
+                .send_envelope(&complete_frame(60, &sha))
+                .await
+                .unwrap();
+        },
+        receive_announced_file(
+            &mut server,
+            &begin,
+            &dest,
+            udb_net::DEFAULT_IDLE_TIMEOUT,
+            &mut note,
+        ),
+    );
+    let received = recv_res.unwrap();
+    assert_eq!(received.sha256, sha);
+    assert_eq!(received.size, payload.len() as u64);
+    assert_eq!(marks.len(), 5, "one report per chunk: {marks:?}");
+    assert_eq!(*marks.last().unwrap(), payload.len() as u64);
+    assert_eq!(std::fs::read(&received.path).unwrap(), payload);
+}
+
+#[tokio::test]
+async fn an_announced_empty_file_is_published_after_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("nothing.bin");
+    let (mut client, mut server) = tls_pair().await;
+    let empty_sha = sha256_hex(b"");
+    let begin = udb_proto::messages::TransferBeginPayload {
+        stream_id: 61,
+        name: "nothing.bin".into(),
+        size: 0,
+        chunk_size: 4096,
+        file_sha256: empty_sha.clone(),
+        resume_from: 0,
+        mime: None,
+    };
+
+    let mut drop_note = |_done: u64| {};
+    let (_, recv_res) = tokio::join!(
+        async {
+            client
+                .send_chunk(&Chunk::new(61, 0, 0, Vec::new(), true))
+                .await
+                .unwrap();
+            client
+                .send_envelope(&complete_frame(61, &empty_sha))
+                .await
+                .unwrap();
+        },
+        receive_announced_file(
+            &mut server,
+            &begin,
+            &dest,
+            udb_net::DEFAULT_IDLE_TIMEOUT,
+            &mut drop_note,
+        ),
+    );
+    let received = recv_res.unwrap();
+    assert_eq!(received.sha256, empty_sha);
+    assert_eq!(received.size, 0);
+    assert!(received.path.exists());
+}
+
+#[tokio::test]
+async fn an_announced_file_whose_sender_vanished_stops_waiting_and_publishes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("never-arrives.bin");
+    let (mut client, mut server) = tls_pair().await;
+    let begin = udb_proto::messages::TransferBeginPayload {
+        stream_id: 66,
+        name: "never-arrives.bin".into(),
+        size: 4,
+        chunk_size: 4096,
+        file_sha256: sha256_hex(b"1234"),
+        resume_from: 0,
+        mime: None,
+    };
+
+    // The offer was accepted, so this side is committed to receiving - and the
+    // sender then says nothing at all. Waiting forever would keep the session's
+    // receive queue claimed by a transfer that will never produce a byte.
+    let mut drop_note = |_done: u64| {};
+    let recv_res = receive_announced_file(&mut server, &begin, &dest, SHORT, &mut drop_note).await;
+    let err = recv_res.unwrap_err();
+    assert!(matches!(err, NetError::Timeout), "got {err:?}");
+    assert!(!dest.exists(), "a timed-out receive must publish nothing");
+    assert!(
+        dir.path()
+            .read_dir()
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .count()
+            == 0,
+        "not even a staged file may survive"
+    );
+    // The peer is told twice: first that this side said yes, then that the file
+    // it promised never came. Reading both keeps the sender from guessing.
+    let gate = client.next_envelope().await.unwrap();
+    assert_eq!(gate.kind, MessageType::TransferAccept);
+    let verdict = client.next_envelope().await.unwrap();
+    assert_eq!(verdict.kind, MessageType::TransferResult);
+    assert_eq!(
+        verdict.payload.get("verified").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+}
+
+#[tokio::test]
+async fn an_announced_transfer_refuses_a_chunk_from_another_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("crossed.bin");
+    let payload = b"1234".to_vec();
+    let sha = sha256_hex(&payload);
+    let (mut client, mut server) = tls_pair().await;
+    let begin = udb_proto::messages::TransferBeginPayload {
+        stream_id: 62,
+        name: "crossed.bin".into(),
+        size: payload.len() as u64,
+        chunk_size: 4096,
+        file_sha256: sha.clone(),
+        resume_from: 0,
+        mime: None,
+    };
+
+    let mut drop_note = |_done: u64| {};
+    let (_, recv_res) = tokio::join!(
+        async {
+            // A chunk belonging to a different stream, arriving on this session.
+            client
+                .send_chunk(&Chunk::new(99, 0, 0, payload.clone(), true))
+                .await
+                .unwrap();
+        },
+        receive_announced_file(
+            &mut server,
+            &begin,
+            &dest,
+            udb_net::DEFAULT_IDLE_TIMEOUT,
+            &mut drop_note,
+        ),
+    );
+    let err = recv_res.unwrap_err();
+    assert!(matches!(err, NetError::Integrity), "got {err:?}");
+    assert_eq!(
+        dir.path()
+            .read_dir()
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .count(),
+        0,
+        "a refused stream must leave nothing behind"
+    );
 }
 
 #[tokio::test]
@@ -338,8 +558,16 @@ async fn a_file_that_is_an_exact_multiple_of_the_read_buffer_hashes_whole() {
     );
     let report = sent.unwrap();
     let received = got.unwrap();
-    assert_eq!(report.sha256, sha256_hex(&payload), "the declared digest must cover the file");
-    assert_eq!(received.sha256, sha256_hex(&payload), "so must the receiver's own");
+    assert_eq!(
+        report.sha256,
+        sha256_hex(&payload),
+        "the declared digest must cover the file"
+    );
+    assert_eq!(
+        received.sha256,
+        sha256_hex(&payload),
+        "so must the receiver's own"
+    );
     assert_eq!(report.size, payload.len() as u64);
 }
 
@@ -356,7 +584,11 @@ async fn a_one_megabyte_binary_file_transfers_and_verifies() {
     let mut note = |p: &udb_net::TransferProgress| {
         assert!(p.bytes_sent >= high_water, "progress went backwards");
         high_water = p.bytes_sent;
-        assert_eq!(p.total_bytes, payload.len() as u64, "total must be the real size");
+        assert_eq!(
+            p.total_bytes,
+            payload.len() as u64,
+            "total must be the real size"
+        );
         if !stages.contains(&p.stage) {
             stages.push(p.stage);
         }
@@ -372,7 +604,10 @@ async fn a_one_megabyte_binary_file_transfers_and_verifies() {
     assert_eq!(report.sha256, sha256_hex(&payload));
     assert_eq!(received.sha256, report.sha256);
     assert_eq!(high_water, payload.len() as u64, "every byte reported sent");
-    assert!(stages.contains(&TransferStage::AwaitingAccept), "stages: {stages:?}");
+    assert!(
+        stages.contains(&TransferStage::AwaitingAccept),
+        "stages: {stages:?}"
+    );
     assert!(stages.contains(&TransferStage::Streaming));
     assert_eq!(std::fs::read(&received.path).unwrap(), payload);
 }
@@ -394,7 +629,16 @@ async fn a_tampered_chunk_is_refused_and_nothing_is_published() {
     let (mut client, mut server) = tls_pair().await;
     let (_, recv_res) = tokio::join!(
         async {
-            client.send_envelope(&begin_frame(21, "tampered.bin", payload.len() as u64, 4096, &sha)).await.unwrap();
+            client
+                .send_envelope(&begin_frame(
+                    21,
+                    "tampered.bin",
+                    payload.len() as u64,
+                    4096,
+                    &sha,
+                ))
+                .await
+                .unwrap();
             read_accept(&mut client).await;
             client.send_chunk(&tampered).await.unwrap();
         },
@@ -416,10 +660,25 @@ async fn a_wrong_expected_hash_is_refused_after_the_whole_file_arrives() {
 
     let (_, recv_res) = tokio::join!(
         async {
-            client.send_envelope(&begin_frame(22, "wronghash.bin", payload.len() as u64, 4096, &lie)).await.unwrap();
+            client
+                .send_envelope(&begin_frame(
+                    22,
+                    "wronghash.bin",
+                    payload.len() as u64,
+                    4096,
+                    &lie,
+                ))
+                .await
+                .unwrap();
             read_accept(&mut client).await;
-            client.send_chunk(&Chunk::new(22, 0, 0, payload.clone(), true)).await.unwrap();
-            client.send_envelope(&complete_frame(22, &lie)).await.unwrap();
+            client
+                .send_chunk(&Chunk::new(22, 0, 0, payload.clone(), true))
+                .await
+                .unwrap();
+            client
+                .send_envelope(&complete_frame(22, &lie))
+                .await
+                .unwrap();
         },
         receive_file(&mut server, &dest),
     );
@@ -440,7 +699,16 @@ async fn a_duplicate_chunk_is_refused() {
 
     let (_, recv_res) = tokio::join!(
         async {
-            client.send_envelope(&begin_frame(23, "dupchunk.bin", payload.len() as u64, 8, &sha)).await.unwrap();
+            client
+                .send_envelope(&begin_frame(
+                    23,
+                    "dupchunk.bin",
+                    payload.len() as u64,
+                    8,
+                    &sha,
+                ))
+                .await
+                .unwrap();
             read_accept(&mut client).await;
             let first = Chunk::new(23, 0, 0, a.clone(), false);
             client.send_chunk(&first).await.unwrap();
@@ -464,13 +732,31 @@ async fn a_wrong_sequence_number_is_refused() {
 
     let (_, recv_res) = tokio::join!(
         async {
-            client.send_envelope(&begin_frame(34, "badseq.bin", payload.len() as u64, 8, &sha)).await.unwrap();
+            client
+                .send_envelope(&begin_frame(
+                    34,
+                    "badseq.bin",
+                    payload.len() as u64,
+                    8,
+                    &sha,
+                ))
+                .await
+                .unwrap();
             read_accept(&mut client).await;
-            client.send_chunk(&Chunk::new(34, 0, 0, vec![8u8; 8], false)).await.unwrap();
+            client
+                .send_chunk(&Chunk::new(34, 0, 0, vec![8u8; 8], false))
+                .await
+                .unwrap();
             // Offset is the next byte, but the sequence number skips ahead: the
             // two counters must agree, or a renumbered frame could overwrite.
-            client.send_chunk(&Chunk::new(34, 9, 8, vec![8u8; 8], true)).await.unwrap();
-            client.send_envelope(&complete_frame(34, &sha)).await.unwrap();
+            client
+                .send_chunk(&Chunk::new(34, 9, 8, vec![8u8; 8], true))
+                .await
+                .unwrap();
+            client
+                .send_envelope(&complete_frame(34, &sha))
+                .await
+                .unwrap();
         },
         receive_file(&mut server, &dest),
     );
@@ -489,12 +775,30 @@ async fn a_wrong_offset_is_refused() {
 
     let (_, recv_res) = tokio::join!(
         async {
-            client.send_envelope(&begin_frame(24, "badoffset.bin", payload.len() as u64, 8, &sha)).await.unwrap();
+            client
+                .send_envelope(&begin_frame(
+                    24,
+                    "badoffset.bin",
+                    payload.len() as u64,
+                    8,
+                    &sha,
+                ))
+                .await
+                .unwrap();
             read_accept(&mut client).await;
-            client.send_chunk(&Chunk::new(24, 0, 0, vec![7u8; 8], false)).await.unwrap();
+            client
+                .send_chunk(&Chunk::new(24, 0, 0, vec![7u8; 8], false))
+                .await
+                .unwrap();
             // Right sequence number, but the offset skips a byte.
-            client.send_chunk(&Chunk::new(24, 1, 9, vec![7u8; 7], true)).await.unwrap();
-            client.send_envelope(&complete_frame(24, &sha)).await.unwrap();
+            client
+                .send_chunk(&Chunk::new(24, 1, 9, vec![7u8; 7], true))
+                .await
+                .unwrap();
+            client
+                .send_envelope(&complete_frame(24, &sha))
+                .await
+                .unwrap();
         },
         receive_file(&mut server, &dest),
     );
@@ -513,10 +817,22 @@ async fn an_unexpected_stream_id_is_refused() {
 
     let (_, recv_res) = tokio::join!(
         async {
-            client.send_envelope(&begin_frame(25, "wrongstream.bin", payload.len() as u64, 8, &sha)).await.unwrap();
+            client
+                .send_envelope(&begin_frame(
+                    25,
+                    "wrongstream.bin",
+                    payload.len() as u64,
+                    8,
+                    &sha,
+                ))
+                .await
+                .unwrap();
             read_accept(&mut client).await;
             // Another transfer's stream on this session.
-            client.send_chunk(&Chunk::new(999, 0, 0, payload.clone(), true)).await.unwrap();
+            client
+                .send_chunk(&Chunk::new(999, 0, 0, payload.clone(), true))
+                .await
+                .unwrap();
         },
         receive_file(&mut server, &dest),
     );
@@ -536,10 +852,19 @@ async fn fewer_bytes_than_declared_are_refused() {
     let (_, recv_res) = tokio::join!(
         async {
             // Declares 64 bytes but sends 8: the size on the wire is not trusted.
-            client.send_envelope(&begin_frame(26, "short.bin", 64, 8, &sha)).await.unwrap();
+            client
+                .send_envelope(&begin_frame(26, "short.bin", 64, 8, &sha))
+                .await
+                .unwrap();
             read_accept(&mut client).await;
-            client.send_chunk(&Chunk::new(26, 0, 0, vec![3u8; 8], true)).await.unwrap();
-            client.send_envelope(&complete_frame(26, &sha)).await.unwrap();
+            client
+                .send_chunk(&Chunk::new(26, 0, 0, vec![3u8; 8], true))
+                .await
+                .unwrap();
+            client
+                .send_envelope(&complete_frame(26, &sha))
+                .await
+                .unwrap();
         },
         receive_file(&mut server, &dest),
     );
@@ -561,9 +886,15 @@ async fn a_chunk_larger_than_the_allowed_maximum_is_refused() {
     let (_, recv_res) = tokio::join!(
         async {
             let size = big.len() as u64;
-            client.send_envelope(&begin_frame(28, "huge.bin", size, big.len() as u32, &sha)).await.unwrap();
+            client
+                .send_envelope(&begin_frame(28, "huge.bin", size, big.len() as u32, &sha))
+                .await
+                .unwrap();
             read_accept(&mut client).await;
-            client.send_chunk(&Chunk::new(28, 0, 0, big.clone(), true)).await.unwrap();
+            client
+                .send_chunk(&Chunk::new(28, 0, 0, big.clone(), true))
+                .await
+                .unwrap();
         },
         receive_file(&mut server, &dest),
     );
@@ -582,9 +913,21 @@ async fn a_transfer_cancelled_by_the_sender_publishes_nothing() {
 
     let (_, recv_res) = tokio::join!(
         async {
-            client.send_envelope(&begin_frame(33, "cancelled.bin", payload.len() as u64, 8, &sha)).await.unwrap();
+            client
+                .send_envelope(&begin_frame(
+                    33,
+                    "cancelled.bin",
+                    payload.len() as u64,
+                    8,
+                    &sha,
+                ))
+                .await
+                .unwrap();
             read_accept(&mut client).await;
-            client.send_chunk(&Chunk::new(33, 0, 0, vec![6u8; 8], false)).await.unwrap();
+            client
+                .send_chunk(&Chunk::new(33, 0, 0, vec![6u8; 8], false))
+                .await
+                .unwrap();
             client
                 .send_envelope(&Envelope::new(
                     MessageType::TransferCancel,
@@ -610,7 +953,10 @@ async fn a_transfer_cancelled_by_the_sender_publishes_nothing() {
 #[tokio::test]
 async fn a_name_can_never_escape_the_destination_directory() {
     assert_eq!(sanitize_transfer_name("../../etc/passwd"), "passwd");
-    assert_eq!(sanitize_transfer_name("..\\..\\windows\\system32\\x.dll"), "x.dll");
+    assert_eq!(
+        sanitize_transfer_name("..\\..\\windows\\system32\\x.dll"),
+        "x.dll"
+    );
     assert_eq!(sanitize_transfer_name("a/b/c.txt"), "c.txt");
     assert_eq!(sanitize_transfer_name("/absolute/name.bin"), "name.bin");
     assert_eq!(sanitize_transfer_name("."), "file.bin");
@@ -618,7 +964,10 @@ async fn a_name_can_never_escape_the_destination_directory() {
     assert_eq!(sanitize_transfer_name(""), "file.bin");
     assert_eq!(sanitize_transfer_name("good name.txt"), "good name.txt");
     let weird = sanitize_transfer_name("bad\tname\u{0}.bin");
-    assert!(!weird.contains('\t') && !weird.contains('\u{0}'), "kept: {weird}");
+    assert!(
+        !weird.contains('\t') && !weird.contains('\u{0}'),
+        "kept: {weird}"
+    );
 
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("safe.bin");
@@ -629,19 +978,38 @@ async fn a_name_can_never_escape_the_destination_directory() {
     let (_, recv_res) = tokio::join!(
         async {
             client
-                .send_envelope(&begin_frame(29, "../../../escape.txt", payload.len() as u64, 8, &sha))
+                .send_envelope(&begin_frame(
+                    29,
+                    "../../../escape.txt",
+                    payload.len() as u64,
+                    8,
+                    &sha,
+                ))
                 .await
                 .unwrap();
             read_accept(&mut client).await;
-            client.send_chunk(&Chunk::new(29, 0, 0, payload.clone(), true)).await.unwrap();
-            client.send_envelope(&complete_frame(29, &sha)).await.unwrap();
+            client
+                .send_chunk(&Chunk::new(29, 0, 0, payload.clone(), true))
+                .await
+                .unwrap();
+            client
+                .send_envelope(&complete_frame(29, &sha))
+                .await
+                .unwrap();
         },
         receive_file(&mut server, &dest),
     );
     let received = recv_res.unwrap();
     let name = &received.name;
-    assert!(!name.contains('/') && !name.contains('\\') && !name.contains(".."), "{name}");
-    assert!(received.path.starts_with(dir.path()), "written outside: {:?}", received.path);
+    assert!(
+        !name.contains('/') && !name.contains('\\') && !name.contains(".."),
+        "{name}"
+    );
+    assert!(
+        received.path.starts_with(dir.path()),
+        "written outside: {:?}",
+        received.path
+    );
 }
 
 #[tokio::test]
@@ -655,16 +1023,38 @@ async fn an_existing_file_is_never_overwritten() {
 
     let (_, recv_res) = tokio::join!(
         async {
-            client.send_envelope(&begin_frame(30, "collide.txt", payload.len() as u64, 8, &sha)).await.unwrap();
+            client
+                .send_envelope(&begin_frame(
+                    30,
+                    "collide.txt",
+                    payload.len() as u64,
+                    8,
+                    &sha,
+                ))
+                .await
+                .unwrap();
             read_accept(&mut client).await;
-            client.send_chunk(&Chunk::new(30, 0, 0, payload.clone(), true)).await.unwrap();
-            client.send_envelope(&complete_frame(30, &sha)).await.unwrap();
+            client
+                .send_chunk(&Chunk::new(30, 0, 0, payload.clone(), true))
+                .await
+                .unwrap();
+            client
+                .send_envelope(&complete_frame(30, &sha))
+                .await
+                .unwrap();
         },
         receive_file(&mut server, &dest),
     );
     let received = recv_res.unwrap();
-    assert_eq!(std::fs::read(&dest).unwrap(), b"the original content", "original must survive");
-    assert_ne!(received.path, dest, "the incoming file must take a different name");
+    assert_eq!(
+        std::fs::read(&dest).unwrap(),
+        b"the original content",
+        "original must survive"
+    );
+    assert_ne!(
+        received.path, dest,
+        "the incoming file must take a different name"
+    );
     assert_eq!(std::fs::read(&received.path).unwrap(), payload);
 }
 
@@ -682,7 +1072,16 @@ async fn pings_between_chunks_do_not_interrupt_a_transfer() {
 
     let (_, recv_res) = tokio::join!(
         async {
-            client.send_envelope(&begin_frame(31, "beat.bin", payload.len() as u64, 8 * 1024, &sha)).await.unwrap();
+            client
+                .send_envelope(&begin_frame(
+                    31,
+                    "beat.bin",
+                    payload.len() as u64,
+                    8 * 1024,
+                    &sha,
+                ))
+                .await
+                .unwrap();
             read_accept(&mut client).await;
             let mut offset = 0u64;
             for (index, piece) in payload.chunks(8 * 1024).enumerate() {
@@ -690,11 +1089,18 @@ async fn pings_between_chunks_do_not_interrupt_a_transfer() {
                 // frames must be answered, not mistaken for a broken transfer.
                 if index == 1 {
                     client
-                        .send_envelope(&Envelope::new(MessageType::Ping, "p1", 0, serde_json::json!({})))
+                        .send_envelope(&Envelope::new(
+                            MessageType::Ping,
+                            "p1",
+                            0,
+                            serde_json::json!({}),
+                        ))
                         .await
                         .unwrap();
                     match client.next_inbound().await.unwrap() {
-                        Inbound::Control(e) => assert_eq!(e.kind, MessageType::Pong, "receiver must answer pings"),
+                        Inbound::Control(e) => {
+                            assert_eq!(e.kind, MessageType::Pong, "receiver must answer pings")
+                        }
                         Inbound::Data(_) => panic!("expected the pong"),
                     }
                 }
@@ -705,7 +1111,10 @@ async fn pings_between_chunks_do_not_interrupt_a_transfer() {
                     .unwrap();
                 offset += piece.len() as u64;
             }
-            client.send_envelope(&complete_frame(31, &sha)).await.unwrap();
+            client
+                .send_envelope(&complete_frame(31, &sha))
+                .await
+                .unwrap();
             read_result(&mut client).await
         },
         receive_file(&mut server, &dest),
@@ -725,9 +1134,21 @@ async fn a_socket_closed_mid_transfer_reports_closed_and_publishes_nothing() {
 
     let (_, recv_res) = tokio::join!(
         async {
-            client.send_envelope(&begin_frame(32, "cut.bin", payload.len() as u64, 8 * 1024, &sha)).await.unwrap();
+            client
+                .send_envelope(&begin_frame(
+                    32,
+                    "cut.bin",
+                    payload.len() as u64,
+                    8 * 1024,
+                    &sha,
+                ))
+                .await
+                .unwrap();
             read_accept(&mut client).await;
-            client.send_chunk(&Chunk::new(32, 0, 0, vec![4u8; 8 * 1024], false)).await.unwrap();
+            client
+                .send_chunk(&Chunk::new(32, 0, 0, vec![4u8; 8 * 1024], false))
+                .await
+                .unwrap();
             // The peer dies before the rest of the file arrives.
             drop(client);
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -760,10 +1181,19 @@ async fn a_failed_transfer_leaves_the_session_usable_for_the_next_one() {
     let bad = dir.path().join("bad.bin");
     let (_, first_recv) = tokio::join!(
         async {
-            client.send_envelope(&begin_frame(40, "bad.bin", 64, 8, &lie)).await.unwrap();
+            client
+                .send_envelope(&begin_frame(40, "bad.bin", 64, 8, &lie))
+                .await
+                .unwrap();
             read_accept(&mut client).await;
-            client.send_chunk(&Chunk::new(40, 0, 0, vec![1u8; 8], true)).await.unwrap();
-            client.send_envelope(&complete_frame(40, &lie)).await.unwrap();
+            client
+                .send_chunk(&Chunk::new(40, 0, 0, vec![1u8; 8], true))
+                .await
+                .unwrap();
+            client
+                .send_envelope(&complete_frame(40, &lie))
+                .await
+                .unwrap();
         },
         receive_file(&mut server, &bad),
     );

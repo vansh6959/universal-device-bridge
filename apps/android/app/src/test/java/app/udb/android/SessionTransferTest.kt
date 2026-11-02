@@ -280,4 +280,198 @@ class SessionTransferTest {
         assertEquals(a.size.toLong(), b.size.toLong())
         for (i in a.indices) assertEquals(a[i], b[i])
     }
+
+    // ---------- M2: this device sending ----------
+
+    private fun acceptFor(streamId: Long, accepted: Boolean) = Protocol.Envelope(
+        1,
+        Protocol.TYPE_TRANSFER_ACCEPT,
+        "accept-$streamId",
+        System.currentTimeMillis(),
+        Protocol.JsonValue.Obj(
+            mapOf(
+                "stream_id" to Protocol.JsonValue.of(streamId),
+                "accepted" to Protocol.JsonValue.Bool(accepted),
+                "reason" to (if (accepted) Protocol.JsonValue.JsonNull else Protocol.JsonValue.of("user declined")),
+            )
+        ),
+    )
+
+    private fun resultFor(streamId: Long, verified: Boolean, sha: String, bytes: Long) = Protocol.Envelope(
+        1,
+        Protocol.TYPE_TRANSFER_RESULT,
+        "result-$streamId",
+        System.currentTimeMillis(),
+        Protocol.JsonValue.Obj(
+            mapOf(
+                "stream_id" to Protocol.JsonValue.of(streamId),
+                "verified" to Protocol.JsonValue.Bool(verified),
+                "expected_sha256" to Protocol.JsonValue.of(sha),
+                "actual_sha256" to Protocol.JsonValue.of(sha),
+                "received_bytes" to Protocol.JsonValue.of(bytes),
+                "message" to Protocol.JsonValue.of(if (verified) "verified" else "failed"),
+            )
+        ),
+    )
+
+    /**
+     * Send through the real session: the reader must hand the peer's acceptance
+     * and verdict to the sender, and the file's chunks must leave as data frames.
+     */
+    @Test
+    fun anOutgoingFileLeavesAsDataFramesAndIsAnsweredThroughTheReader() {
+        val pipe = QueuePipe()
+        val (conn, reader) = connection(pipe)
+        reader.start()
+        val payload = ByteArray(20) { (it % 11).toByte() }
+        val sha = Protocol.hex(Protocol.sha256(payload))
+
+        // The peer answers, over the wire, while the sender is waiting.
+        pipe.deliver(acceptFor(21, true))
+        pipe.deliver(resultFor(21, true, sha, payload.size.toLong()))
+
+        val outcome = TransferSender.send(
+            streamId = 21,
+            name = "from-phone.bin",
+            size = payload.size.toLong(),
+            declaredSha = sha,
+            chunkSize = 8,
+            open = { java.io.ByteArrayInputStream(payload) },
+            out = { conn.sendTransferFrame(it) },
+            dataOut = { conn.sendTransferChunk(it) },
+            awaitAccept = { wait -> conn.takeTransferReply(wait) },
+            awaitResult = { wait -> conn.takeTransferReply(wait) },
+            cancelled = { conn.state != DeviceState.CONNECTED },
+            progress = {},
+        )
+
+        assertTrue("$outcome", outcome is SendOutcome.Verified)
+        val chunks = pipe.sentData().map { Protocol.decodeChunk(it) }
+        assertEquals(3, chunks.size)
+        var expected = 0L
+        for ((i, c) in chunks.withIndex()) {
+            assertEquals(21L, c.streamId)
+            assertEquals(expected, c.offset)
+            assertEquals(i.toLong(), c.seq)
+            assertTrue(c.verify())
+            expected += c.data.size
+        }
+        assertTrue(chunks.last().final)
+        val types = pipe.allSent().map { it.normalizedType() }
+        assertEquals(
+            listOf(Protocol.TYPE_TRANSFER_BEGIN, Protocol.TYPE_TRANSFER_COMPLETE),
+            types.filter { it.startsWith("transfer") },
+        )
+        assertEquals("the session must survive its own send", DeviceState.CONNECTED, conn.state)
+    }
+
+    @Test
+    fun aPeerRefusalIsDeliveredToTheSenderAndProducesNoDataFrames() {
+        val pipe = QueuePipe()
+        val (conn, reader) = connection(pipe)
+        reader.start()
+        val payload = "nothing".toByteArray()
+        pipe.deliver(acceptFor(22, false))
+
+        val outcome = TransferSender.send(
+            streamId = 22,
+            name = "refused.bin",
+            size = payload.size.toLong(),
+            declaredSha = Protocol.hex(Protocol.sha256(payload)),
+            chunkSize = 8,
+            open = { java.io.ByteArrayInputStream(payload) },
+            out = { conn.sendTransferFrame(it) },
+            dataOut = { conn.sendTransferChunk(it) },
+            awaitAccept = { wait -> conn.takeTransferReply(wait) },
+            awaitResult = { wait -> conn.takeTransferReply(wait) },
+            cancelled = { conn.state != DeviceState.CONNECTED },
+            progress = {},
+        )
+
+        assertTrue("$outcome", outcome is SendOutcome.Declined)
+        assertEquals("a refusal must not be answered with bytes", 0, pipe.sentData().size)
+        assertEquals(DeviceState.CONNECTED, conn.state)
+    }
+
+    @Test
+    fun aSessionThatDiesMidSendStopsInsteadOfStreamingIntoTheVoid() {
+        val pipe = QueuePipe()
+        val (conn, reader) = connection(pipe)
+        reader.start()
+        val payload = ByteArray(64)
+        pipe.deliver(acceptFor(23, true))
+
+        val outcome = TransferSender.send(
+            streamId = 23,
+            name = "dying.bin",
+            size = payload.size.toLong(),
+            declaredSha = Protocol.hex(Protocol.sha256(payload)),
+            chunkSize = 8,
+            open = { java.io.ByteArrayInputStream(payload) },
+            out = { conn.sendTransferFrame(it) },
+            dataOut = { conn.sendTransferChunk(it) },
+            awaitAccept = { wait -> conn.takeTransferReply(wait) },
+            awaitResult = { wait -> conn.takeTransferReply(wait) },
+            // The socket is pulled out from under the transfer after the first
+            // chunk has gone out.
+            cancelled = { conn.state != DeviceState.CONNECTED },
+            progress = { if (it >= 8L) conn.disconnectGracefully("test: socket lost") },
+        )
+
+        assertTrue("expected a failure, got $outcome", outcome is SendOutcome.Failed)
+        assertTrue(
+            "the sender must stop once the session is gone",
+            pipe.sentData().size < 8,
+        )
+    }
+
+    @Test
+    fun aSessionThatSentAFileCanStillReceiveOne() {
+        val pipe = QueuePipe()
+        val (conn, reader) = connection(pipe)
+        reader.start()
+        val payload = "sent".toByteArray()
+        val sha = Protocol.hex(Protocol.sha256(payload))
+        pipe.deliver(acceptFor(24, true))
+        pipe.deliver(resultFor(24, true, sha, payload.size.toLong()))
+        TransferSender.send(
+            streamId = 24,
+            name = "out.bin",
+            size = payload.size.toLong(),
+            declaredSha = sha,
+            chunkSize = 8,
+            open = { java.io.ByteArrayInputStream(payload) },
+            out = { conn.sendTransferFrame(it) },
+            dataOut = { conn.sendTransferChunk(it) },
+            awaitAccept = { conn.takeTransferReply(it) },
+            awaitResult = { conn.takeTransferReply(it) },
+            cancelled = { false },
+            progress = {},
+        )
+
+        // M1 must still work on the same session: an inbound offer surfaces to the
+        // reader's offer queue, not the sender's reply queue.
+        val receiver = TransferReceiver(directory)
+        val begin = beginEnvelope(25, "inbound.txt", payload.size.toLong(), 4096, sha)
+        pipe.deliver(begin)
+        val offered = conn.takeTransferOffer(3_000)
+        assertNotNull("an inbound offer must still reach the user after a send", offered)
+        assertEquals(25L, receiver.offerFrom(offered!!)?.streamId)
+        assertEquals(DeviceState.CONNECTED, conn.state)
+    }
+
+    @Test
+    fun aSessionWithAClosedPipeStopsClaimingItCanCarryBytes() {
+        val pipe = QueuePipe()
+        val (conn, reader) = connection(pipe)
+        reader.isDaemon = true
+        reader.start()
+        assertTrue("a live pipe is a usable session", conn.socketOpen)
+        pipe.open = false
+        assertFalse(
+            "a dead pipe must never be handed to a sender: the file picker can leave " +
+                "the session closed by the time the choice comes back",
+            conn.socketOpen,
+        )
+    }
 }

@@ -85,6 +85,18 @@ fun UdbScreen(runtime: UdbRuntime) {
     var pasted by remember { mutableStateOf("") }
     var diagnostics by remember { mutableStateOf("Not run yet") }
 
+    // The system file picker, not a hand-rolled list: the user's own choice of
+    // document is what makes an outgoing file a decision rather than a scan of
+    // storage. No storage permission is requested for it.
+    var sendTarget by remember { mutableStateOf<String?>(null) }
+    val sendPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        val target = sendTarget
+        sendTarget = null
+        if (uri != null && target != null) runtime.sendFile(target, uri)
+    }
+
     Surface(modifier = Modifier.fillMaxSize(), color = Palette.Background) {
         Column(
             modifier = Modifier
@@ -126,6 +138,10 @@ fun UdbScreen(runtime: UdbRuntime) {
                 devices = snapshot.paired,
                 diagnostics = diagnostics,
                 onRunDiagnostics = { diagnostics = runDiagnostics().joinToString("\n") },
+                onSend = { deviceId ->
+                    sendTarget = deviceId
+                    sendPicker.launch(arrayOf("*/*"))
+                },
             )
             TransfersSection(runtime, snapshot)
             NearbySection(devices = snapshot.nearby, discovering = snapshot.discoveryActive)
@@ -454,6 +470,7 @@ private fun PairedSection(
     devices: List<DeviceView>,
     diagnostics: String,
     onRunDiagnostics: () -> Unit,
+    onSend: (String) -> Unit,
 ) {
     SectionTitle("Your devices")
     if (devices.isEmpty()) {
@@ -473,6 +490,7 @@ private fun PairedSection(
                 onRevoke = { runtime.revoke(device.deviceId) },
                 onForget = { runtime.forget(device.deviceId) },
                 onRetry = { runtime.retry(device.deviceId) },
+                onSend = { onSend(device.deviceId) },
             )
         }
     }
@@ -491,6 +509,7 @@ private fun DeviceCard(
     onRevoke: () -> Unit,
     onForget: () -> Unit,
     onRetry: () -> Unit,
+    onSend: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -517,8 +536,11 @@ private fun DeviceCard(
         device.note?.let { Text(it, color = Palette.Bad, style = MaterialTheme.typography.bodySmall) }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 4.dp)) {
             when {
-                device.state.isConnected -> OutlinedButton(onClick = onDisconnect) {
-                    Text("Disconnect", color = Palette.Foreground)
+                device.state.isConnected -> {
+                    Button(onClick = onSend) { Text("Send file", color = Palette.Background) }
+                    OutlinedButton(onClick = onDisconnect) {
+                        Text("Disconnect", color = Palette.Foreground)
+                    }
                 }
                 device.state == DeviceState.CONNECTION_FAILED -> Button(onClick = onRetry) {
                     Text("Retry", color = Palette.Background)
@@ -588,7 +610,9 @@ private fun formatEpoch(seconds: Long): String {
  */
 @Composable
 private fun TransfersSection(runtime: UdbRuntime, snapshot: RuntimeSnapshot) {
-    if (snapshot.incoming.isEmpty() && snapshot.received.isEmpty() && snapshot.transferNote == null) {
+    if (snapshot.incoming.isEmpty() && snapshot.received.isEmpty() &&
+        snapshot.transferNote == null && snapshot.sending == null
+    ) {
         return
     }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -618,6 +642,37 @@ private fun TransfersSection(runtime: UdbRuntime, snapshot: RuntimeSnapshot) {
                     }
                     OutlinedButton(onClick = { runtime.declineTransfer(offer.streamId) }) {
                         Text("Decline", color = Palette.Foreground)
+                    }
+                }
+            }
+        }
+        snapshot.sending?.let { s ->
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Palette.Field, MaterialTheme.shapes.medium)
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text("Sending", color = Palette.Foreground, style = MaterialTheme.typography.titleSmall)
+                LabeledValue("To", snapshot.paired.firstOrNull { it.deviceId == s.deviceId }?.name ?: s.deviceId)
+                LabeledValue("File", s.name)
+                LabeledValue("Size", "${s.size} bytes")
+                LabeledValue("Sent", "${s.bytesSent} bytes (${s.percent}%)")
+                if (s.rateKiBps > 0L) {
+                    LabeledValue("Rate", "${s.rateKiBps} KiB/s")
+                }
+                LabeledValue("Digest", s.sha256)
+                Text(
+                    s.error?.let { "${s.stage}: $it" } ?: s.stage,
+                    color = if (s.error != null) Palette.Bad else Palette.Muted,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                if (s.stage == "awaiting accept" || s.stage == "streaming") {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(top = 4.dp)) {
+                        OutlinedButton(onClick = { runtime.cancelSend() }) {
+                            Text("Cancel", color = Palette.Foreground)
+                        }
                     }
                 }
             }

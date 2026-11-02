@@ -37,8 +37,9 @@ pub use tls::{
     peer_leaf, server_config, server_name, PeerCertCapture, TlsIdentity, TLS_SERVER_NAME,
 };
 pub use transfer::{
-    receive_file, sanitize_transfer_name, send_file, send_transfer, sha256_hex, DEFAULT_CHUNK_SIZE,
-    Received, TransferIo, TransferProgress, TransferReport, TransferRequest, TransferStage,
+    receive_announced_file, receive_file, sanitize_transfer_name, send_file, send_transfer,
+    sha256_hex, DEFAULT_CHUNK_SIZE, DEFAULT_IDLE_TIMEOUT, Received, TransferIo, TransferProgress,
+    TransferReport, TransferRequest, TransferStage,
 };
 
 pub use tokio_rustls;

@@ -97,9 +97,10 @@ adb logcat -d -s UdbSession:I                        # Android
 
 Events: `pair_start`, `ready_sent`, `ready_recv`, `pair_done` (rekeys the pairing
 sid onto the session id), `register`, `serve_start`, `ping_sent`, `ping_recv`,
-`pong_sent`, `pong_recv`, `data_recv`, `data_dropped_no_consumer`,
+`pong_sent`, `pong_recv`, `data_recv`, `data_malformed`, `data_dropped_no_consumer`,
 `data_dropped_too_large`, `data_dropped_queue_full`, `transfer_begin`,
-`transfer_offer_dropped`, `transfer_cancel_recv`, `hb_summary`,
+`transfer_offer_dropped`, `transfer_accept`, `transfer_result`,
+`transfer_reply_dropped`, `transfer_cancel_recv`, `hb_summary`,
 `disconnect_recv`, `closed`. They carry
 ids, frame names, counters and timestamps only — never a secret.
 
@@ -116,7 +117,12 @@ adb logcat -d -s UdbSession:I | grep udb-transfer    # Android
 Android prints `ev=offered` (with the sender's claimed name and size), then
 `ev=declined`, `ev=refused`, `ev=verified` or `ev=failed`. `ev=verified` carries
 the digest the device computed itself and the milliseconds it spent receiving.
+When Android is the sender it prints `ev=sending` with the name and the length it
+measured while hashing, then `ev=verified`, `ev=peer_declined`, `ev=send_failed`,
+`ev=cancelled`, or `ev=ignored_reply` when the answer on the wire names a different
+stream than the one it is waiting on.
 Windows prints the outcome in the transfer card and in the command's return value.
+Both transfer cards say which way the file is going.
 
 To reproduce an acceptance run: start the desktop with `npm run tauri dev`, install
 the debug APK, tap Connect on the paired device, then Send file on the desktop and
@@ -129,6 +135,19 @@ adb shell run-as app.udb.android sha256sum files/received/<name>
 Files land in `files/received/` (app-private, mode `0600`, no storage permission).
 A declined transfer creates nothing there; an interrupted one leaves only
 `<name>.part`, never a published file.
+
+For the other direction, tap Send file on the paired device card in the Android app,
+pick the document with the system picker, then Accept in the Windows transfer card and
+name the destination in the native save dialog. Verify on Windows with the OS:
+
+```powershell
+Get-FileHash -Algorithm SHA256 C:\path\to\<name>
+```
+
+Windows stages the same way (`<name>.part` in the destination directory, renamed only
+after its own digest matches) and never overwrites: a name that already exists there
+takes a numbered suffix. A decline, a disconnect mid-file, or a digest mismatch leaves
+no published file.
 
 ## Phase plan
 

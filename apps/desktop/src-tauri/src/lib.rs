@@ -250,7 +250,12 @@ struct TransferUpdate {
     device_id: String,
     name: String,
     stage: &'static str,
+    /// `to_android` when this side is sending, `from_android` when it is
+    /// receiving. One card can then tell the truth about either direction.
+    direction: &'static str,
     bytes_sent: u64,
+    /// Bytes this side has written to its own disk, for a receiving transfer.
+    bytes_received: u64,
     total_bytes: u64,
     sha256: String,
     peer_sha256: String,
@@ -324,7 +329,9 @@ async fn send_file_to_device(
         device_id: device_id.clone(),
         name: name.clone(),
         stage: "hashing",
+        direction: "to_android",
         bytes_sent: 0,
+        bytes_received: 0,
         total_bytes: total,
         sha256: String::new(),
         peer_sha256: String::new(),
@@ -347,7 +354,9 @@ async fn send_file_to_device(
                 device_id,
                 name: report.name,
                 stage: "done",
+                direction: "to_android",
                 bytes_sent: report.bytes_sent,
+                bytes_received: 0,
                 total_bytes: report.size,
                 sha256: report.sha256.clone(),
                 peer_sha256: report.received_sha256.clone(),
@@ -369,9 +378,150 @@ async fn send_file_to_device(
                 device_id,
                 name,
                 stage: "failed",
+                direction: "to_android",
                 bytes_sent: base.bytes_sent,
+                bytes_received: 0,
                 total_bytes: total,
                 sha256: base.sha256.clone(),
+                peer_sha256: String::new(),
+                verified: false,
+                message: e.to_string(),
+            };
+            let _ = app.emit("udb-transfer", update.clone());
+            Err(e.to_string())
+        }
+    }
+}
+
+/// Refuse a file another device offered to send.
+///
+/// The refusal goes out before anything is created here, so the sender is not
+/// allowed to put a single data frame on the wire, and this side never learns the
+/// difference between "declined" and "nothing arrived".
+#[tauri::command]
+async fn decline_incoming_transfer(
+    state: tauri::State<'_, AppState>,
+    device_id: String,
+    stream_id: u64,
+) -> Result<(), String> {
+    let ep = state.require()?;
+    state.forget_offer(&device_id, stream_id);
+    let mut io = ep
+        .transfer_receiver(&device_id)
+        .await
+        .ok_or("no live session for that device")?;
+    io.decline_offer(stream_id, "user declined")
+        .await
+        .map_err(|e| e.to_string())?;
+    drop(io);
+    Ok(())
+}
+
+/// Receive an offer the user accepted, into the destination the user chose.
+///
+/// The metadata is taken from what this process published as the offer, not from
+/// what the renderer sends back, so a tampered UI cannot invent a size or digest;
+/// and the offer is single-use, so the same stream cannot be accepted twice.
+#[tauri::command]
+async fn accept_incoming_transfer(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    device_id: String,
+    stream_id: u64,
+    dest_path: String,
+) -> Result<TransferUpdate, String> {
+    use tauri::Emitter;
+    use udb_net::receive_announced_file;
+
+    let ep = state.require()?;
+    let begin = state
+        .take_offer(&device_id, stream_id)
+        .ok_or("that offer is no longer pending")?;
+    if begin.resume_from != 0 {
+        let mut io = ep
+            .transfer_receiver(&device_id)
+            .await
+            .ok_or("no live session for that device")?;
+        let _ = io.decline_offer(stream_id, "resumed transfers are not supported").await;
+        return Err("resumed transfers are not supported".into());
+    }
+    let dest = std::path::PathBuf::from(&dest_path);
+    if dest.parent().map(|p| !p.is_dir()).unwrap_or(true) {
+        return Err("the chosen destination is not inside a directory".into());
+    }
+    let mut io = ep
+        .transfer_receiver(&device_id)
+        .await
+        .ok_or("no live session for that device")?;
+
+    let total = begin.size;
+    let name = begin.name.clone();
+    let started = std::time::Instant::now();
+    let mut base = TransferUpdate {
+        device_id: device_id.clone(),
+        name: name.clone(),
+        stage: "receiving",
+        direction: "from_android",
+        bytes_sent: 0,
+        bytes_received: 0,
+        total_bytes: total,
+        sha256: begin.file_sha256.clone(),
+        peer_sha256: String::new(),
+        verified: false,
+        message: String::new(),
+    };
+    let emit_app = app.clone();
+    let mut progress = |done: u64| {
+        base.bytes_received = done;
+        let _ = emit_app.emit("udb-transfer", base.clone());
+    };
+    let result = receive_announced_file(
+        &mut io,
+        &begin,
+        &dest,
+        udb_net::DEFAULT_IDLE_TIMEOUT,
+        &mut progress,
+    )
+    .await;
+    drop(io);
+
+    match result {
+        Ok(received) => {
+            let took_ms = started.elapsed().as_millis() as u64;
+            let update = TransferUpdate {
+                device_id,
+                name: received.name,
+                stage: "done",
+                direction: "from_android",
+                bytes_sent: 0,
+                bytes_received: received.size,
+                total_bytes: received.size,
+                sha256: begin.file_sha256.clone(),
+                peer_sha256: received.sha256.clone(),
+                verified: true,
+                message: format!(
+                    "verified here in {took_ms} ms ({} KiB/s) at {}",
+                    if took_ms > 0 {
+                        received.size as u128 * 1000 / 1024 / took_ms as u128
+                    } else {
+                        0
+                    },
+                    received.path.display()
+                ),
+            };
+            let _ = app.emit("udb-transfer", update.clone());
+            Ok(update)
+        }
+        Err(e) => {
+            let update = TransferUpdate {
+                device_id,
+                name,
+                stage: "failed",
+                direction: "from_android",
+                bytes_sent: 0,
+                bytes_received: base.bytes_received,
+                total_bytes: total,
+                sha256: begin.file_sha256.clone(),
                 peer_sha256: String::new(),
                 verified: false,
                 message: e.to_string(),
@@ -398,6 +548,20 @@ enum UiEvent {
         code: String,
         category: &'static str,
     },
+    /// A peer wants to send this device a file. Nothing has been written and no
+    /// byte has been asked for: this is the claim, shown so a person can decide.
+    TransferOffer {
+        device_id: String,
+        stream_id: u64,
+        name: String,
+        size: u64,
+        chunk_size: u32,
+        file_sha256: String,
+        resume_from: u64,
+    },
+    /// The sender gave up on an offer, so a decision nobody made can be taken off
+    /// screen instead of waiting for a file that will not come.
+    TransferCancelled { device_id: String, stream_id: u64 },
 }
 
 #[derive(Clone, Serialize)]
@@ -440,6 +604,26 @@ fn map_event(e: RuntimeEvent) -> UiEvent {
             device_id,
             code,
         },
+        RuntimeEvent::TransferOffered {
+            device_id,
+            stream_id,
+            name,
+            size,
+            chunk_size,
+            file_sha256,
+            resume_from,
+        } => UiEvent::TransferOffer {
+            device_id,
+            stream_id,
+            name,
+            size,
+            chunk_size,
+            file_sha256,
+            resume_from,
+        },
+        RuntimeEvent::TransferCancelled { device_id, stream_id } => {
+            UiEvent::TransferCancelled { device_id, stream_id }
+        }
     }
 }
 
@@ -448,6 +632,10 @@ struct AppState {
     /// Stream ids handed out this run. Seeded from the clock so an id from a
     /// previous run is never reused against a peer that still remembers it.
     stream_seq: std::sync::atomic::AtomicU64,
+    /// Offers this side has published, keyed by `device:stream`. The accepting
+    /// command reads the metadata back from here rather than trusting the
+    /// renderer, and a taken offer is gone: one decision per file.
+    offers: Mutex<std::collections::HashMap<String, udb_proto::messages::TransferBeginPayload>>,
 }
 
 impl Default for AppState {
@@ -460,6 +648,7 @@ impl Default for AppState {
         Self {
             endpoint: Mutex::new(None),
             stream_seq: std::sync::atomic::AtomicU64::new(seed),
+            offers: Mutex::new(std::collections::HashMap::new()),
         }
     }
 }
@@ -479,6 +668,29 @@ impl AppState {
         self.stream_seq
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1
+    }
+
+    fn remember_offer(&self, device_id: &str, begin: &udb_proto::messages::TransferBeginPayload) {
+        if let Ok(mut m) = self.offers.lock() {
+            m.insert(format!("{device_id}:{}", begin.stream_id), begin.clone());
+        }
+    }
+
+    fn take_offer(
+        &self,
+        device_id: &str,
+        stream_id: u64,
+    ) -> Option<udb_proto::messages::TransferBeginPayload> {
+        self.offers
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(&format!("{device_id}:{stream_id}")))
+    }
+
+    fn forget_offer(&self, device_id: &str, stream_id: u64) {
+        if let Ok(mut m) = self.offers.lock() {
+            m.remove(&format!("{device_id}:{stream_id}"));
+        }
     }
 }
 
@@ -530,6 +742,44 @@ async fn start_runtime(app: tauri::AppHandle, state: tauri::State<'_, AppState>)
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         while let Some(ev) = rx.recv().await {
+            if let RuntimeEvent::TransferOffered {
+                ref device_id,
+                ref name,
+                size,
+                chunk_size,
+                ref file_sha256,
+                resume_from,
+                stream_id,
+            } = ev
+            {
+                // Keep the claim beside the notification, so the command that
+                // later accepts it verifies against what was actually offered
+                // rather than against whatever the page sends back.
+                let begin = udb_proto::messages::TransferBeginPayload {
+                    stream_id,
+                    name: name.clone(),
+                    size,
+                    chunk_size,
+                    file_sha256: file_sha256.clone(),
+                    resume_from,
+                    mime: None,
+                };
+                if let Some(st) = handle.try_state::<AppState>() {
+                    st.remember_offer(device_id, &begin);
+                }
+            }
+            if let RuntimeEvent::TransferCancelled {
+                ref device_id,
+                stream_id,
+            } = ev
+            {
+                // The sender has walked away from this stream. Forgetting the
+                // claim means a later Accept cannot start receiving a file that
+                // will never arrive.
+                if let Some(st) = handle.try_state::<AppState>() {
+                    st.forget_offer(device_id, stream_id);
+                }
+            }
             let _ = handle.emit("udb-event", map_event(ev));
         }
     });
@@ -633,6 +883,8 @@ pub fn run() {
             connect_device,
             disconnect_device,
             send_file_to_device,
+            accept_incoming_transfer,
+            decline_incoming_transfer,
             forget_device,
             revoke_device,
             device_states,

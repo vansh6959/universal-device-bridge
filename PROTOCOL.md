@@ -65,7 +65,8 @@ and no byte is requested, before it says yes.
    destination directory. On any failure it answers `transfer_accept { accepted:
    false, reason }` and writes nothing.
 3. Receiver shows the offer to its user. The name and size shown are the sender's
-   claim, not a fact.
+   claim, not a fact. On Android the offer is a card in the app; on Windows it is a
+   card in the desktop window. Neither endpoint starts writing before its user answers.
 4. On the user's decision it answers `transfer_accept { stream_id, accepted, reason }`.
    A refusal costs the sender zero data frames.
 5. Sender → N `data` frames; the last has `final = 1`. The sender's own control
@@ -86,8 +87,14 @@ and no byte is requested, before it says yes.
     digest it receives back equals the one it computed. A failure leaves no file
     that could be mistaken for a complete one.
 
-`transfer_resume` and resume semantics are not offered by the Android receiver: it
-refuses `resume_from != 0`. Restart recovery is a later milestone.
+`transfer_resume` and resume semantics are not offered by either receiver: Android and
+Windows both refuse `resume_from != 0`. Restart recovery is a later milestone.
+
+The lifecycle is the same in both directions and runs over the one Phase 1 session.
+Windows → Android writes into the Android app's private `files/received` directory;
+Android → Windows writes into the directory the Windows user chose in the native
+save dialog at accept time. No transfer ever opens a second socket, and the only
+reader and writer of the session socket is the endpoint's own serve loop.
 
 ## Pairing (Phase 1)
 

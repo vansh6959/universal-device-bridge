@@ -154,6 +154,22 @@ pub enum RuntimeEvent {
         message_type: String,
         code: String,
     },
+    /// A peer wants to send this device a file. The metadata is the sender's claim,
+    /// published so a human can judge it: nothing has been written and no byte has
+    /// been asked for. The application must answer through
+    /// [`crate::Endpoint::transfer_receiver`] before any data frame is accepted.
+    TransferOffered {
+        device_id: String,
+        stream_id: u64,
+        name: String,
+        size: u64,
+        chunk_size: u32,
+        file_sha256: String,
+        resume_from: u64,
+    },
+    /// The sender gave up on an offer or an in-flight file, so a pending decision can
+    /// be taken off screen rather than left waiting for a file that will not come.
+    TransferCancelled { device_id: String, stream_id: u64 },
 }
 
 /// Live session bookkeeping for one peer.

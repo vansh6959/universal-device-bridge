@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import QRCode from "qrcode";
 import "./App.css";
 
@@ -73,7 +73,27 @@ type UiEvent =
       message_type: string;
       code: string;
       category: string;
-    };
+    }
+  | {
+      kind: "transfer_offer";
+      device_id: string;
+      stream_id: number;
+      name: string;
+      size: number;
+      chunk_size: number;
+      file_sha256: string;
+      resume_from: number;
+    }
+  | { kind: "transfer_cancelled"; device_id: string; stream_id: number };
+
+/** An incoming file, exactly as the sender described it. Unverified until it arrives. */
+type IncomingOffer = {
+  device_id: string;
+  stream_id: number;
+  name: string;
+  size: number;
+  file_sha256: string;
+};
 
 /**
  * One honest sentence per failure category. The runtime classifies the coarse
@@ -109,7 +129,9 @@ type TransferUpdate = {
   device_id: string;
   name: string;
   stage: string;
+  direction: string;
   bytes_sent: number;
+  bytes_received: number;
   total_bytes: number;
   sha256: string;
   peer_sha256: string;
@@ -159,6 +181,8 @@ export default function App() {
   const [transfer, setTransfer] = useState<TransferUpdate | null>(null);
   const [transferBusy, setTransferBusy] = useState(false);
   const [transferError, setTransferError] = useState<string | null>(null);
+  const [incoming, setIncoming] = useState<IncomingOffer | null>(null);
+  const [receiveBusy, setReceiveBusy] = useState(false);
 
   const unlistenRef = useRef<UnlistenFn | null>(null);
 
@@ -216,6 +240,18 @@ export default function App() {
             setOfferError(`${text}. Generate a new code to try again.`);
           }
         }
+        else if (e.kind === "transfer_offer")
+          setIncoming({
+            device_id: e.device_id,
+            stream_id: e.stream_id,
+            name: e.name,
+            size: e.size,
+            file_sha256: e.file_sha256,
+          });
+        else if (e.kind === "transfer_cancelled")
+          setIncoming((cur) =>
+            cur && cur.stream_id === e.stream_id && cur.device_id === e.device_id ? null : cur,
+          );
       });
       if (cancelled) {
         unlisten();
@@ -362,6 +398,48 @@ export default function App() {
     }
   }
 
+  /**
+   * Accept an offered file. The destination is chosen first, and nothing is
+   * asked for until that choice exists: declining the picker leaves the offer
+   * pending rather than half-received.
+   */
+  async function acceptIncoming() {
+    if (!incoming) return;
+    setTransferError(null);
+    const target = await save({ title: "Choose where to save", defaultPath: incoming.name });
+    if (typeof target !== "string") return;
+    setReceiveBusy(true);
+    setTransfer(null);
+    try {
+      const done = await invoke<TransferUpdate>("accept_incoming_transfer", {
+        deviceId: incoming.device_id,
+        streamId: incoming.stream_id,
+        destPath: target,
+      });
+      setTransfer(done);
+    } catch (e) {
+      setTransferError(String(e));
+    } finally {
+      setReceiveBusy(false);
+      setIncoming(null);
+    }
+  }
+
+  /** Refuse it: the sender is told before it can put one byte on the session. */
+  async function declineIncoming() {
+    if (!incoming) return;
+    setTransferError(null);
+    try {
+      await invoke("decline_incoming_transfer", {
+        deviceId: incoming.device_id,
+        streamId: incoming.stream_id,
+      });
+    } catch (e) {
+      setTransferError(String(e));
+    }
+    setIncoming(null);
+  }
+
   async function runSelfTest() {
     setSelftestBusy(true);
     setSelftestResult(null);
@@ -447,7 +525,24 @@ export default function App() {
 
       <section className="card">
         <span className="label">File transfer</span>
-        {!transfer && !transferBusy && !transferError ? (
+        {incoming && (
+          <div className="row">
+            <span className="value">
+              {devices.find((d) => d.device_id === incoming.device_id)?.name ?? "A paired device"}{" "}
+              wants to send {incoming.name}
+            </span>
+            <span className="muted mono">{incoming.size.toLocaleString()} bytes</span>
+            <div className="actions">
+              <button className="primary" onClick={acceptIncoming} disabled={receiveBusy}>
+                {receiveBusy ? "Choosing…" : "Accept"}
+              </button>
+              <button onClick={declineIncoming} disabled={receiveBusy}>
+                Decline
+              </button>
+            </div>
+          </div>
+        )}
+        {!transfer && !transferBusy && !transferError && !incoming ? (
           <p className="muted">
             Use Send file on a connected device. Nothing is sent until that device
             accepts, and the file is only called delivered when its SHA-256 matches
@@ -458,14 +553,20 @@ export default function App() {
             <span className="value">{transfer?.name ?? "Transfer"}</span>
             {transfer && (
               <span className="muted mono">
-                {transfer.bytes_sent.toLocaleString()} / {transfer.total_bytes.toLocaleString()} bytes
+                {(transfer.direction === "from_android"
+                  ? transfer.bytes_received
+                  : transfer.bytes_sent
+                ).toLocaleString()}{" "}
+                / {transfer.total_bytes.toLocaleString()} bytes
               </span>
             )}
             <span className={`status ${transfer?.verified ? "ok" : "err"}`}>
-              {transferBusy
-                ? `${transfer?.stage ?? "starting"}…`
+              {transferBusy || receiveBusy
+                ? `${transfer?.stage ?? "receiving"}…`
                 : transfer?.verified
-                  ? "Verified by the device"
+                  ? transfer.direction === "from_android"
+                    ? "Verified here"
+                    : "Verified by the device"
                   : transferError || transfer?.message || transfer?.stage || ""}
             </span>
           </div>

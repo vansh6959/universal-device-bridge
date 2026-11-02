@@ -42,6 +42,11 @@ pub const MAX_RECEIVE_BYTES: u64 = 1 << 30;
 pub const DEFAULT_ACCEPT_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a sender waits for the receiver's own digest.
 pub const DEFAULT_RESULT_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a receiver waits for the next chunk before it gives the stream up.
+/// A sender can vanish between the offer and the first byte - it may simply have
+/// given up waiting for this side to answer - and an unbounded read would hold
+/// the session's receive queue forever. Matches Android's 15 s idle bound.
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longest filename kept after sanitising, so a hostile name cannot grow a path.
 const MAX_NAME_LEN: usize = 200;
 
@@ -202,7 +207,13 @@ async fn read_fill(file: &mut File, buf: &mut [u8]) -> Result<usize> {
     Ok(filled)
 }
 
-fn begin_envelope(req: &TransferRequest, name: &str, size: u64, sha: &str, chunk_size: u32) -> Result<Envelope> {
+fn begin_envelope(
+    req: &TransferRequest,
+    name: &str,
+    size: u64,
+    sha: &str,
+    chunk_size: u32,
+) -> Result<Envelope> {
     let p = TransferBeginPayload {
         stream_id: req.stream_id,
         name: name.to_string(),
@@ -348,8 +359,14 @@ where
     // arithmetic cannot disagree with the frames it is sent.
     let chunk_size = (req.chunk_size.max(1) as usize).min(MAX_ROUTED_CHUNK_BYTES);
 
-    io.send_env(&begin_envelope(req, &name, size, &file_sha, chunk_size as u32)?)
-        .await?;
+    io.send_env(&begin_envelope(
+        req,
+        &name,
+        size,
+        &file_sha,
+        chunk_size as u32,
+    )?)
+    .await?;
     progress(&TransferProgress {
         stage: TransferStage::AwaitingAccept,
         bytes_sent: 0,
@@ -369,7 +386,9 @@ where
     }
     if !accepted.accepted {
         return Err(NetError::Denied(
-            accepted.reason.unwrap_or_else(|| "declined by the receiver".into()),
+            accepted
+                .reason
+                .unwrap_or_else(|| "declined by the receiver".into()),
         ));
     }
 
@@ -407,7 +426,8 @@ where
             .await?;
     }
 
-    io.send_env(&complete_envelope(req.stream_id, &file_sha)?).await?;
+    io.send_env(&complete_envelope(req.stream_id, &file_sha)?)
+        .await?;
     progress(&TransferProgress {
         stage: TransferStage::AwaitingResult,
         bytes_sent: offset,
@@ -462,22 +482,43 @@ pub async fn send_file<I: TransferIo>(
     Ok(send_transfer(io, &req, &mut |_| {}).await?.sha256)
 }
 
-/// Receive one file into `dest`, publishing it only after an independent
-/// SHA-256 of the received bytes matches the declared digest.
-///
-/// Bytes go to `<dest>.part` and are renamed into place after verification, so a
-/// failed or cancelled transfer cannot leave a file that looks complete. The
-/// declared size and digest are both checked against what actually arrived -
-/// neither is trusted.
+/// Receive one file into `dest`, waiting for the sender's `transfer_begin` first.
 pub async fn receive_file<I: TransferIo + ?Sized>(io: &mut I, dest: &Path) -> Result<Received> {
     let deadline = tokio::time::Instant::now() + DEFAULT_ACCEPT_TIMEOUT;
     let begin_env = next_control_of(io, &[MessageType::TransferBegin], deadline).await?;
     let begin: TransferBeginPayload =
         serde_json::from_value(begin_env.payload).map_err(NetError::Json)?;
+    receive_announced_file(io, &begin, dest, DEFAULT_IDLE_TIMEOUT, &mut |_| {}).await
+}
 
+/// Receive a file this side has **already been offered and has decided to accept**.
+///
+/// The decision is not a formality here: nothing is created, and no acceptance is
+/// sent, until the caller - which is the application, after a human chose the
+/// destination - calls this. The declared size and digest are still only claims;
+/// both are checked against the bytes that actually arrive before anything is
+/// published.
+///
+/// Bytes go to `<dest>.part` and are renamed into place after verification, so a
+/// failed or cancelled transfer cannot leave a file that looks complete.
+///
+/// `idle` bounds the wait for each chunk. A sender that stops answering - because
+/// it gave up on this accept, or because its own link died quietly - must not
+/// leave this side holding the session's receive queue indefinitely.
+pub async fn receive_announced_file<I, F>(
+    io: &mut I,
+    begin: &TransferBeginPayload,
+    dest: &Path,
+    idle: Duration,
+    progress: &mut F,
+) -> Result<Received>
+where
+    I: TransferIo + ?Sized,
+    F: FnMut(u64) + Send,
+{
     let name = sanitize_transfer_name(&begin.name);
     let stream_id = begin.stream_id;
-    if let Err(e) = validate_begin(&begin) {
+    if let Err(e) = validate_begin(begin) {
         let _ = io
             .send_env(&accept_envelope(stream_id, false, Some(&reason_of(&e)))?)
             .await;
@@ -487,14 +528,19 @@ pub async fn receive_file<I: TransferIo + ?Sized>(io: &mut I, dest: &Path) -> Re
     // A resumed transfer appends to bytes that are already published; a fresh
     // one is staged beside the destination and only renamed once verified.
     let fresh = begin.resume_from == 0;
-    let final_path = if fresh { unique_path(dest) } else { dest.to_path_buf() };
+    let final_path = if fresh {
+        unique_path(dest)
+    } else {
+        dest.to_path_buf()
+    };
     let part_path = if fresh {
         staged_path(&final_path)
     } else {
         final_path.clone()
     };
 
-    io.send_env(&accept_envelope(stream_id, true, None)?).await?;
+    io.send_env(&accept_envelope(stream_id, true, None)?)
+        .await?;
 
     let mut hasher = Sha256::new();
     let mut received: u64 = 0;
@@ -503,7 +549,15 @@ pub async fn receive_file<I: TransferIo + ?Sized>(io: &mut I, dest: &Path) -> Re
     } else {
         let existing = std::fs::read(&part_path)?;
         if existing.len() as u64 != begin.resume_from {
-            let _ = fail(io, stream_id, "", "", 0, "resume does not match the partial file").await;
+            let _ = fail(
+                io,
+                stream_id,
+                "",
+                "",
+                0,
+                "resume does not match the partial file",
+            )
+            .await;
             let _ = std::fs::remove_file(&part_path);
             return Err(NetError::Integrity);
         }
@@ -512,11 +566,26 @@ pub async fn receive_file<I: TransferIo + ?Sized>(io: &mut I, dest: &Path) -> Re
         OpenOptions::new().append(true).open(&part_path).await?
     };
 
-    let chunk_size = begin.chunk_size.max(1) as u64;
-    let read_result = collect_chunks(io, &mut file, &mut hasher, &mut received, &begin, chunk_size)
-        .await;
+    let read_result = collect_chunks(
+        io,
+        &mut file,
+        &mut hasher,
+        &mut received,
+        begin,
+        idle,
+        progress,
+    )
+    .await;
     if let Err(e) = read_result {
-        let _ = fail(io, stream_id, &begin.file_sha256, "", received, &reason_of(&e)).await;
+        let _ = fail(
+            io,
+            stream_id,
+            &begin.file_sha256,
+            "",
+            received,
+            &reason_of(&e),
+        )
+        .await;
         if fresh {
             let _ = std::fs::remove_file(&part_path);
         }
@@ -529,11 +598,21 @@ pub async fn receive_file<I: TransferIo + ?Sized>(io: &mut I, dest: &Path) -> Re
     let done_deadline = tokio::time::Instant::now() + DEFAULT_RESULT_TIMEOUT;
     let done_env = next_control_of(io, &[MessageType::TransferComplete], done_deadline).await;
     let declared = match done_env {
-        Ok(env) => serde_json::from_value::<TransferCompletePayload>(env.payload)
-            .map_err(NetError::Json)?
-            .file_sha256,
+        Ok(env) => {
+            serde_json::from_value::<TransferCompletePayload>(env.payload)
+                .map_err(NetError::Json)?
+                .file_sha256
+        }
         Err(e) => {
-            let _ = fail(io, stream_id, &begin.file_sha256, "", received, "no completion frame").await;
+            let _ = fail(
+                io,
+                stream_id,
+                &begin.file_sha256,
+                "",
+                received,
+                "no completion frame",
+            )
+            .await;
             if fresh {
                 let _ = std::fs::remove_file(&part_path);
             }
@@ -616,21 +695,41 @@ async fn fail<I: TransferIo + ?Sized>(
     received_bytes: u64,
     message: &str,
 ) -> Result<()> {
-    io.send_env(&result_envelope(stream_id, false, expected, actual, received_bytes, message)?)
-        .await
+    io.send_env(&result_envelope(
+        stream_id,
+        false,
+        expected,
+        actual,
+        received_bytes,
+        message,
+    )?)
+    .await
 }
 
-/// Pull chunks until the final one, answering pings as they arrive.
-async fn collect_chunks<I: TransferIo + ?Sized>(
+/// Pull chunks until the final one, answering pings as they arrive and reporting
+/// the running byte count so a user can watch real bytes rather than a guess.
+async fn collect_chunks<I, F>(
     io: &mut I,
     file: &mut File,
     hasher: &mut Sha256,
     received: &mut u64,
     begin: &TransferBeginPayload,
-    chunk_size: u64,
-) -> Result<()> {
+    idle: Duration,
+    progress: &mut F,
+) -> Result<()>
+where
+    I: TransferIo + ?Sized,
+    F: FnMut(u64) + Send,
+{
+    // `validate_begin` already rejected a zero chunk size; `max(1)` keeps the
+    // sequence arithmetic total even if a caller ever skips that check.
+    let chunk_size = begin.chunk_size.max(1) as u64;
     loop {
-        match io.recv_inbound().await? {
+        let inbound = match tokio::time::timeout(idle, io.recv_inbound()).await {
+            Ok(r) => r?,
+            Err(_) => return Err(NetError::Timeout),
+        };
+        match inbound {
             Inbound::Data(chunk) => {
                 if chunk.stream_id != begin.stream_id {
                     return Err(NetError::Integrity);
@@ -654,13 +753,16 @@ async fn collect_chunks<I: TransferIo + ?Sized>(
                 file.write_all(&chunk.data).await?;
                 hasher.update(&chunk.data);
                 *received += chunk.data.len() as u64;
+                progress(*received);
                 if chunk.final_chunk {
                     return Ok(());
                 }
             }
             Inbound::Control(env) => match env.kind {
                 MessageType::Ping => io.send_env(&pong_for(&env)).await?,
-                MessageType::TransferCancel => return Err(NetError::Denied("cancelled by sender".into())),
+                MessageType::TransferCancel => {
+                    return Err(NetError::Denied("cancelled by sender".into()))
+                }
                 k => {
                     return Err(NetError::Denied(format!(
                         "unexpected {} in the middle of a transfer",
