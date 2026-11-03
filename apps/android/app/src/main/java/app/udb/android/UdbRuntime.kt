@@ -151,11 +151,41 @@ class UdbRuntime(private val context: Context) {
 
     val identity: IdentityKeyPair = IdentityKeyPair.loadOrCreate(appContext.filesDir)
     val store: TrustStore = TrustStore.open(appContext)
-    val certificate: Tls.DeviceCertificate = loadOrCreateCertificate()
 
     private val io: ExecutorService = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "udb-io").apply { isDaemon = true }
     }
+
+    /**
+     * This device's TLS material, built on [io] rather than here.
+     *
+     * Building it means the bundled Bouncy Castle provider, two X.509 parses and an EC key
+     * factory. Those used to run inside this constructor, which `MainActivity.onCreate` calls on
+     * the main thread, and a system trace of a real ANR caught the main thread still in
+     * `BouncyCastleProvider` setup 5,287 ms into the activity-launch message. See [OffMainThread].
+     */
+    private val material = OffMainThread(io) {
+        val startedAt = android.os.SystemClock.elapsedRealtime()
+        loadOrCreateCertificate().also {
+            SessionLog.line(
+                "udb-app ts=${System.currentTimeMillis()} ev=device_material " +
+                    "thread=${Thread.currentThread().name} " +
+                    "ms=${android.os.SystemClock.elapsedRealtime() - startedAt}",
+            )
+        }
+    }
+
+    /** The device certificate: read, not built, on whatever thread needs it. */
+    val certificate: Tls.DeviceCertificate
+        get() = material.current
+
+    /** The thread that actually built the material, and how long it took. Null until it is built. */
+    val materialPreparedOn: String?
+        get() = material.preparedOn
+
+    val materialPreparationMillis: Long
+        get() = material.preparationMillis
+
     private val scheduler: ScheduledExecutorService =
         Executors.newSingleThreadScheduledExecutor { runnable ->
             Thread(runnable, "udb-heartbeat").apply { isDaemon = true }
@@ -221,6 +251,9 @@ class UdbRuntime(private val context: Context) {
     val capabilities: List<String> = listOf("pairing", "clipboard", "files")
 
     fun start() {
+        // Ask for the device material now, on the io pool, so that whatever needs it first does
+        // not have to wait for a cold provider build. Nothing here blocks waiting for it.
+        material.prepare()
         publish()
         startDiscovery()
     }
