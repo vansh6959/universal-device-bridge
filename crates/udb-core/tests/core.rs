@@ -46,6 +46,7 @@ fn store_devices_and_transfers() {
         file_sha256: "deadbeef".into(),
         direction: "in".into(),
         status: "resuming".into(),
+        ..Default::default()
     };
     store.put_transfer(&t, 11).unwrap();
     let listed = store.list_transfers().unwrap();
@@ -57,9 +58,9 @@ fn store_devices_and_transfers() {
 }
 
 #[test]
-fn migration_reaches_version_two() {
+fn migration_reaches_version_three() {
     let store = Store::in_memory().unwrap();
-    assert_eq!(store.schema_version().unwrap(), 2);
+    assert_eq!(store.schema_version().unwrap(), 3);
 }
 
 /// A database written by the Phase 0 schema must open, migrate in place, and
@@ -91,7 +92,7 @@ fn migrates_a_version_one_database_without_losing_rows() {
     }
 
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 2);
+    assert_eq!(store.schema_version().unwrap(), 3);
     let got = store.get_device("legacy").unwrap();
     assert_eq!(got.name, "Old Pixel");
     assert_eq!(got.last_seen, 55);
@@ -102,7 +103,7 @@ fn migrates_a_version_one_database_without_losing_rows() {
     // Reopening must not re-run or double-apply migration 2.
     drop(store);
     let again = Store::open(&path).unwrap();
-    assert_eq!(again.schema_version().unwrap(), 2);
+    assert_eq!(again.schema_version().unwrap(), 3);
     assert_eq!(again.list_devices().unwrap().len(), 1);
 }
 

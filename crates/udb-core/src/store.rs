@@ -84,7 +84,11 @@ impl DeviceRecord {
     }
 }
 
-#[derive(Debug, Clone)]
+/// One transfer as this device last knew it. Every number is a claim to re-verify
+/// against the file, not an instruction: `durable_offset` and `prefix_sha256` describe
+/// bytes that were synced *and* committed, which is the only offset recovery may resume
+/// from, and `source_identity` is what the source has to match before a resume starts.
+#[derive(Debug, Clone, Default)]
 pub struct TransferRecord {
     pub stream_id: u64,
     pub peer_id: String,
@@ -94,7 +98,46 @@ pub struct TransferRecord {
     pub file_sha256: String,
     pub direction: String,
     pub status: String,
+    /// The M4 epoch this side proved, so a resume can open the next one and no old
+    /// control message can be mistaken for a new one.
+    pub generation: i64,
+    pub chunk_size: i64,
+    pub part_path: String,
+    pub dest_path: String,
+    pub durable_offset: i64,
+    pub prefix_sha256: String,
+    pub source_ref: String,
+    pub source_identity: String,
+    pub protocol_version: i64,
+    pub reason: String,
+    pub created_at: i64,
+    pub completed_at: i64,
+    pub cancelled_at: i64,
+    pub updated_at: i64,
 }
+
+/// One durable checkpoint of a received transfer: bytes that reached the file, were
+/// synced, and were committed here together with the digest of exactly that prefix.
+/// Recovery walks these newest-first and takes the first whose digest still matches the
+/// bytes on disk, which is what makes "truncate to the last verified offset" an
+/// algorithm rather than a hope.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub offset: u64,
+    pub prefix_sha256: String,
+    pub generation: i64,
+    pub created_at: i64,
+}
+
+/// How many checkpoints a transfer keeps. Bounded because recovery re-hashes each
+/// candidate in the worst case, and an unbounded history turns a restart into a
+/// whole-file scan per candidate.
+pub const CHECKPOINTS_KEPT: i64 = 8;
+
+/// A `recovering` row untouched for this long belongs to a recovery that died halfway,
+/// so it may be claimed again. Without this, a crash inside recovery would strand the
+/// transfer permanently.
+pub const RECOVERY_CLAIM_STALE_SECONDS: i64 = 300;
 
 /// One non-secret audit row per pairing attempt. The pairing secret is never
 /// written to the database; only the transcript digest and outcome are kept.
@@ -150,6 +193,35 @@ const MIGRATIONS: &[&str] = &[
         created_at INTEGER NOT NULL
     );
     CREATE UNIQUE INDEX IF NOT EXISTS devices_public_key ON devices(public_key);",
+    // 3: what recovery needs to know, and the checkpoints it re-verifies against.
+    //
+    // Every number here is a claim, not an authority: `durable_offset` is only ever
+    // advanced after the file was synced and the prefix digest was computed over exactly
+    // those bytes, and recovery re-derives both from disk before it trusts either.
+    "ALTER TABLE transfers ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE transfers ADD COLUMN chunk_size INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE transfers ADD COLUMN part_path TEXT NOT NULL DEFAULT '';
+    ALTER TABLE transfers ADD COLUMN dest_path TEXT NOT NULL DEFAULT '';
+    ALTER TABLE transfers ADD COLUMN durable_offset INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE transfers ADD COLUMN prefix_sha256 TEXT NOT NULL DEFAULT '';
+    ALTER TABLE transfers ADD COLUMN source_ref TEXT NOT NULL DEFAULT '';
+    ALTER TABLE transfers ADD COLUMN source_identity TEXT NOT NULL DEFAULT '';
+    ALTER TABLE transfers ADD COLUMN protocol_version INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE transfers ADD COLUMN reason TEXT NOT NULL DEFAULT '';
+    ALTER TABLE transfers ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE transfers ADD COLUMN completed_at INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE transfers ADD COLUMN cancelled_at INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE IF NOT EXISTS transfer_checkpoints (
+        stream_id INTEGER NOT NULL,
+        peer_id TEXT NOT NULL,
+        offset INTEGER NOT NULL,
+        prefix_sha256 TEXT NOT NULL,
+        generation INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (stream_id, peer_id, offset)
+    );
+    CREATE INDEX IF NOT EXISTS checkpoints_by_offset
+        ON transfer_checkpoints(stream_id, peer_id, offset DESC);",
 ];
 
 const DEVICE_COLUMNS: &str =
@@ -161,9 +233,26 @@ pub struct Store {
     conn: Connection,
 }
 
+/// Recovery's promise is that a committed checkpoint outlives an abrupt kill, so the
+/// SQLite setting that decides it is configured here rather than assumed from the default.
+/// A rollback journal - what this store silently used before - leaves a committed row
+/// readable only once the journal is checkpointed, which is not the guarantee the
+/// reconciliation in M5 is written against.
+fn configure_durability(conn: &Connection) -> Result<()> {
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    // WAL alone is not enough: with `synchronous=NORMAL` SQLite returns from a commit
+    // before the WAL has reached the disk, so the last committed checkpoint can still be
+    // lost on power loss - and that checkpoint row is exactly what recovery truncates or
+    // resumes from. The cost is one fsync per checkpoint, and a checkpoint is one per
+    // 4 MiB, never one per chunk.
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let conn = Connection::open(path)?;
+        configure_durability(&conn)?;
         let mut store = Self { conn };
         store.migrate()?;
         Ok(store)
@@ -181,6 +270,29 @@ impl Store {
             .conn
             .query_row("SELECT COALESCE(MAX(version),0) FROM schema_version", [], |r| r.get(0))
             .unwrap_or(0))
+    }
+
+    /// The durability SQLite actually granted, as `(journal_mode, synchronous)`.
+    ///
+    /// Reported rather than assumed: `journal_mode` can be declined (a read-only or
+    /// networked file keeps its old mode) and `synchronous` is a number the pragma layer
+    /// translates, so what this connection believes about the disk is only knowable here.
+    /// Recovery's truncation rule depends on both.
+    pub fn durability(&self) -> Result<(String, String)> {
+        let journal = self
+            .conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))?;
+        let synchronous = match self
+            .conn
+            .query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))?
+        {
+            0 => "off",
+            1 => "normal",
+            2 => "full",
+            3 => "extra",
+            other => return Ok((journal, other.to_string())),
+        };
+        Ok((journal, synchronous.to_string()))
     }
 
     /// Applied once on open; each step runs inside its own transaction so a
@@ -397,36 +509,148 @@ impl Store {
         Ok(out)
     }
 
+    /// Insert or update a transfer row. Idempotent, and conservative in the three ways
+    /// recovery depends on: `created_at` is never rewritten, `durable_offset` never moves
+    /// back, and the prefix digest only changes together with the offset it describes.
     pub fn put_transfer(&self, t: &TransferRecord, now: i64) -> Result<()> {
+        let born = if t.created_at == 0 { now } else { t.created_at };
         self.conn.execute(
-            "INSERT INTO transfers (stream_id,peer_id,name,size,received,file_sha256,direction,status,updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+            "INSERT INTO transfers (stream_id,peer_id,name,size,received,file_sha256,direction,status,
+                                    generation,chunk_size,part_path,dest_path,durable_offset,prefix_sha256,
+                                    source_ref,source_identity,protocol_version,reason,created_at,
+                                    completed_at,cancelled_at,updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
              ON CONFLICT(stream_id,peer_id) DO UPDATE SET
                name=excluded.name, size=excluded.size, received=excluded.received,
                file_sha256=excluded.file_sha256, direction=excluded.direction,
-               status=excluded.status, updated_at=excluded.updated_at",
+               status=excluded.status,
+               generation=MAX(excluded.generation, transfers.generation),
+               chunk_size=excluded.chunk_size, part_path=excluded.part_path,
+               dest_path=excluded.dest_path,
+               durable_offset=MAX(excluded.durable_offset, transfers.durable_offset),
+               prefix_sha256=CASE WHEN excluded.durable_offset >= transfers.durable_offset
+                                  THEN excluded.prefix_sha256 ELSE transfers.prefix_sha256 END,
+               source_ref=excluded.source_ref, source_identity=excluded.source_identity,
+               protocol_version=excluded.protocol_version, reason=excluded.reason,
+               completed_at=COALESCE(NULLIF(excluded.completed_at,0), transfers.completed_at),
+               cancelled_at=COALESCE(NULLIF(excluded.cancelled_at,0), transfers.cancelled_at),
+               updated_at=excluded.updated_at",
             params![
                 t.stream_id as i64, t.peer_id, t.name, t.size, t.received, t.file_sha256,
-                t.direction, t.status, now
+                t.direction, t.status, t.generation, t.chunk_size, t.part_path, t.dest_path,
+                t.durable_offset, t.prefix_sha256, t.source_ref, t.source_identity,
+                t.protocol_version, t.reason, born, t.completed_at, t.cancelled_at, now
             ],
         )?;
         Ok(())
     }
 
+    /// The row for one transfer, as this device last committed it.
+    pub fn get_transfer(&self, stream_id: u64, peer_id: &str) -> Result<Option<TransferRecord>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {TRANSFER_COLUMNS} FROM transfers WHERE stream_id=?1 AND peer_id=?2"
+        ))?;
+        let mut rows = stmt.query_map(params![stream_id as i64, peer_id], row_to_transfer)?;
+        Ok(match rows.next() {
+            Some(r) => Some(r?),
+            None => None,
+        })
+    }
+
     pub fn list_transfers(&self) -> Result<Vec<TransferRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT stream_id,peer_id,name,size,received,file_sha256,direction,status FROM transfers ORDER BY stream_id DESC",
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {TRANSFER_COLUMNS} FROM transfers ORDER BY stream_id DESC"
+        ))?;
+        let rows = stmt.query_map([], row_to_transfer)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// History for the UI: newest activity first, and bounded, because a device that
+    /// has transferred for a year must still open instantly.
+    pub fn transfers_page(&self, limit: i64, offset: i64) -> Result<Vec<TransferRecord>> {
+        self.transfers_matching(
+            &format!(
+                "SELECT {TRANSFER_COLUMNS} FROM transfers \
+                 ORDER BY updated_at DESC, stream_id DESC LIMIT ?1 OFFSET ?2"
+            ),
+            params![limit, offset],
+        )
+    }
+
+    /// Rows a deliberate resume may legitimately be offered for: paused or interrupted,
+    /// nothing terminal, and nothing already under recovery.
+    pub fn recoverable(&self) -> Result<Vec<TransferRecord>> {
+        self.transfers_matching(
+            &format!(
+                "SELECT {TRANSFER_COLUMNS} FROM transfers \
+                 WHERE status IN ('paused','interrupted') \
+                 ORDER BY updated_at DESC, stream_id DESC"
+            ),
+            &[],
+        )
+    }
+
+    /// Move one row into `recovering`, and report whether this caller won.
+    ///
+    /// The `WHERE` clause is the whole exclusion argument: a row another recovery already
+    /// claimed is not `paused` or `interrupted` any more, so a second caller changes zero
+    /// rows. A `recovering` row older than [`RECOVERY_CLAIM_STALE_SECONDS`] belongs to a
+    /// recovery that died halfway, and is claimable again - otherwise that transfer could
+    /// never be recovered without editing the database by hand.
+    pub fn claim_for_recovery(&self, stream_id: u64, peer_id: &str, now: i64) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE transfers SET status='recovering', updated_at=?3
+             WHERE stream_id=?1 AND peer_id=?2
+               AND (status IN ('paused','interrupted')
+                    OR (status='recovering' AND ?3 - updated_at >= ?4))",
+            params![stream_id as i64, peer_id, now, RECOVERY_CLAIM_STALE_SECONDS],
+        )? > 0)
+    }
+
+    /// Record that `offset` bytes were synced to the file and committed together. Keeps
+    /// each transfer's checkpoint history bounded to [`CHECKPOINTS_KEPT`].
+    pub fn record_checkpoint(
+        &self,
+        stream_id: u64,
+        peer_id: &str,
+        offset: u64,
+        prefix_sha256: &str,
+        generation: i64,
+        now: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO transfer_checkpoints
+             (stream_id,peer_id,offset,prefix_sha256,generation,created_at)
+             VALUES (?1,?2,?3,?4,?5,?6)",
+            params![stream_id as i64, peer_id, offset as i64, prefix_sha256, generation, now],
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(TransferRecord {
-                stream_id: r.get::<_, i64>(0)? as u64,
-                peer_id: r.get(1)?,
-                name: r.get(2)?,
-                size: r.get(3)?,
-                received: r.get(4)?,
-                file_sha256: r.get(5)?,
-                direction: r.get(6)?,
-                status: r.get(7)?,
+        self.conn.execute(
+            "DELETE FROM transfer_checkpoints
+             WHERE stream_id=?1 AND peer_id=?2 AND offset NOT IN (
+               SELECT offset FROM transfer_checkpoints
+               WHERE stream_id=?1 AND peer_id=?2 ORDER BY offset DESC LIMIT ?3)",
+            params![stream_id as i64, peer_id, CHECKPOINTS_KEPT],
+        )?;
+        Ok(())
+    }
+
+    /// This transfer's checkpoints, newest first: the order recovery walks, re-hashing
+    /// each candidate until one matches the bytes actually on disk.
+    pub fn checkpoints(&self, stream_id: u64, peer_id: &str) -> Result<Vec<Checkpoint>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT offset,prefix_sha256,generation,created_at FROM transfer_checkpoints
+             WHERE stream_id=?1 AND peer_id=?2 ORDER BY offset DESC",
+        )?;
+        let rows = stmt.query_map(params![stream_id as i64, peer_id], |r| {
+            Ok(Checkpoint {
+                offset: r.get::<_, i64>(0)? as u64,
+                prefix_sha256: r.get(1)?,
+                generation: r.get(2)?,
+                created_at: r.get(3)?,
             })
         })?;
         let mut out = Vec::new();
@@ -435,6 +659,51 @@ impl Store {
         }
         Ok(out)
     }
+
+    fn transfers_matching(
+        &self,
+        sql: &str,
+        args: &[&dyn rusqlite::ToSql],
+    ) -> Result<Vec<TransferRecord>> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(args, row_to_transfer)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+}
+
+const TRANSFER_COLUMNS: &str = "stream_id,peer_id,name,size,received,file_sha256,direction,status,\
+    generation,chunk_size,part_path,dest_path,durable_offset,prefix_sha256,source_ref,\
+    source_identity,protocol_version,reason,created_at,completed_at,cancelled_at,updated_at";
+
+fn row_to_transfer(r: &Row<'_>) -> rusqlite::Result<TransferRecord> {
+    Ok(TransferRecord {
+        stream_id: r.get::<_, i64>(0)? as u64,
+        peer_id: r.get(1)?,
+        name: r.get(2)?,
+        size: r.get(3)?,
+        received: r.get(4)?,
+        file_sha256: r.get(5)?,
+        direction: r.get(6)?,
+        status: r.get(7)?,
+        generation: r.get(8)?,
+        chunk_size: r.get(9)?,
+        part_path: r.get(10)?,
+        dest_path: r.get(11)?,
+        durable_offset: r.get(12)?,
+        prefix_sha256: r.get(13)?,
+        source_ref: r.get(14)?,
+        source_identity: r.get(15)?,
+        protocol_version: r.get(16)?,
+        reason: r.get(17)?,
+        created_at: r.get(18)?,
+        completed_at: r.get(19)?,
+        cancelled_at: r.get(20)?,
+        updated_at: r.get(21)?,
+    })
 }
 
 fn row_to_device(r: &Row<'_>) -> rusqlite::Result<DeviceRecord> {
