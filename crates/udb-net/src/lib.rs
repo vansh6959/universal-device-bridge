@@ -5,6 +5,7 @@ pub mod discovery;
 pub mod endpoint;
 pub mod error;
 pub mod pair;
+pub mod recovery;
 pub mod runtime;
 pub mod session;
 pub mod tls;
@@ -21,6 +22,7 @@ pub use endpoint::{
     QR_VERSION, SESSION_CB_CONTEXT,
 };
 pub use error::{NetError, Result};
+pub use recovery::{reconcile_staged, StagedTransfer, StagedVerdict};
 pub use pair::{
     auth_failure_envelope, commit_paired, disconnect_envelope, LocalMaterial, PairedOutcome,
     PeerInfo, PairEngine, Phase, Role, Step, EXPORTER_LABEL, MIN_SUPPORTED_VERSION,
