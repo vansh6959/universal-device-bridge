@@ -40,11 +40,12 @@ pub use tls::{
 };
 pub use transfer::{
     receive_announced_file, receive_announced_file_with, receive_file, sanitize_transfer_name,
-    send_file, send_transfer, sha256_hex, CREDIT_GRANT_CHUNKS, DEFAULT_CHUNK_SIZE,
+    send_file, send_transfer, sha256_hex, CREDIT_GRANT_CHUNKS, CHECKPOINT_BYTES,
+    CheckpointCommit, CheckpointProposal, DEFAULT_CHUNK_SIZE, DEFAULT_ACCEPT_TIMEOUT,
     DEFAULT_IDLE_TIMEOUT, DEFAULT_PAUSE_HOLD, DEFAULT_PAUSE_WAIT, DEFAULT_RESULT_TIMEOUT,
-    DEFAULT_ACCEPT_TIMEOUT, MAX_RECEIVE_BYTES, ParkedReceive, ReceiveOptions, TRANSFER_WINDOW_CHUNKS,
-    Received, TransferControl, TransferIntent, TransferIo, TransferProgress, TransferReport,
-    TransferRequest, TransferStage, TransferStatus,
+    DurableCheckpoints, DurabilityEvent, DurabilityObserver, MAX_RECEIVE_BYTES, ParkedReceive,
+    ReceiveOptions, TRANSFER_WINDOW_CHUNKS, Received, TransferControl, TransferIntent, TransferIo,
+    TransferProgress, TransferReport, TransferRequest, TransferStage, TransferStatus,
 };
 
 pub use tokio_rustls;

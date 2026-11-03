@@ -864,6 +864,7 @@ async fn accept_incoming_transfer(
     let opts = udb_net::ReceiveOptions {
         control: Some(control.clone()),
         parked: parked.clone(),
+        ..Default::default()
     };
     let result = receive_announced_file_with(
         &mut io,

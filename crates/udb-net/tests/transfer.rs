@@ -1,6 +1,6 @@
 //! M1 transfer tests: the real protocol between a sender and the receiver rules.
 //!
-//! Every test drives actual frames over an authenticated framing session and
+//! Every test drives actual fraXes over an authenticated framing session and
 //! asserts on what lands on disk. A receiver must publish a file only after its
 //! own SHA-256 of the received bytes matches the sender's declared digest, and a
 //! refused transfer must leave nothing that could be mistaken for a complete file.
@@ -2378,6 +2378,7 @@ async fn a_receiver_pause_drains_then_resumes_to_the_same_digest() {
     let opts = ReceiveOptions {
         control: Some(control.clone()),
         parked: None,
+        ..Default::default()
     };
     let dest_in = dest.clone();
     let receive = tokio::spawn(async move {
@@ -2479,6 +2480,7 @@ async fn a_chunk_after_a_confirmed_boundary_is_a_breach() {
     let opts = ReceiveOptions {
         control: Some(control.clone()),
         parked: None,
+        ..Default::default()
     };
     let dest_in = dest.clone();
     let receive = tokio::spawn(async move {
@@ -2532,6 +2534,7 @@ async fn a_paused_receiver_is_not_a_timed_out_sender() {
     let opts = ReceiveOptions {
         control: Some(control.clone()),
         parked: None,
+        ..Default::default()
     };
     // The idle bound is deliberately tiny: it is what would kill a paused transfer
     // if a pause were mistaken for a sender that stopped answering.
@@ -2605,6 +2608,7 @@ async fn a_cancel_while_paused_removes_the_staged_file_and_keeps_the_session() {
     let opts = ReceiveOptions {
         control: Some(control.clone()),
         parked: None,
+        ..Default::default()
     };
     let dest_in = dest.clone();
     let receive = tokio::spawn(async move {
@@ -2656,6 +2660,7 @@ async fn a_session_that_dies_while_paused_interrupts_and_keeps_what_it_can_prove
         let opts = ReceiveOptions {
             control: Some(control.clone()),
             parked: None,
+            ..Default::default()
         };
         let dest_in = dest.clone();
         let receive = tokio::spawn(async move {
@@ -2728,6 +2733,7 @@ async fn a_session_that_dies_while_paused_interrupts_and_keeps_what_it_can_prove
     let opts = ReceiveOptions {
         control: None,
         parked: Some(parked),
+        ..Default::default()
     };
     let dest_in = dest.clone();
     let receive = tokio::spawn(async move {
@@ -2873,6 +2879,7 @@ async fn a_parked_receiver_reports_the_park_without_a_new_byte() {
     let opts = ReceiveOptions {
         control: Some(control.clone()),
         parked: None,
+        ..Default::default()
     };
     let seen: std::sync::Arc<std::sync::Mutex<Vec<(TransferStage, u64)>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2970,4 +2977,920 @@ async fn a_parked_receiver_reports_the_park_without_a_new_byte() {
             .any(|(stage, _)| *stage == TransferStage::Pausing),
         "and the wait for the boundary is visible too: {recorded:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// M5 durable checkpoints: what the receiving loop promises, and when.
+//
+// Two clocks run inside the receive loop, and keeping them apart is the point.
+// Flow control answers the wire: credit is paid as chunks are consumed, on M3's
+// rhythm, because a sender that runs out of window stops moving. Durability
+// answers the disk: an offset is promised to SQLite only after those same bytes
+// have been synced. The M3 window is 1 MiB and the checkpoint interval is 4 MiB,
+// so a loop that let credit wait for a checkpoint would deadlock a sender that
+// was never asked to wait for anything.
+// ---------------------------------------------------------------------------
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use udb_core::store::{Checkpoint, Store};
+use udb_net::transfer::{
+    CREDIT_GRANT_CHUNKS, CHECKPOINT_BYTES, CheckpointProposal, DurableCheckpoints, DurabilityEvent,
+    TransferIo,
+};
+use udb_net::{reconcile_staged, Received, StagedTransfer, StagedVerdict};
+
+/// The peer these checkpoints are recorded under. The value is arbitrary; the column
+/// is not, and a row without it could not be re-claimed by the device that owns it.
+const PEER: &str = "peer-under-test";
+
+/// A lock a poisoned mutex must not turn into a lost assertion: the crash-injection
+/// tests below kill a task, and the data behind these locks is still sound.
+fn guard<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// How many bytes the staged file really holds, once nobody is writing it.
+///
+/// Read through a handle, not through the directory entry - and only after the writer
+/// is gone. While the receiving loop has the file open, a second handle on Windows can
+/// report a length that is shorter than what the writer has already synced, so a test
+/// that measured durability by polling the path would be measuring the wrong thing.
+/// The engine's own promise is proven instead by the order of its events and, after a
+/// crash, by `reconcile_staged` hashing the bytes that are really there.
+fn disk_len(path: &Path) -> u64 {
+    std::fs::File::open(path)
+        .and_then(|f| f.metadata())
+        .map(|m| m.len())
+        .unwrap_or(0)
+}
+
+/// A checkpoint proposal is a promise, so its own shape has to hold up: a non-zero
+/// offset, a digest that can be compared, and the epoch that makes it stale-able.
+fn assert_well_formed(p: &CheckpointProposal) {
+    assert!(p.offset > 0, "an offset of zero is not a promise worth writing down");
+    assert_eq!(
+        p.prefix_sha256.len(),
+        64,
+        "a prefix digest has to be a SHA-256: {:?}",
+        p.prefix_sha256
+    );
+    assert!(
+        p.prefix_sha256.chars().all(|c| c.is_ascii_hexdigit()),
+        "and hex: {}",
+        p.prefix_sha256
+    );
+    assert!(p.generation > 0, "the epoch it arrived in is what a resume checks: {p:?}");
+}
+
+/// One point of a checkpoint, named the way the crash matrix names it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EventPoint {
+    BeforeSync,
+    Synced,
+    Committed,
+}
+
+fn point_of(ev: &DurabilityEvent) -> EventPoint {
+    match ev {
+        DurabilityEvent::BeforeSync { .. } => EventPoint::BeforeSync,
+        DurabilityEvent::Synced { .. } => EventPoint::Synced,
+        DurabilityEvent::Committed { .. } => EventPoint::Committed,
+    }
+}
+
+fn offset_of(ev: &DurabilityEvent) -> u64 {
+    match ev {
+        DurabilityEvent::BeforeSync { offset } | DurabilityEvent::Synced { offset } => *offset,
+        DurabilityEvent::Committed { offset, .. } => *offset,
+    }
+}
+
+/// What the seam does besides committing: the ordered log every test asserts on, plus
+/// the one injected death or refusal the crash matrix needs.
+#[derive(Clone, Copy)]
+enum Injected {
+    /// Nothing injected: durability on, the transfer runs to the end.
+    Clean,
+    /// The receive task dies at the `n`th (1-based) sighting of this point. A panic
+    /// inside the task is the closest honest stand-in for a process killed there:
+    /// everything already written stays on disk, nothing after it ever happens.
+    /// What it cannot imitate is a power failure, which is said where it matters.
+    PanicAt(EventPoint, u64),
+    /// The `n`th commit refuses. That is a database which cannot make a promise, and
+    /// the loop has to stop rather than keep accepting bytes it cannot account for.
+    RefuseAt(u64),
+}
+
+/// The seam under construction: real SQLite rows behind the commit, an ordered event
+/// log in front of it, and the crash or refusal the test asks for.
+struct Checkpoints {
+    /// Taken by the `ReceiveOptions` this is attached to.
+    cps: Option<DurableCheckpoints>,
+    events: Arc<StdMutex<Vec<DurabilityEvent>>>,
+    store: Arc<StdMutex<Store>>,
+}
+
+impl Checkpoints {
+    fn log(&self) -> Vec<DurabilityEvent> {
+        guard(&self.events).clone()
+    }
+
+    /// The rows a restart would read back, newest first, exactly as `Store` returns
+    /// them to the reconciliation walk.
+    fn stored(&self, stream: u64) -> Vec<Checkpoint> {
+        guard(&self.store).checkpoints(stream, PEER).unwrap()
+    }
+}
+
+/// A durability seam backed by a real database file, because the promise being tested
+/// is a durable one. The transaction that also advances `transfers.durable_offset` is
+/// the store's own and is covered by the migration tests in `udb-core`; here the
+/// question is only whether the receive loop ever asks for a promise it cannot keep.
+fn seam(dir: &Path, stream: u64, part: &Path, interval: u64, injected: Injected) -> Checkpoints {
+    let store = Arc::new(StdMutex::new(
+        Store::open(dir.join("udb-m5-checkpoints.sqlite")).unwrap(),
+    ));
+    let events: Arc<StdMutex<Vec<DurabilityEvent>>> = Arc::new(StdMutex::new(Vec::new()));
+    let sightings = Arc::new(AtomicU64::new(0));
+    let commits = Arc::new(AtomicU64::new(0));
+
+    let log = events.clone();
+    let crash_point = injected;
+    let observe = Arc::new(move |ev: &DurabilityEvent| {
+        guard(&log).push(ev.clone());
+        if let Injected::PanicAt(point, n) = crash_point {
+            if point_of(ev) == point && sightings.fetch_add(1, Ordering::SeqCst) + 1 == n {
+                panic!("injected crash at {point:?} #{n}");
+            }
+        }
+    }) as Arc<dyn Fn(&DurabilityEvent) + Send + Sync>;
+
+    let commit_store = store.clone();
+    let commit_inject = injected;
+    let probe_part = part.to_path_buf();
+    let commit = Arc::new(move |p: &CheckpointProposal| -> udb_net::Result<()> {
+        assert_well_formed(p);
+        // Ask the file, not the file's length. Whatever this side is about to promise,
+        // the bytes have to be readable out of the staged file right now - and that is
+        // checked by reading them and hashing them, so the promise is verified against
+        // the storage rather than against a counter this process kept for itself.
+        let mut probe = std::fs::File::open(&probe_part)
+            .unwrap_or_else(|e| panic!("the staged file is not readable at {}: {e}", p.offset));
+        let mut held = vec![0u8; p.offset as usize];
+        std::io::Read::read_exact(&mut probe, &mut held)
+            .unwrap_or_else(|e| panic!("{} bytes were promised, reading them failed: {e}", p.offset));
+        assert_eq!(
+            sha256_hex(&held),
+            p.prefix_sha256,
+            "the checkpoint at {} does not match the bytes on disk",
+            p.offset
+        );
+        let n = commits.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Injected::RefuseAt(m) = commit_inject {
+            if n == m {
+                return Err(NetError::State("injected: the checkpoint database refused".into()));
+            }
+        }
+        guard(&commit_store)
+            .record_checkpoint(stream, PEER, p.offset, &p.prefix_sha256, p.generation as i64, n as i64)
+            .map_err(|e| NetError::State(e.to_string()))
+    }) as Arc<dyn Fn(&CheckpointProposal) -> udb_net::Result<()> + Send + Sync>;
+
+    Checkpoints {
+        cps: Some(DurableCheckpoints {
+            commit,
+            interval,
+            observe: Some(observe),
+        }),
+        events,
+        store,
+    }
+}
+
+/// The scripted sender the checkpoint tests share: frame the whole payload, then
+/// announce it finished. The receiver is the only engine under test here.
+async fn blast(client: &mut Client, stream: u64, payload: &[u8], chunk: usize) {
+    for (seq, piece) in payload.chunks(chunk).enumerate() {
+        let last = (seq + 1) * chunk >= payload.len();
+        client
+            .send_chunk(&Chunk::new(
+                stream,
+                seq as u64,
+                (seq * chunk) as u64,
+                piece.to_vec(),
+                last,
+            ))
+            .await
+            .unwrap();
+    }
+    client
+        .send_envelope(&complete_frame(stream, &sha256_hex(payload)))
+        .await
+        .unwrap();
+}
+
+/// Start the real receiving loop with these options. The handle is handed back
+/// because a crash-injection test has to observe the task dying, not its result.
+#[allow(clippy::type_complexity)]
+fn spawn_receiving(
+    mut server: Server,
+    begin: TransferBeginPayload,
+    dest: PathBuf,
+    opts: ReceiveOptions,
+) -> tokio::task::JoinHandle<udb_net::Result<Received>> {
+    tokio::spawn(async move {
+        receive_announced_file_with(&mut server, &begin, &dest, LONG, &mut |_| {}, &opts).await
+    })
+}
+
+/// Count the credit frames one io sends, so M3's rhythm can be read off a receive
+/// loop that is also doing durability.
+struct Counted<S> {
+    inner: S,
+    grants: Arc<StdMutex<Vec<u64>>>,
+}
+
+impl<S: TransferIo + Send> TransferIo for Counted<S> {
+    async fn send_env(&mut self, env: &Envelope) -> udb_net::Result<()> {
+        if env.kind == MessageType::TransferCredit {
+            let p = serde_json::from_value::<TransferCreditPayload>(env.payload.clone()).unwrap();
+            guard(&self.grants).push(p.chunks);
+        }
+        self.inner.send_env(env).await
+    }
+
+    async fn send_chunk(&mut self, chunk: &Chunk) -> udb_net::Result<()> {
+        self.inner.send_chunk(chunk).await
+    }
+
+    async fn recv_inbound(&mut self) -> udb_net::Result<Inbound> {
+        self.inner.recv_inbound().await
+    }
+}
+
+/// The three statements one checkpoint is made of, in the only order that means
+/// anything: the bytes are on the file, then they are synced, then they are promised.
+fn triplet(offset: u64, payload: &[u8], generation: u64) -> [DurabilityEvent; 3] {
+    [
+        DurabilityEvent::BeforeSync { offset },
+        DurabilityEvent::Synced { offset },
+        DurabilityEvent::Committed {
+            offset,
+            prefix_sha256: sha256_hex(&payload[..offset as usize]),
+            generation,
+        },
+    ]
+}
+
+#[tokio::test]
+async fn every_durable_checkpoint_is_synced_before_it_is_committed() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(64);
+    let sha = sha256_hex(&payload);
+    let dest = dir.path().join("ordering.bin");
+    let part = dir.path().join("ordering.bin.part");
+    let (mut client, server) = tls_pair().await;
+
+    // Two chunks apart, so one transfer produces four checkpoints and the order of
+    // their statements is visible four times over rather than once.
+    let mut ck = seam(dir.path(), 120, &part, 16, Injected::Clean);
+    let opts = ReceiveOptions {
+        control: None,
+        parked: None,
+        checkpoints: ck.cps.take(),
+    };
+    let begin = begin_payload(120, "ordering.bin", payload.len() as u64, 8, &sha, 0);
+    let receive = spawn_receiving(server, begin, dest.clone(), opts);
+
+    read_accept(&mut client).await;
+    blast(&mut client, 120, &payload, 8).await;
+    let received = receive.await.unwrap().expect("durability must not break a delivery");
+    assert_eq!(received.sha256, sha);
+
+    let mut expected = Vec::new();
+    for offset in [16u64, 32, 48, 64] {
+        expected.extend(triplet(offset, &payload, 1));
+    }
+    assert_eq!(
+        ck.log(),
+        expected,
+        "Synced has to precede every Committed, at the same offset, with the digest of \
+         exactly those bytes"
+    );
+
+    // And each promise is then checked against the delivered file rather than against a
+    // length this side was still holding the handle for: a checkpoint whose digest the
+    // bytes do not reproduce is a number recovery would have to refuse anyway.
+    let delivered = std::fs::read(&dest).expect("the file publishes as it did before M5");
+    assert_eq!(delivered, payload);
+    for event in ck.log() {
+        if let DurabilityEvent::Committed {
+            offset,
+            prefix_sha256,
+            ..
+        } = event
+        {
+            assert_eq!(
+                prefix_sha256,
+                sha256_hex(&delivered[..offset as usize]),
+                "the checkpoint at {offset} promised a digest the file does not hold"
+            );
+        }
+    }
+    assert!(!part.exists(), "and the staged file is renamed, not left behind");
+}
+
+#[tokio::test]
+async fn the_m3_credit_rhythm_is_unchanged_by_durable_checkpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    // More chunks than the window, so credit is being paid throughout.
+    let chunks = 40usize;
+    let payload = binary_payload(chunks * 8);
+    let sha = sha256_hex(&payload);
+    let dest = dir.path().join("rhythm.bin");
+    let part = dir.path().join("rhythm.bin.part");
+    let (mut client, server) = tls_pair().await;
+
+    // Deliberately out of step with credit: a checkpoint every 2 chunks while credit
+    // moves every 4. If one clock drove the other, this is where it would show.
+    let mut ck = seam(dir.path(), 121, &part, 16, Injected::Clean);
+    let opts = ReceiveOptions {
+        control: None,
+        parked: None,
+        checkpoints: ck.cps.take(),
+    };
+    let grants: Arc<StdMutex<Vec<u64>>> = Arc::new(StdMutex::new(Vec::new()));
+    let mut io = Counted { inner: server, grants: grants.clone() };
+    let begin = begin_payload(121, "rhythm.bin", payload.len() as u64, 8, &sha, 0);
+    let receive = tokio::spawn(async move {
+        receive_announced_file_with(&mut io, &begin, &dest, LONG, &mut |_| {}, &opts).await
+    });
+
+    blast(&mut client, 121, &payload, 8).await;
+    receive.await.unwrap().expect("the file must arrive");
+    assert!(!part.exists(), "a durable receive still renames its staged file away");
+
+    // Every chunk except the final one counts toward a grant, and a grant is exactly
+    // CREDIT_GRANT_CHUNKS of them. Same numbers M3 shipped with, durability running.
+    let expected_grants = vec![CREDIT_GRANT_CHUNKS; (chunks - 1) / CREDIT_GRANT_CHUNKS as usize];
+    assert_eq!(guard(&grants).clone(), expected_grants, "credit must keep M3's rhythm");
+    let committed: Vec<u64> = ck
+        .log()
+        .iter()
+        .filter(|ev| point_of(ev) == EventPoint::Committed)
+        .map(offset_of)
+        .collect();
+    assert_eq!(
+        committed.len(),
+        chunks * 8 / 16,
+        "and checkpoints kept their own rhythm: {:?}",
+        committed
+    );
+}
+
+#[tokio::test]
+async fn five_megabytes_arrives_when_the_checkpoint_interval_is_four_megabytes() {
+    // The deadlock the refinement was about: the M3 window is 1 MiB, so a receiver
+    // that only paid credit at a 4 MiB durable checkpoint would have nothing left to
+    // grant long before it ever got to one. This transfer either completes or fails
+    // on its own - `LONG` bounds the wait, so a mutation that couples the two clocks
+    // turns this into a timeout rather than a hung test.
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(5 << 20);
+    let src = write_temp(dir.path(), "source-five-mib.bin", &payload);
+    // A destination of its own: handing the receiver the sender's own name would make
+    // it pick a unique one, and the test would then be watching a file that never
+    // existed. The staged path is derived from what the receiver actually chose.
+    let dest = dir.path().join("received-five-mib.bin");
+    let part = dir.path().join("received-five-mib.bin.part");
+    let (mut client, server) = tls_pair().await;
+
+    let mut ck = seam(dir.path(), 122, &part, CHECKPOINT_BYTES, Injected::Clean);
+    let opts = ReceiveOptions {
+        control: None,
+        parked: None,
+        checkpoints: ck.cps.take(),
+    };
+    let grants: Arc<StdMutex<Vec<u64>>> = Arc::new(StdMutex::new(Vec::new()));
+    let mut io = Counted { inner: server, grants: grants.clone() };
+    let req = request(122, &src, udb_net::DEFAULT_CHUNK_SIZE);
+    let mut sink = silent;
+    let (report, received) = tokio::join!(
+        send_transfer(&mut client, &req, &mut sink),
+        async {
+            let env = match io.recv_inbound().await.unwrap() {
+                Inbound::Control(env) => env,
+                Inbound::Data(_) => panic!("the announcement comes before any byte"),
+            };
+            assert_eq!(env.kind, MessageType::TransferBegin);
+            let begin: TransferBeginPayload = serde_json::from_value(env.payload).unwrap();
+            receive_announced_file_with(&mut io, &begin, &dest, LONG, &mut |_| {}, &opts).await
+        },
+    );
+    let report = report.expect("a 4 MiB checkpoint must not stall a 1 MiB window");
+    assert!(report.verified);
+    let received = received.expect("and the receiver must agree");
+    assert_eq!(received.sha256, sha256_hex(&payload));
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    assert!(!part.exists(), "five megabytes promised in two checkpoints, and staged away");
+
+    let chunk_count = payload.len() / udb_net::DEFAULT_CHUNK_SIZE as usize;
+    assert_eq!(
+        guard(&grants).len(),
+        (chunk_count - 1) / CREDIT_GRANT_CHUNKS as usize,
+        "credit was paid at every quarter window, checkpoint or not"
+    );
+    let committed: Vec<u64> = ck
+        .log()
+        .iter()
+        .filter(|ev| point_of(ev) == EventPoint::Committed)
+        .map(offset_of)
+        .collect();
+    assert_eq!(
+        committed,
+        vec![CHECKPOINT_BYTES, payload.len() as u64],
+        "one checkpoint at the interval, and the last chunk promised whole"
+    );
+}
+
+/// Run the receiving loop to an injected death and hand back what a restart would
+/// really find: the staged file as it stands, and the rows the database holds.
+struct AfterCrash {
+    _dir: tempfile::TempDir,
+    payload: Vec<u8>,
+    part: PathBuf,
+    file_len: u64,
+    stored: Vec<Checkpoint>,
+}
+
+async fn crash_at(stream: u64, point: EventPoint, nth: u64) -> AfterCrash {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(64);
+    let sha = sha256_hex(&payload);
+    let dest = dir.path().join("crash.bin");
+    let part = dir.path().join("crash.bin.part");
+    let (mut client, server) = tls_pair().await;
+
+    let mut ck = seam(dir.path(), stream, &part, 16, Injected::PanicAt(point, nth));
+    let opts = ReceiveOptions {
+        control: None,
+        parked: None,
+        checkpoints: ck.cps.take(),
+    };
+    let begin = begin_payload(stream, "crash.bin", payload.len() as u64, 8, &sha, 0);
+    let receive = spawn_receiving(server, begin, dest.clone(), opts);
+
+    read_accept(&mut client).await;
+    blast(&mut client, stream, &payload, 8).await;
+    assert!(
+        receive.await.is_err(),
+        "the injected crash at {point:?} #{nth} has to kill the receive task"
+    );
+    assert!(!dest.exists(), "a transfer that died publishes nothing");
+
+    AfterCrash {
+        file_len: disk_len(&part),
+        part,
+        stored: ck.stored(stream),
+        _dir: dir,
+        payload,
+    }
+}
+
+/// The staged file and the rows a restart would find, in the shape
+/// `reconcile_staged` is called with.
+fn staged_now(part: &Path, payload: &[u8], chunk: u64, stored: Vec<Checkpoint>) -> StagedTransfer {
+    StagedTransfer {
+        part_path: part.to_path_buf(),
+        size: payload.len() as u64,
+        chunk_size: chunk,
+        file_sha256: sha256_hex(payload),
+        checkpoints: stored,
+    }
+}
+
+#[tokio::test]
+async fn a_death_between_the_write_and_the_sync_leaves_an_uncommitted_tail() {
+    let after = crash_at(123, EventPoint::BeforeSync, 3).await;
+    assert!(
+        after.file_len > 32 && after.file_len <= 48,
+        "the loop died with a tail past the promised offset: {} bytes on disk, 32 promised",
+        after.file_len
+    );
+    assert_eq!(
+        after.stored.iter().map(|c| c.offset).collect::<Vec<_>>(),
+        vec![32, 16],
+        "and nothing beyond the promise was ever written down"
+    );
+    // How much of that tail a killed process actually left behind is the blocking
+    // pool's business, not a promise this side made - which is the reason it is
+    // discarded instead of resumed from. A power failure could take all of it back,
+    // and the answer would have to be the same; it is.
+
+    match reconcile_staged(&staged_now(&after.part, &after.payload, 8, after.stored.clone())) {
+        StagedVerdict::Resumable { offset, prefix_sha256, truncated } => {
+            assert_eq!(offset, 32, "recovery resumes from the promise, not the file");
+            assert_eq!(prefix_sha256, sha256_hex(&after.payload[..32]));
+            assert!(truncated, "the uncommitted tail has to go");
+            assert_eq!(std::fs::read(&after.part).unwrap().len(), 32);
+        }
+        other => panic!("a committed checkpoint that verifies must resume: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_death_between_the_sync_and_the_transaction_leaves_the_same_tail() {
+    let after = crash_at(124, EventPoint::Synced, 3).await;
+    assert_eq!(after.file_len, 48, "the bytes reached the disk...");
+    assert!(
+        after.stored.iter().all(|c| c.offset != 48),
+        "...and the database was never told: {:?}",
+        after.stored
+    );
+    assert_eq!(
+        after.stored.iter().map(|c| c.offset).collect::<Vec<_>>(),
+        vec![32, 16]
+    );
+
+    match reconcile_staged(&staged_now(&after.part, &after.payload, 8, after.stored.clone())) {
+        StagedVerdict::Resumable { offset, truncated, .. } => {
+            assert_eq!(offset, 32);
+            assert!(truncated, "synced is not committed, and only committed is promised");
+        }
+        other => panic!("expected the last committed checkpoint to resume: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_death_after_the_transaction_leaves_file_and_database_in_agreement() {
+    let after = crash_at(125, EventPoint::Committed, 3).await;
+    assert_eq!(after.file_len, 48);
+    assert_eq!(
+        after.stored.iter().map(|c| c.offset).collect::<Vec<_>>(),
+        vec![48, 32, 16],
+        "the promise is the last thing written, so a death after it loses nothing"
+    );
+
+    match reconcile_staged(&staged_now(&after.part, &after.payload, 8, after.stored.clone())) {
+        StagedVerdict::Resumable { offset, prefix_sha256, truncated } => {
+            assert_eq!(offset, 48, "exactly what was acknowledged is what continues");
+            assert_eq!(prefix_sha256, sha256_hex(&after.payload[..48]));
+            assert!(!truncated, "there is no uncommitted tail to throw away");
+        }
+        other => panic!("a consistent checkpoint must resume untouched: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_death_before_the_first_checkpoint_leaves_nothing_to_resume_from() {
+    let after = crash_at(126, EventPoint::BeforeSync, 1).await;
+    assert!(
+        after.file_len > 0 && after.file_len <= 16,
+        "bytes on disk, and no digest that covers them: {}",
+        after.file_len
+    );
+    assert!(after.stored.is_empty(), "the very first promise is where this transfer died");
+
+    match reconcile_staged(&staged_now(&after.part, &after.payload, 8, after.stored.clone())) {
+        StagedVerdict::Unusable { reason } => {
+            assert!(reason.contains("no committed checkpoint"), "{reason}");
+            assert!(!after.part.exists(), "unprovable bytes are dropped, not kept to trust");
+        }
+        other => panic!("a file no checkpoint vouches for is not resumable: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_completed_transfer_ends_with_a_checkpoint_covering_the_whole_file() {
+    // The interval never fires here, so the only checkpoint is the one the final chunk
+    // forces. That row is what lets a restart tell "complete, not yet published" from
+    // "half a file": without it, a death between the last byte and the rename would
+    // have to start the whole transfer again.
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(64);
+    let sha = sha256_hex(&payload);
+    let dest = dir.path().join("finished.bin");
+    let part = dir.path().join("finished.bin.part");
+    let (mut client, server) = tls_pair().await;
+
+    let mut ck = seam(dir.path(), 127, &part, u64::MAX, Injected::Clean);
+    let opts = ReceiveOptions {
+        control: None,
+        parked: None,
+        checkpoints: ck.cps.take(),
+    };
+    let begin = begin_payload(127, "finished.bin", payload.len() as u64, 8, &sha, 0);
+    let receive = spawn_receiving(server, begin, dest.clone(), opts);
+    read_accept(&mut client).await;
+    blast(&mut client, 127, &payload, 8).await;
+    receive.await.unwrap().unwrap();
+
+    assert_eq!(ck.log(), triplet(64, &payload, 1), "one checkpoint, and it is the whole file");
+    assert_eq!(
+        ck.stored(127).iter().map(|c| c.offset).collect::<Vec<_>>(),
+        vec![64]
+    );
+    assert_eq!(std::fs::read(&dest).unwrap(), payload, "and it still published normally");
+    assert!(!part.exists(), "the checkpoint row does not keep the staged file alive");
+}
+
+#[tokio::test]
+async fn a_confirmed_pause_is_durable_before_the_sender_is_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(64);
+    let sha = sha256_hex(&payload);
+    let dest = dir.path().join("paused.bin");
+    let part = dir.path().join("paused.bin.part");
+    let control = TransferControl::new();
+    let (mut client, mut server) = tls_pair().await;
+
+    let mut ck = seam(dir.path(), 128, &part, u64::MAX, Injected::Clean);
+    let opts = ReceiveOptions {
+        control: Some(control.clone()),
+        parked: None,
+        checkpoints: ck.cps.take(),
+    };
+    let begin = begin_payload(128, "paused.bin", payload.len() as u64, 8, &sha, 0);
+    let dest_in = dest.clone();
+    let receive = tokio::spawn(async move {
+        receive_announced_file_with(&mut server, &begin, &dest_in, LONG, &mut |_| {}, &opts).await
+    });
+
+    assert_eq!(
+        read_accept(&mut client).await.window_chunks,
+        udb_net::transfer::TRANSFER_WINDOW_CHUNKS as u64,
+        "the window that opens before any checkpoint exists is still M3's"
+    );
+    for seq in 0..4u64 {
+        let at = (seq as usize) * 8;
+        client
+            .send_chunk(&Chunk::new(128, seq, at as u64, payload[at..at + 8].to_vec(), false))
+            .await
+            .unwrap();
+    }
+    control.pause();
+    assert_eq!(
+        next_interesting(&mut client).await.kind,
+        MessageType::TransferPause,
+        "and the pause rides the same session as the bytes"
+    );
+    client.send_envelope(&paused_frame(128, 1, 32)).await.unwrap();
+    let confirmed = next_interesting(&mut client).await;
+    assert_eq!(confirmed.kind, MessageType::TransferPauseOk);
+    assert_eq!(confirmed.payload["offset"], 32);
+    // Read the database at the moment the sender is told this side is safe to stop.
+    // The answer must not be able to outrun the promise it describes.
+    assert_eq!(
+        ck.stored(128).iter().map(|c| c.offset).collect::<Vec<_>>(),
+        vec![32],
+        "a pause the user can see is a pause that is already durable"
+    );
+    assert_eq!(
+        disk_len(&part),
+        32,
+        "and with the handle closed the file really is the length that was promised"
+    );
+
+    client.send_envelope(&resume_frame(128, 1)).await.unwrap();
+    let resumed = next_interesting(&mut client).await;
+    assert_eq!(resumed.payload["generation"], 2, "a fresh epoch");
+    for seq in 4..8u64 {
+        let at = (seq as usize) * 8;
+        client
+            .send_chunk(&Chunk::new(128, seq, at as u64, payload[at..at + 8].to_vec(), seq == 7))
+            .await
+            .unwrap();
+    }
+    client.send_envelope(&complete_frame(128, &sha)).await.unwrap();
+    assert_eq!(
+        next_interesting(&mut client).await.payload["verified"],
+        true,
+        "a paused-and-resumed file verifies like an uninterrupted one"
+    );
+    let received = receive.await.unwrap().expect("the resumed transfer completes");
+    assert_eq!(received.sha256, sha);
+
+    let mut expected = triplet(32, &payload, 1).to_vec();
+    expected.extend(triplet(64, &payload, 2));
+    assert_eq!(
+        ck.log(),
+        expected,
+        "the checkpoint after a resume carries the new epoch, not the one it paused on"
+    );
+}
+
+#[tokio::test]
+async fn an_interruption_while_paused_promises_its_offset_once() {
+    // This is the state a restarted application is actually handed: the user paused, the
+    // peer died, and the engine kept the partial. The pause had already promised those
+    // bytes, so the interruption must not promise them a second time - and the one row
+    // that exists has to be enough for recovery to continue from.
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(64);
+    let sha = sha256_hex(&payload);
+    let dest = dir.path().join("kept.bin");
+    let part = dir.path().join("kept.bin.part");
+    let control = TransferControl::new();
+    let (mut client, server) = tls_pair().await;
+
+    let mut ck = seam(dir.path(), 130, &part, u64::MAX, Injected::Clean);
+    let opts = ReceiveOptions {
+        control: Some(control.clone()),
+        parked: None,
+        checkpoints: ck.cps.take(),
+    };
+    let begin = begin_payload(130, "kept.bin", payload.len() as u64, 8, &sha, 0);
+    let receive = spawn_receiving(server, begin, dest.clone(), opts);
+    read_accept(&mut client).await;
+    feed(&mut client, 130, &payload, 8, 0, 4).await;
+    control.pause();
+    assert_eq!(next_interesting(&mut client).await.kind, MessageType::TransferPause);
+    client.send_envelope(&paused_frame(130, 1, 32)).await.unwrap();
+    assert_eq!(
+        next_interesting(&mut client).await.kind,
+        MessageType::TransferPauseOk
+    );
+    wait_until_stage(&control, TransferStage::Paused).await;
+
+    drop(client);
+    let err = receive
+        .await
+        .unwrap()
+        .expect_err("a peer that dies while this side holds a pause ends the transfer");
+    assert!(
+        matches!(err, NetError::Closed | NetError::Io(_)),
+        "and it ends as a dead peer, not as damage: {err:?}"
+    );
+    assert_eq!(control.status().stage, TransferStage::Interrupted);
+    assert_eq!(
+        ck.log().len(),
+        3,
+        "the interruption must not promise the paused offset a second time: {:?}",
+        ck.log()
+    );
+    assert_eq!(
+        ck.stored(130).iter().map(|c| c.offset).collect::<Vec<_>>(),
+        vec![32]
+    );
+    assert!(
+        part.exists(),
+        "a partial with a promise behind it is kept for a deliberate resume"
+    );
+    assert!(!dest.exists(), "and still nothing is published");
+
+    match reconcile_staged(&staged_now(&part, &payload, 8, ck.stored(130))) {
+        StagedVerdict::Resumable {
+            offset,
+            prefix_sha256,
+            truncated,
+        } => {
+            assert_eq!(offset, 32, "the restart resumes from the promise that exists");
+            assert_eq!(prefix_sha256, sha256_hex(&payload[..32]));
+            assert!(!truncated, "and it had to discard nothing to get there");
+        }
+        other => panic!("a kept pause with a committed checkpoint must resume: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_interruption_after_a_resume_promises_the_bytes_it_just_took() {
+    // The harder half of the same restart: bytes arrived after the resume, so the newest
+    // promise is not the pause any more. Without this checkpoint the application would
+    // restart, find a longer file than its last row, and have to throw away good bytes -
+    // or worse, be tempted by the length.
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(64);
+    let sha = sha256_hex(&payload);
+    let dest = dir.path().join("kept-longer.bin");
+    let part = dir.path().join("kept-longer.bin.part");
+    let control = TransferControl::new();
+    let (mut client, server) = tls_pair().await;
+
+    let mut ck = seam(dir.path(), 131, &part, u64::MAX, Injected::Clean);
+    let opts = ReceiveOptions {
+        control: Some(control.clone()),
+        parked: None,
+        checkpoints: ck.cps.take(),
+    };
+    let begin = begin_payload(131, "kept-longer.bin", payload.len() as u64, 8, &sha, 0);
+    let receive = spawn_receiving(server, begin, dest.clone(), opts);
+    read_accept(&mut client).await;
+    feed(&mut client, 131, &payload, 8, 0, 4).await;
+    control.pause();
+    assert_eq!(next_interesting(&mut client).await.kind, MessageType::TransferPause);
+    client.send_envelope(&paused_frame(131, 1, 32)).await.unwrap();
+    assert_eq!(
+        next_interesting(&mut client).await.kind,
+        MessageType::TransferPauseOk
+    );
+    wait_until_stage(&control, TransferStage::Paused).await;
+
+    client.send_envelope(&resume_frame(131, 1)).await.unwrap();
+    let resumed = next_interesting(&mut client).await;
+    assert_eq!(resumed.payload["generation"], 2);
+    feed(&mut client, 131, &payload, 8, 4, 7).await;
+
+    drop(client);
+    let err = receive.await.unwrap().expect_err("the peer dies again, mid-stream");
+    assert!(
+        matches!(err, NetError::Closed | NetError::Io(_)),
+        "{err:?}"
+    );
+    // A pause confirmed earlier is still the reason the bytes are worth keeping: that
+    // is M4's rule, and M5 leaves it exactly as it was.
+    assert_eq!(control.status().stage, TransferStage::Interrupted);
+    let stored = ck.stored(131);
+    assert_eq!(
+        stored.iter().map(|c| c.offset).collect::<Vec<_>>(),
+        vec![56, 32],
+        "newest first, and the newer promise is the one recovery uses"
+    );
+    assert_eq!(
+        stored[0].generation, 2,
+        "the row carries the epoch its bytes arrived in, so a stale resume cannot use it"
+    );
+    assert_eq!(disk_len(&part), 56);
+
+    match reconcile_staged(&staged_now(&part, &payload, 8, ck.stored(131))) {
+        StagedVerdict::Resumable {
+            offset,
+            prefix_sha256,
+            truncated,
+        } => {
+            assert_eq!(offset, 56);
+            assert_eq!(prefix_sha256, sha256_hex(&payload[..56]));
+            assert!(!truncated);
+        }
+        other => panic!("the bytes this side promised must be resumable: {other:?}"),
+    }
+}
+
+/// Send chunks `from..to` of `payload`, none of them final, so a test can stop the
+/// conversation in the middle of a file and let the peer die there.
+async fn feed(
+    client: &mut Client,
+    stream: u64,
+    payload: &[u8],
+    chunk: usize,
+    from: usize,
+    to: usize,
+) {
+    for seq in from..to {
+        let at = seq * chunk;
+        client
+            .send_chunk(&Chunk::new(
+                stream,
+                seq as u64,
+                at as u64,
+                payload[at..at + chunk].to_vec(),
+                false,
+            ))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_database_that_refuses_a_checkpoint_stops_the_transfer() {
+    // Continuing here would mean accepting bytes this device can no longer account
+    // for after a restart. The honest answer is to stop, publish nothing, and keep
+    // nothing that could be mistaken for progress.
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(64);
+    let sha = sha256_hex(&payload);
+    let dest = dir.path().join("refused.bin");
+    let part = dir.path().join("refused.bin.part");
+    let (mut client, server) = tls_pair().await;
+
+    let mut ck = seam(dir.path(), 129, &part, 16, Injected::RefuseAt(2));
+    let opts = ReceiveOptions {
+        control: None,
+        parked: None,
+        checkpoints: ck.cps.take(),
+    };
+    let begin = begin_payload(129, "refused.bin", payload.len() as u64, 8, &sha, 0);
+    let receive = spawn_receiving(server, begin, dest.clone(), opts);
+    read_accept(&mut client).await;
+    blast(&mut client, 129, &payload, 8).await;
+
+    let err = receive.await.unwrap().expect_err("a refused promise ends the transfer");
+    assert!(
+        matches!(err, NetError::State(_)),
+        "the failure is the database, not the peer: {err:?}"
+    );
+    assert!(err.to_string().contains("refused"), "{err}");
+    assert!(
+        !guard(&ck.events)
+            .iter()
+            .any(|ev| offset_of(ev) == 32 && point_of(ev) == EventPoint::Committed),
+        "and the refused offset was never marked committed"
+    );
+    assert_eq!(
+        ck.stored(129).iter().map(|c| c.offset).collect::<Vec<_>>(),
+        vec![16],
+        "the first checkpoint stands, the second one does not"
+    );
+    assert!(!part.exists(), "nothing unaccounted-for is left behind to be trusted");
+    assert!(!dest.exists(), "and nothing is published");
 }

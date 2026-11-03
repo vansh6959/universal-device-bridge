@@ -149,6 +149,7 @@ async fn a_parked_record_resumes_a_partial_file_to_the_same_digest() {
     let opts = ReceiveOptions {
         control: None,
         parked: Some(parked),
+        ..Default::default()
     };
 
     let (mut client, mut server) = tls_pair().await;
@@ -218,6 +219,7 @@ async fn a_resume_that_reannounces_a_different_file_is_refused() {
     let opts = ReceiveOptions {
         control: None,
         parked: Some(parked),
+        ..Default::default()
     };
 
     // The same name and the same size, different bytes: one file wearing the identity
@@ -286,6 +288,7 @@ async fn a_truncated_staged_file_is_discarded_and_the_resume_is_refused() {
     let opts = ReceiveOptions {
         control: None,
         parked: Some(parked),
+        ..Default::default()
     };
 
     let (mut client, mut server) = tls_pair().await;
@@ -346,6 +349,7 @@ async fn a_tampered_staged_file_is_discarded_and_the_resume_is_refused() {
     let opts = ReceiveOptions {
         control: None,
         parked: Some(parked),
+        ..Default::default()
     };
 
     let (mut client, mut server) = tls_pair().await;

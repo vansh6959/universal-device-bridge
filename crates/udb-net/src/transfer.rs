@@ -310,6 +310,81 @@ pub struct ReceiveOptions {
     pub control: Option<TransferControl>,
     /// Set when the announcement claims a resume this process can account for.
     pub parked: Option<ParkedReceive>,
+    /// Set when this device intends to still know where a transfer stands after it has
+    /// been restarted. Without it the loop is the one M4 shipped, promise-free.
+    pub checkpoints: Option<DurableCheckpoints>,
+}
+
+/// Bytes accepted between two durable checkpoints.
+///
+/// 4 MiB is 64 chunks of the default size, so one sync and one transaction are
+/// amortised across 64 chunks rather than paid for every one of them, while a hard
+/// crash costs at most the interval. It is deliberately far larger than M3's window:
+/// flow control must never wait for it, and that is what keeps a 1 MiB window from
+/// deadlocking against a 4 MiB promise.
+pub const CHECKPOINT_BYTES: u64 = 4 << 20;
+
+/// The three statements a checkpoint is made of, in the only order that gives the word
+/// "durable" a meaning: the bytes are in the file, then they are on storage, then this
+/// side promises them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DurabilityEvent {
+    /// About to flush and sync the staged file up to this offset.
+    BeforeSync { offset: u64 },
+    /// `offset` bytes reached storage. Nothing has promised them yet, and a restart
+    /// that finds only this event has to discard whatever the file holds beyond it.
+    Synced { offset: u64 },
+    /// The transaction committed, so `offset` is now a number recovery may use.
+    Committed {
+        offset: u64,
+        prefix_sha256: String,
+        generation: u64,
+    },
+}
+
+/// What this side asks the application to write down for one checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointProposal {
+    pub offset: u64,
+    /// The digest of exactly the first `offset` bytes of the staged file: the proof a
+    /// later run re-hashes against, rather than a length it has to trust.
+    pub prefix_sha256: String,
+    /// The epoch those bytes arrived in, so a resume can tell a stale row from a live one.
+    pub generation: u64,
+}
+
+/// The application's half of a checkpoint: write this promise down so a restart can read
+/// it back, in one transaction. An error means no promise exists, and the receive stops.
+pub type CheckpointCommit = Arc<dyn Fn(&CheckpointProposal) -> Result<()> + Send + Sync>;
+
+/// A witness to the three statements a checkpoint is made of. Told what happened, able to
+/// change nothing.
+pub type DurabilityObserver = Arc<dyn Fn(&DurabilityEvent) + Send + Sync>;
+
+/// The receiving loop's durability seam.
+///
+/// The engine owns no database: it knows what it wrote and what it synced, and only the
+/// application knows how to make that outlive it. This is where the two meet. `observe`
+/// is told what happened and cannot change it - the crash-injection tests hang their
+/// injections on it, and a production caller can log the same three points.
+pub struct DurableCheckpoints {
+    /// One transaction: record this checkpoint and advance the transfer to it. An error
+    /// means no promise could be made, and the receive stops rather than keep accepting
+    /// bytes this device cannot account for afterwards.
+    pub commit: CheckpointCommit,
+    /// How many bytes to accept between promises. `CHECKPOINT_BYTES` is the product
+    /// value; a smaller one only means more promises, never fewer.
+    pub interval: u64,
+    pub observe: Option<DurabilityObserver>,
+}
+
+impl std::fmt::Debug for DurableCheckpoints {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DurableCheckpoints")
+            .field("interval", &self.interval)
+            .field("observed", &self.observe.is_some())
+            .finish()
+    }
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -2074,6 +2149,14 @@ Some(why), 0, Some(p.generation))?)
         progress(received);
     }
 
+    // The offset a checkpoint row already covers. A resume starts from the number its
+    // parked record was built from, and both halves of M4 guarantee that number was
+    // promised before it was ever answered: a pause syncs and commits before it replies,
+    // and a restart's resume offset comes out of the reconciliation walk over committed
+    // rows. So nothing is claimed durable here that a digest has not already vouched for.
+    let mut durable = received;
+    let checkpoints = opts.checkpoints.as_ref();
+
     // The pump is only a wait for bytes when there are bytes left to arrive. A
     // resume that starts at the end of the file has nothing to read, and waiting
     // for a chunk that cannot exist would time out a complete file.
@@ -2093,6 +2176,8 @@ Some(why), 0, Some(p.generation))?)
             control.as_ref(),
             &mut wish,
             &mut pause_confirmed,
+            checkpoints,
+            &mut durable,
         )
         .await;
         if let Err(e) = read_result {
@@ -2106,6 +2191,9 @@ Some(why), 0, Some(p.generation))?)
                 control.as_ref(),
                 &hasher,
                 pause_confirmed,
+                &epoch,
+                checkpoints,
+                &mut durable,
             )
                 .await;
             return Err(e);
@@ -2143,6 +2231,9 @@ Some(why), 0, Some(p.generation))?)
                 control.as_ref(),
                 &hasher,
                 pause_confirmed,
+                &epoch,
+                checkpoints,
+                &mut durable,
             )
                 .await;
             return Err(e);
@@ -2219,16 +2310,35 @@ async fn finish_failed<I: TransferIo + ?Sized>(
     control: Option<&TransferControl>,
     hasher: &Sha256,
     pause_confirmed: bool,
+    epoch: &Option<u64>,
+    checkpoints: Option<&DurableCheckpoints>,
+    durable: &mut u64,
 ) {
     let interrupted = session_lost(e) && pause_confirmed;
     if let Some(f) = file.as_mut() {
         let _ = f.flush().await;
     }
-    // The handle goes before the file is touched: a staged file this side still has
-    // open cannot be deleted on Windows, and a cleanup that silently fails is a
-    // half-written file waiting to be mistaken for a whole one.
-    *file = None;
     if interrupted {
+        // These bytes are about to outlive the session, so they are promised while the
+        // handle is still open - flushed is not synced, and the offset this side is
+        // about to hand to a recovery manager has to be one the disk has taken. The
+        // promise is best effort: a database that cannot make one must not turn a
+        // reported interruption into a second failure, and reconciliation will simply
+        // find nothing committed and refuse to resume.
+        let generation = epoch.unwrap_or(0);
+        if let Err(why) =
+            durable_checkpoint(file, hasher, received, generation, checkpoints, durable).await
+        {
+            eprintln!(
+                "udb-transfer ts={} stream={} ev=checkpoint_failed offset={received} why={why}",
+                now_ms(),
+                begin.stream_id
+            );
+        }
+        // The handle goes before the file is touched: a staged file this side still has
+        // open cannot be deleted on Windows, and a cleanup that silently fails is a
+        // half-written file waiting to be mistaken for a whole one.
+        *file = None;
         if let Some(c) = &control {
             let prefix = hex::encode(hasher.clone().finalize());
             c.set_staged(Some(part_path.to_path_buf()), Some(prefix));
@@ -2241,6 +2351,7 @@ async fn finish_failed<I: TransferIo + ?Sized>(
         );
         return;
     }
+    *file = None;
     let _ = std::fs::remove_file(part_path);
     if let Some(c) = &control {
         let stage = match e {
@@ -2384,6 +2495,8 @@ async fn collect_chunks<I, F>(
     control: Option<&TransferControl>,
     wish: &mut Wish,
     pause_confirmed: &mut bool,
+    checkpoints: Option<&DurableCheckpoints>,
+    durable: &mut u64,
 ) -> Result<()>
 where
     I: TransferIo + ?Sized,
@@ -2469,6 +2582,8 @@ where
                         epoch,
                         control,
                         pause_confirmed,
+                        checkpoints,
+                        durable,
                     )
                     .await?;
                     pausing = false;
@@ -2569,6 +2684,13 @@ where
                             begin.stream_id
                         );
                     }
+                    // The whole file is worth promising, whatever the interval said:
+                    // a restart that finds a staged file the length of the transfer and
+                    // a checkpoint covering it can re-verify and publish instead of
+                    // starting the transfer again.
+                    let current = epoch.expect("the last chunk arrives inside an epoch");
+                    durable_checkpoint(file, hasher, *received, current, checkpoints, durable)
+                        .await?;
                     return Ok(());
                 }
                 // Room has been made, so the sender may fill it. Granting a
@@ -2586,6 +2708,17 @@ where
                     )?)
                     .await?;
                     since_grant = 0;
+                }
+                // Durability runs beside that, never in front of it. The grant above is
+                // already paid, so a sync and a transaction - however long the disk
+                // takes - cannot be what stops the sender from having room. The interval
+                // is far bigger than the window on purpose, and reading only `durable`
+                // here is what keeps the two clocks independent.
+                let interval = checkpoints.map_or(u64::MAX, |c| c.interval.max(1));
+                if received.saturating_sub(*durable) >= interval {
+                    let current = epoch.expect("a chunk arrives inside an epoch");
+                    durable_checkpoint(file, hasher, *received, current, checkpoints, durable)
+                        .await?;
                 }
             }
             Wake::Frame(Inbound::Control(env)) => match env.kind {
@@ -2685,6 +2818,69 @@ where
     }
 }
 
+/// Make an offset durable, in the only order that makes the word mean anything: flush,
+/// sync, promise, and only then move the cursor that decides what still needs promising.
+///
+/// Nothing in the data path waits on this, and nothing in the credit path reads it -
+/// `collect_chunks` has already paid the sender by the time it gets here, which is the
+/// whole reason a 4 MiB interval and a 1 MiB window can coexist. A promise is never
+/// taken back, so an offset already committed is not offered twice; that is what lets
+/// the final chunk, a pause and a session death each force one without arguing about
+/// which of them arrived first.
+async fn durable_checkpoint(
+    file: &mut Option<File>,
+    hasher: &Sha256,
+    offset: u64,
+    generation: u64,
+    checkpoints: Option<&DurableCheckpoints>,
+    durable: &mut u64,
+) -> Result<()> {
+    let Some(checkpoints) = checkpoints else {
+        return Ok(());
+    };
+    if offset <= *durable {
+        return Ok(());
+    }
+    note_durability(checkpoints, &DurabilityEvent::BeforeSync { offset });
+    // The flush is not ceremony. A `tokio::fs::File` hands a write to the blocking pool
+    // and returns, so a chunk can be counted as received while its bytes are still this
+    // process's to deliver; `sync_data` on a handle holding a buffered write would
+    // promise a length the disk has not taken. Flush drains, then sync durables.
+    //
+    // What a test can prove from here is that the bytes are readable out of the staged
+    // file before the promise is written; that they were also *synced* first is this
+    // function's own ordering, and an fsync that has already returned is indistinguishable
+    // to a second handle on the same machine. Only losing power would tell, and that is
+    // recorded as not tested rather than as proven.
+    if let Some(f) = file.as_mut() {
+        f.flush().await?;
+        f.sync_data().await?;
+    }
+    note_durability(checkpoints, &DurabilityEvent::Synced { offset });
+    let prefix = hex::encode(hasher.clone().finalize());
+    (checkpoints.commit)(&CheckpointProposal {
+        offset,
+        prefix_sha256: prefix.clone(),
+        generation,
+    })?;
+    note_durability(
+        checkpoints,
+        &DurabilityEvent::Committed {
+            offset,
+            prefix_sha256: prefix,
+            generation,
+        },
+    );
+    *durable = offset;
+    Ok(())
+}
+
+fn note_durability(checkpoints: &DurableCheckpoints, event: &DurabilityEvent) {
+    if let Some(observe) = &checkpoints.observe {
+        observe(event);
+    }
+}
+
 /// Close the staged file, prove what it holds, and tell the sender that number.
 ///
 /// The handle is flushed and closed here because "safely written" is the claim being
@@ -2700,11 +2896,18 @@ async fn confirm_pause<I: TransferIo + ?Sized>(
     epoch: &Option<u64>,
     control: Option<&TransferControl>,
     confirmed: &mut bool,
+    checkpoints: Option<&DurableCheckpoints>,
+    durable: &mut u64,
 ) -> Result<()> {
     let current = epoch.expect("a pause only exists inside an epoch");
     if let Some(f) = file.as_mut() {
         f.flush().await?;
     }
+    // The offset named in `pause_ok` is the number a resume continues from and, after a
+    // restart, the number a recovery manager reads. Both only mean something if a
+    // checkpoint row already covers them, so the promise is made before the answer -
+    // a pause the user can see is a pause the disk can prove.
+    durable_checkpoint(file, hasher, received, current, checkpoints, durable).await?;
     *file = None;
     let prefix = hex::encode(hasher.clone().finalize());
     // From here the staged bytes are provable: a length this side wrote, and the
