@@ -134,6 +134,23 @@ pub struct Checkpoint {
 /// whole-file scan per candidate.
 pub const CHECKPOINTS_KEPT: i64 = 8;
 
+/// The states a transfer row can be in. Both platforms write these same words, and only
+/// `paused`, `interrupted` and `recovering` are ever offered a resume.
+pub const STATUS_RECEIVING: &str = "receiving";
+pub const STATUS_PAUSED: &str = "paused";
+pub const STATUS_INTERRUPTED: &str = "interrupted";
+pub const STATUS_RECOVERING: &str = "recovering";
+/// Verified and promised, not yet named what the user chose. Only a startup pass looks at
+/// this state, and it is the reason publication cannot be mistaken for an incomplete
+/// transfer: the destination's own digest decides before any row is rewritten.
+pub const STATUS_COMPLETING: &str = "completing";
+pub const STATUS_COMPLETED: &str = "completed";
+pub const STATUS_CANCELLED: &str = "cancelled";
+pub const STATUS_FAILED: &str = "failed";
+/// Verified as far as the disk could prove, and no further: a new transfer is the only way
+/// on, and the reason says which proof was missing.
+pub const STATUS_RECOVERY_REQUIRED: &str = "recovery_required";
+
 /// A `recovering` row untouched for this long belongs to a recovery that died halfway,
 /// so it may be claimed again. Without this, a crash inside recovery would strand the
 /// transfer permanently.
@@ -597,18 +614,158 @@ impl Store {
     /// Move one row into `recovering`, and report whether this caller won.
     ///
     /// The `WHERE` clause is the whole exclusion argument: a row another recovery already
-    /// claimed is not `paused` or `interrupted` any more, so a second caller changes zero
-    /// rows. A `recovering` row older than [`RECOVERY_CLAIM_STALE_SECONDS`] belongs to a
-    /// recovery that died halfway, and is claimable again - otherwise that transfer could
-    /// never be recovered without editing the database by hand.
+    /// claimed is not `receiving`, `paused`, `interrupted` or `completing` any more, so a
+    /// second caller changes zero rows. A `recovering` row older than
+    /// [`RECOVERY_CLAIM_STALE_SECONDS`] belongs to a recovery that died halfway, and is
+    /// claimable again - otherwise that transfer could never be recovered without editing the
+    /// database by hand.
+    ///
+    /// `receiving` is claimable because it is the state an abrupt kill actually leaves: the
+    /// application died with bytes in flight and nobody got to write a nicer word. It is only
+    /// ever claimed at startup, when there is no live transfer to interrupt.
     pub fn claim_for_recovery(&self, stream_id: u64, peer_id: &str, now: i64) -> Result<bool> {
         Ok(self.conn.execute(
             "UPDATE transfers SET status='recovering', updated_at=?3
              WHERE stream_id=?1 AND peer_id=?2
-               AND (status IN ('paused','interrupted')
+               AND (status IN ('receiving','paused','interrupted','completing')
                     OR (status='recovering' AND ?3 - updated_at >= ?4))",
             params![stream_id as i64, peer_id, now, RECOVERY_CLAIM_STALE_SECONDS],
         )? > 0)
+    }
+
+    /// Rows a startup pass has to look at: the state an abrupt kill leaves (`receiving`),
+    /// the two a deliberate resume could continue, the one a previous recovery was holding
+    /// when it died, and the one that verified but never got named. Bounded, newest first, so
+    /// an application with years of history still opens promptly.
+    pub fn pending_recovery(&self, limit: i64) -> Result<Vec<TransferRecord>> {
+        self.transfers_matching(
+            &format!(
+                "SELECT {TRANSFER_COLUMNS} FROM transfers \
+                 WHERE status IN ('receiving','paused','interrupted','recovering','completing') \
+                 ORDER BY updated_at DESC, stream_id DESC LIMIT ?1"
+            ),
+            params![limit],
+        )
+    }
+
+    /// Move a row on from the state the caller read it in, and report whether this caller
+    /// still held it.
+    ///
+    /// The `WHERE status=?3` is a compare-and-set, and it is what makes a lost race
+    /// harmless: two passes cannot both settle one transfer, and a pass that discover
+    /// someone else won writes nothing rather than overwriting a winner's state.
+    #[allow(clippy::too_many_arguments)] // one argument per bind of the statement below
+    pub fn resolve_recovery(
+        &self,
+        stream_id: u64,
+        peer_id: &str,
+        from_status: &str,
+        to_status: &str,
+        durable_offset: i64,
+        prefix_sha256: &str,
+        reason: &str,
+        now: i64,
+    ) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE transfers SET status=?4, durable_offset=?5, prefix_sha256=?6, reason=?7, updated_at=?8,
+               completed_at=CASE WHEN ?4='completed' AND completed_at=0 THEN ?8 ELSE completed_at END
+             WHERE stream_id=?1 AND peer_id=?2 AND status=?3",
+            params![
+                stream_id as i64, peer_id, from_status, to_status, durable_offset,
+                prefix_sha256, reason, now
+            ],
+        )? > 0)
+    }
+
+    /// Rows a cleanup pass may look at, oldest activity first so a long backlog drains
+    /// predictably instead of whichever row happened to sort high. Bounded, because startup
+    /// must never wait on a delete.
+    ///
+    /// A row that still has a staged file comes first within that order, and that is what
+    /// makes a bounded pass make progress: a pass that cleared fifty files and then re-read
+    /// those same fifty rows next time would never reach the rest of the backlog.
+    pub fn sweep_candidates(&self, limit: i64) -> Result<Vec<TransferRecord>> {
+        self.transfers_matching(
+            &format!(
+                "SELECT {TRANSFER_COLUMNS} FROM transfers \
+                 WHERE status IN ('cancelled','failed','recovery_required','paused','interrupted','completed') \
+                 ORDER BY (part_path = '') ASC, updated_at ASC, stream_id ASC LIMIT ?1"
+            ),
+            params![limit],
+        )
+    }
+
+    /// Every path a cleanup must not delete, with the row that protects it: each row's
+    /// destination whatever its state, and the staged file of every transfer still live
+    /// enough to be resumed. The owner comes along because a row's own partial is the thing
+    /// a pass is there to take away - protection is about the *other* rows.
+    pub fn protected_entries(&self) -> Result<Vec<(String, u64, String)>> {
+        let mut out = Vec::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT dest_path, stream_id, peer_id FROM transfers WHERE dest_path <> ''
+             UNION
+             SELECT part_path, stream_id, peer_id FROM transfers
+               WHERE part_path <> '' AND status IN ('receiving','paused','interrupted','recovering','completing')",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)? as u64,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Say that a row's staged file is no longer there, having deleted it or found it gone.
+    ///
+    /// This is what lets a bounded pass make progress: without it, every next pass would
+    /// spend its batch on the same already-cleaned rows and never reach the rest of the
+    /// backlog. It changes no status and no offset - a row that has been swept is still the
+    /// history it was.
+    pub fn forget_partial(&self, stream_id: u64, peer_id: &str, part_path: &str) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE transfers SET part_path='' WHERE stream_id=?1 AND peer_id=?2 AND part_path=?3",
+            params![stream_id as i64, peer_id, part_path],
+        )? > 0)
+    }
+
+    /// Every path any transfer row mentions, whatever its state. An orphan sweep asks this
+    /// before it calls a `.part` file nobody's: a name is not a claim of ownership, and a
+    /// row that mentions a path has a say in what happens to it.
+    pub fn recorded_paths(&self) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT dest_path FROM transfers WHERE dest_path <> ''
+             UNION SELECT part_path FROM transfers WHERE part_path <> ''",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Drop one history row, and the checkpoints that belonged to it. It deletes no file:
+    /// a row aging out of history says nothing about the file it describes, which stays
+    /// where the user put it.
+    pub fn delete_transfer(&self, stream_id: u64, peer_id: &str) -> Result<bool> {
+        // Row first, then its checkpoints: if the second statement cannot run, what is
+        // left behind is unreachable rather than orphaned in front of a live row. Android
+        // wraps the same two statements in one transaction, which is the stronger form of
+        // the same argument - neither order can leave a live row missing its history.
+        let gone = self.conn.execute(
+            "DELETE FROM transfers WHERE stream_id=?1 AND peer_id=?2",
+            params![stream_id as i64, peer_id],
+        )? > 0;
+        self.conn.execute(
+            "DELETE FROM transfer_checkpoints WHERE stream_id=?1 AND peer_id=?2",
+            params![stream_id as i64, peer_id],
+        )?;
+        Ok(gone)
     }
 
     /// Record that `offset` bytes were synced to the file and committed together. Keeps

@@ -102,6 +102,8 @@ data class TransferRecord(
     val createdAt: Long = 0,
     val completedAt: Long = 0,
     val cancelledAt: Long = 0,
+    /** When this row last changed. Age, and therefore retention, is measured from it. */
+    val updatedAt: Long = 0,
 )
 
 /**
@@ -309,16 +311,72 @@ object TrustSql {
      * Move one row into `recovering`, and let the caller count the rows it changed.
      *
      * The `WHERE` clause is the whole exclusion argument: a row another recovery already
-     * claimed is no longer `paused` or `interrupted`, so a second caller changes nothing. A
-     * `recovering` row older than [RECOVERY_CLAIM_STALE_SECONDS] belongs to a recovery that
-     * died halfway, and is claimable again - otherwise that transfer could never be
-     * recovered without editing the database by hand.
+     * claimed is no longer `receiving`, `paused`, `interrupted` or `completing`, so a second
+     * caller changes nothing. A `recovering` row older than [RECOVERY_CLAIM_STALE_SECONDS]
+     * belongs to a recovery that died halfway, and is claimable again - otherwise that
+     * transfer could never be recovered without editing the database by hand.
+     *
+     * `receiving` is claimable because it is the state an abrupt kill actually leaves, and on
+     * Android that is the normal case: the system ends the process with bytes in flight and
+     * nobody gets to write a nicer word. It is only ever claimed at startup, when there is no
+     * live transfer to interrupt. `completing` is claimable for the same reason: only a
+     * startup pass looks at it - a row verified and promised but never named is exactly the
+     * state a crash between the sync and the rename leaves behind.
      */
     const val CLAIM_FOR_RECOVERY =
         "UPDATE transfers SET status='recovering', updated_at=? " +
             "WHERE stream_id=? AND peer_id=? " +
-            "AND (status IN ('paused','interrupted') " +
+            "AND (status IN ('receiving','paused','interrupted','completing') " +
             "OR (status='recovering' AND ?-updated_at>=?))"
+
+    /** Rows a startup recovery pass has to account for. Bounded, newest first, so an app
+     * with years of history still opens promptly. Mirrors Rust's `pending_recovery`. */
+    const val SELECT_PENDING_RECOVERY =
+        "SELECT $TRANSFER_COLUMNS FROM transfers " +
+            "WHERE status IN ('receiving','paused','interrupted','recovering','completing') " +
+            "ORDER BY updated_at DESC, stream_id DESC LIMIT ?"
+
+    /**
+     * Close one row's recovery with a compare-and-set on the status this pass claimed it at,
+     * so a second actor that somehow holds the same row cannot overwrite the verdict. The
+     * completion stamp happens here rather than at the call sites: a row that becomes
+     * `completed` is born completed exactly once.
+     */
+    const val RESOLVE_RECOVERY =
+        "UPDATE transfers SET status=?, durable_offset=?, prefix_sha256=?, reason=?, updated_at=?, " +
+            "completed_at=CASE WHEN ?='completed' AND completed_at=0 THEN ? ELSE completed_at END " +
+            "WHERE stream_id=? AND peer_id=? AND status=?"
+
+    /** Rows a cleanup pass may look at, a row that still holds a staged file first so a
+     * bounded pass makes progress instead of re-reading the rows it already cleared. */
+    const val SELECT_SWEEP_CANDIDATES =
+        "SELECT $TRANSFER_COLUMNS FROM transfers " +
+            "WHERE status IN ('cancelled','failed','recovery_required','paused','interrupted','completed') " +
+            "ORDER BY (part_path='') ASC, updated_at ASC, stream_id ASC LIMIT ?"
+
+    /** Paths a cleanup must not delete, each with the row that protects it. Protection is
+     * about the *other* rows: a row's own partial is what the pass is there to take away. */
+    const val SELECT_PROTECTED_ENTRIES =
+        "SELECT dest_path,stream_id,peer_id FROM transfers WHERE dest_path<>'' " +
+            "UNION " +
+            "SELECT part_path,stream_id,peer_id FROM transfers " +
+            "WHERE part_path<>'' AND status IN ('receiving','paused','interrupted','recovering','completing')"
+
+    /** Every path any row mentions: a name is not a claim of ownership, so an orphan sweep
+     * asks this before it calls a `.part` file nobody's. */
+    const val SELECT_RECORDED_PATHS =
+        "SELECT dest_path FROM transfers WHERE dest_path<>'' " +
+            "UNION SELECT part_path FROM transfers WHERE part_path<>''"
+
+    /** Say a row's staged file is gone. No status and no offset move: a swept row is still
+     * the history it was. */
+    const val FORGET_PARTIAL =
+        "UPDATE transfers SET part_path='' WHERE stream_id=? AND peer_id=? AND part_path=?"
+
+    /** Drop one history row and its checkpoints. It deletes no file. */
+    const val DELETE_TRANSFER = "DELETE FROM transfers WHERE stream_id=? AND peer_id=?"
+    const val DELETE_TRANSFER_CHECKPOINTS =
+        "DELETE FROM transfer_checkpoints WHERE stream_id=? AND peer_id=?"
 
     const val INSERT_CHECKPOINT =
         "INSERT OR REPLACE INTO transfer_checkpoints " +
@@ -406,6 +464,15 @@ object TrustSql {
     fun claimArgs(streamId: Long, peerId: String, now: Long): Array<Any?> =
         arrayOf(now, streamId, peerId, now, RECOVERY_CLAIM_STALE_SECONDS)
 
+    /** [RESOLVE_RECOVERY]'s binds, in the order its `?` appear - the status it must still
+     * be at comes last, because that is what makes the write a compare-and-set. */
+    fun resolveArgs(
+        streamId: Long, peerId: String, from: String, to: String, durableOffset: Long,
+        prefixSha256: String, reason: String, now: Long,
+    ): Array<Any?> = arrayOf(
+        to, durableOffset, prefixSha256, reason, now, to, now, streamId, peerId, from,
+    )
+
     fun setTrustArgs(status: TrustStatus, now: Long): Array<Any?> {
         val wire = status.wire
         return arrayOf(wire, if (status == TrustStatus.TRUSTED) 1L else 0L, wire, now, wire, now)
@@ -465,7 +532,7 @@ object TrustSql {
  * the engine: the reconciliation walk, the checkpoint protocol in the receive loop, and the
  * parity of the statements themselves.
  */
-class TrustStore private constructor(private val helper: SupportSQLiteOpenHelper) {
+class TrustStore private constructor(private val helper: SupportSQLiteOpenHelper) : TransferRows, JournalRows {
 
     init {
         val db = helper.writableDatabase
@@ -481,14 +548,21 @@ class TrustStore private constructor(private val helper: SupportSQLiteOpenHelper
      * a promise that quietly never existed.
      */
     private fun applyDurability(db: SupportSQLiteDatabase) {
-        db.execSQL(TrustSql.SET_BUSY_TIMEOUT)
         // A PRAGMA with a value both applies and reports, so the set and the read-back are
         // the same statement and cannot disagree with each other.
+        //
+        // All three go through a query, never `execSQL`. On Android `execSQL` is the
+        // row-changing path, and a statement that answers with a row throws
+        // "Queries can be performed using SQLiteDatabase query or rawQuery methods only" -
+        // which is what `PRAGMA busy_timeout=5000` does. The instrumented run on a real
+        // device found this; no JVM test could, because a JVM SQLite lets it through.
+        val busyTimeout = firstLong(db, TrustSql.SET_BUSY_TIMEOUT) ?: -1L
         val journal = firstText(db, TrustSql.SET_JOURNAL_MODE) ?: "unknown"
         val synchronous = firstLong(db, TrustSql.SET_SYNCHRONOUS) ?: -1L
         SessionLog.line(
             "udb-app ts=${System.currentTimeMillis()} ev=db_config " +
-                "journal_mode=$journal synchronous=${TrustSql.synchronousName(synchronous)}",
+                "journal_mode=$journal synchronous=${TrustSql.synchronousName(synchronous)} " +
+                "busy_timeout=$busyTimeout",
         )
     }
 
@@ -657,18 +731,18 @@ class TrustStore private constructor(private val helper: SupportSQLiteOpenHelper
     // before it is used again, which is what [Reconcile] is for.
 
     /** Idempotent, and monotonic in the two columns recovery is built on. */
-    fun putTransfer(record: TransferRecord, now: Long) {
+    override fun putTransfer(record: TransferRecord, now: Long) {
         helper.writableDatabase.execSQL(TrustSql.UPSERT_TRANSFER, TrustSql.transferArgs(record, now))
     }
 
-    fun getTransfer(streamId: Long, peerId: String): TransferRecord? =
+    override fun getTransfer(streamId: Long, peerId: String): TransferRecord? =
         queryTransfer(helper.readableDatabase, TrustSql.SELECT_TRANSFER, arrayOf(streamId, peerId))
 
     fun listTransfers(): List<TransferRecord> =
         queryTransfers(helper.readableDatabase, TrustSql.SELECT_ALL_TRANSFERS, emptyArray())
 
     /** History for the screen: newest activity first, and bounded. */
-    fun transfersPage(limit: Long, offset: Long): List<TransferRecord> =
+    override fun transfersPage(limit: Long, offset: Long): List<TransferRecord> =
         queryTransfers(helper.readableDatabase, TrustSql.SELECT_TRANSFERS_PAGE, arrayOf(limit, offset))
 
     fun recoverableTransfers(): List<TransferRecord> =
@@ -681,14 +755,78 @@ class TrustStore private constructor(private val helper: SupportSQLiteOpenHelper
      * start while the first is still running, or two entry points that both woke up - cannot
      * both modify one transfer, because only the first changes a row.
      */
-    fun claimForRecovery(streamId: Long, peerId: String, now: Long): Boolean =
+    override fun claimForRecovery(streamId: Long, peerId: String, now: Long): Boolean =
         changed(
             TrustSql.CLAIM_FOR_RECOVERY,
             TrustSql.claimArgs(streamId, peerId, now),
         )
 
+    /**
+     * Close one row's recovery, and only if it is still where this pass claimed it. A row
+     * that another actor already resolved is not overwritten with a second verdict.
+     */
+    override fun resolveRecovery(
+        streamId: Long, peerId: String, from: String, to: String, durableOffset: Long,
+        prefixSha256: String, reason: String, now: Long,
+    ): Boolean = changed(
+        TrustSql.RESOLVE_RECOVERY,
+        TrustSql.resolveArgs(streamId, peerId, from, to, durableOffset, prefixSha256, reason, now),
+    )
+
+    /** The rows a startup pass has to account for, newest first and bounded. */
+    override fun pendingRecovery(limit: Long): List<TransferRecord> =
+        queryTransfers(helper.readableDatabase, TrustSql.SELECT_PENDING_RECOVERY, arrayOf(limit))
+
+    /** The backlog a retention pass drains, a row with bytes still ahead of a row without. */
+    override fun sweepCandidates(limit: Long): List<TransferRecord> =
+        queryTransfers(helper.readableDatabase, TrustSql.SELECT_SWEEP_CANDIDATES, arrayOf(limit))
+
+    override fun protectedEntries(): List<Triple<String, Long, String>> {
+        val out = ArrayList<Triple<String, Long, String>>()
+        helper.readableDatabase.query(SimpleSQLiteQuery(TrustSql.SELECT_PROTECTED_ENTRIES)).use { cursor ->
+            while (cursor.moveToNext()) {
+                out.add(Triple(cursor.getString(0), cursor.getLong(1), cursor.getString(2)))
+            }
+        }
+        return out
+    }
+
+    override fun recordedPaths(): List<String> =
+        queryStrings(helper.readableDatabase, TrustSql.SELECT_RECORDED_PATHS, emptyArray())
+
+    override fun forgetPartial(streamId: Long, peerId: String, partPath: String): Boolean =
+        changed(TrustSql.FORGET_PARTIAL, arrayOf(streamId, peerId, partPath))
+
+    /**
+     * Take one row out of history, and its checkpoints with it, in one transaction: the two
+     * DELETEs are one decision, and a pass that died between them would otherwise leave a
+     * row whose recovery data is gone while the row still offers a resume.
+     */
+    override fun deleteTransfer(streamId: Long, peerId: String): Boolean {
+        val db = helper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.execSQL(TrustSql.DELETE_TRANSFER, arrayOf(streamId, peerId))
+            val gone = db.query(SimpleSQLiteQuery("SELECT changes()")).use {
+                it.moveToFirst() && it.getInt(0) > 0
+            }
+            db.execSQL(TrustSql.DELETE_TRANSFER_CHECKPOINTS, arrayOf(streamId, peerId))
+            db.setTransactionSuccessful()
+            return gone
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun checkpointsOf(streamId: Long, peerId: String): List<Checkpoint> =
+        checkpoints(streamId, peerId)
+
+    /** A revoked or forgotten peer is not this application's to recover for. */
+    override fun peerIsTrusted(peerId: String): Boolean =
+        getDevice(peerId)?.trustStatus == TrustStatus.TRUSTED
+
     /** Record that `offset` bytes were synced and committed together, keeping the history bounded. */
-    fun recordCheckpoint(streamId: Long, peerId: String, offset: Long, prefixSha256: String, generation: Long, now: Long) {
+    override fun recordCheckpoint(streamId: Long, peerId: String, offset: Long, prefixSha256: String, generation: Long, now: Long) {
         val db = helper.writableDatabase
         db.beginTransaction()
         try {
@@ -731,6 +869,14 @@ class TrustStore private constructor(private val helper: SupportSQLiteOpenHelper
         return out
     }
 
+    private fun queryStrings(db: SupportSQLiteDatabase, sql: String, args: Array<Any?>): List<String> {
+        val out = ArrayList<String>()
+        db.query(SimpleSQLiteQuery(sql, args)).use { cursor ->
+            while (cursor.moveToNext()) out.add(cursor.getString(0))
+        }
+        return out
+    }
+
     private fun readTransfer(cursor: android.database.Cursor): TransferRecord = TransferRecord(
         streamId = cursor.getLong(cursor.getColumnIndexOrThrow("stream_id")),
         peerId = cursor.getString(cursor.getColumnIndexOrThrow("peer_id")),
@@ -753,6 +899,7 @@ class TrustStore private constructor(private val helper: SupportSQLiteOpenHelper
         createdAt = cursor.getLong(cursor.getColumnIndexOrThrow("created_at")),
         completedAt = cursor.getLong(cursor.getColumnIndexOrThrow("completed_at")),
         cancelledAt = cursor.getLong(cursor.getColumnIndexOrThrow("cancelled_at")),
+        updatedAt = cursor.getLong(cursor.getColumnIndexOrThrow("updated_at")),
     )
 
     private fun firstText(db: SupportSQLiteDatabase, sql: String): String? =

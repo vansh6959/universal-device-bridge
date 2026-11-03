@@ -2995,8 +2995,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use udb_core::store::{Checkpoint, Store};
 use udb_net::transfer::{
-    CREDIT_GRANT_CHUNKS, CHECKPOINT_BYTES, CheckpointProposal, DurableCheckpoints, DurabilityEvent,
-    TransferIo,
+    CREDIT_GRANT_CHUNKS, CHECKPOINT_BYTES, CheckpointProposal, CompletionProof, DurableCheckpoints,
+    DurabilityEvent, TransferIo,
 };
 use udb_net::{reconcile_staged, Received, StagedTransfer, StagedVerdict};
 
@@ -3162,6 +3162,7 @@ fn seam(dir: &Path, stream: u64, part: &Path, interval: u64, injected: Injected)
             commit,
             interval,
             observe: Some(observe),
+            publishing: None,
         }),
         events,
         store,
@@ -3893,4 +3894,90 @@ async fn a_database_that_refuses_a_checkpoint_stops_the_transfer() {
     );
     assert!(!part.exists(), "nothing unaccounted-for is left behind to be trusted");
     assert!(!dest.exists(), "and nothing is published");
+}
+
+/// §8: publication is the commit point, so the row has to say `completing` before the
+/// staged file is renamed into place. A death in that window is then recovered as "finish
+/// publishing this", not as "resume from a number nobody can any longer prove".
+#[tokio::test]
+async fn a_verified_file_is_recorded_completing_before_it_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(64);
+    let sha = sha256_hex(&payload);
+    let dest = dir.path().join("publishing.bin");
+    let part = dir.path().join("publishing.bin.part");
+    let order: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+
+    let seen = order.clone();
+    let part_seen = part.clone();
+    let dest_seen = dest.clone();
+    let mut ck = seam(dir.path(), 132, &part, u64::MAX, Injected::Clean);
+    if let Some(cps) = ck.cps.as_mut() {
+        cps.publishing = Some(Arc::new(move |proof: &CompletionProof| {
+            // Called after the digests agreed and before the rename: this is the only
+            // moment the transfer is provably finished and not yet delivered.
+            assert!(
+                part_seen.exists() && !dest_seen.exists(),
+                "the hook must run while the bytes are still staged"
+            );
+            guard(&seen).push(format!("publishing:{}:{}", proof.size, &proof.file_sha256[..8]));
+            Ok(())
+        }));
+    }
+    let opts = ReceiveOptions {
+        control: None,
+        parked: None,
+        checkpoints: ck.cps.take(),
+    };
+    let (mut client, server) = tls_pair().await;
+    let begin = begin_payload(132, "publishing.bin", payload.len() as u64, 8, &sha, 0);
+    let receive = spawn_receiving(server, begin, dest.clone(), opts);
+    read_accept(&mut client).await;
+    blast(&mut client, 132, &payload, 8).await;
+    receive.await.unwrap().expect("a file that verifies is still delivered");
+
+    assert_eq!(
+        vec![format!("publishing:64:{}", &sha[..8])],
+        guard(&order).clone(),
+        "exactly one publishing record, with the size and the digest it is vouching for"
+    );
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    assert!(!part.exists(), "and the staged name is gone, as it was before M5");
+}
+
+#[tokio::test]
+async fn a_transfer_that_cannot_record_completing_publishes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(64);
+    let sha = sha256_hex(&payload);
+    let dest = dir.path().join("refused.bin");
+    let part = dir.path().join("refused.bin.part");
+
+    let mut ck = seam(dir.path(), 133, &part, u64::MAX, Injected::Clean);
+    if let Some(cps) = ck.cps.as_mut() {
+        cps.publishing = Some(Arc::new(|_| {
+            Err(NetError::State("injected: the application cannot record completing".into()))
+        }));
+    }
+    let opts = ReceiveOptions {
+        control: None,
+        parked: None,
+        checkpoints: ck.cps.take(),
+    };
+    let (mut client, server) = tls_pair().await;
+    let begin = begin_payload(133, "refused.bin", payload.len() as u64, 8, &sha, 0);
+    let receive = spawn_receiving(server, begin, dest.clone(), opts);
+    read_accept(&mut client).await;
+    blast(&mut client, 133, &payload, 8).await;
+
+    let err = receive.await.unwrap().expect_err("no record, no publication");
+    assert!(err.to_string().contains("completing"), "{err}");
+    assert!(!dest.exists(), "a file no row will ever claim is not delivered in secret");
+    assert!(!part.exists(), "and its bytes are not left behind to be trusted later");
+    let stored = ck.stored(133);
+    assert_eq!(
+        stored.iter().map(|c| c.offset).collect::<Vec<_>>(),
+        vec![64],
+        "the checkpoint that proved the whole file arrived still stands"
+    );
 }

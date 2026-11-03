@@ -55,6 +55,26 @@ data class RuntimeSnapshot(
     val receiving: ReceivingProgress? = null,
     /** Sends this run can still resume, by stream id: interrupted, not forgotten. */
     val resumableSends: List<ParkedSendView> = emptyList(),
+    /** This device's own transfer history, as the journal wrote it and startup recovery
+     * decided it. Newest first, bounded: it is a page, not the table. */
+    val history: List<HistoryEntry> = emptyList(),
+)
+
+/**
+ * One row of transfer history. Every field is the stored one - `stage` included - so the
+ * list cannot say `paused` about a transfer the database has already settled as
+ * `recovery_required`, which is the disagreement a user would otherwise act on.
+ */
+data class HistoryEntry(
+    val deviceId: String,
+    val streamId: Long,
+    val name: String,
+    val direction: String,
+    val stage: String,
+    val size: Long,
+    /** Bytes this side can account for: promised here for a receive, framed there for a send. */
+    val proven: Long,
+    val reason: String,
 )
 
 /**
@@ -151,6 +171,15 @@ class UdbRuntime(private val context: Context) {
 
     val identity: IdentityKeyPair = IdentityKeyPair.loadOrCreate(appContext.filesDir)
     val store: TrustStore = TrustStore.open(appContext)
+
+    /** The rows a restart reads back, and the platform answers recovery asks about. Both are
+     * used from the io pool; neither is ever consulted on the main thread. */
+    private val journal = TransferJournal(store)
+    private val documentSources = Documents(ResolverDocuments(appContext))
+
+    /** The last page the journal read, cached so a screen refresh never touches the database. */
+    @Volatile
+    private var historyRows: List<HistoryEntry> = emptyList()
 
     private val io: ExecutorService = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "udb-io").apply { isDaemon = true }
@@ -256,6 +285,90 @@ class UdbRuntime(private val context: Context) {
         material.prepare()
         publish()
         startDiscovery()
+        // Reconciling a restart means reading files and hashing documents. It runs once, on
+        // the io pool, and never on the thread that draws the screen.
+        io.submit { recoverAtStartup() }
+    }
+
+    /**
+     * Decide what a restart may honestly offer, then clean up what nobody owns any more.
+     *
+     * This is the only place [Recovery] is called. It never runs during a transfer, because
+     * reconciliation cuts a staged file back to the offset the disk still proves, and a
+     * receiver writing that same file would disagree.
+     */
+    private fun recoverAtStartup() {
+        val now = System.currentTimeMillis() / 1000L
+        val report = try {
+            Recovery.run(store, now, documentSources)
+        } catch (e: Exception) {
+            SessionLog.line(
+                "udb-restore ts=${System.currentTimeMillis()} ev=recovery_failed why=${e.message}",
+            )
+            null
+        }
+        report?.outcomes?.forEach { outcome ->
+            when (outcome) {
+                is Recovered.Resumable -> SessionLog.line(
+                    "udb-restore ts=${System.currentTimeMillis()} ev=resumable " +
+                        "stream=${outcome.streamId} peer=${outcome.peerId} " +
+                        "offset=${outcome.offset} truncated=${outcome.truncated}",
+                )
+
+                is Recovered.Settled -> SessionLog.line(
+                    "udb-restore ts=${System.currentTimeMillis()} ev=settled " +
+                        "stream=${outcome.streamId} peer=${outcome.peerId} " +
+                        "status=${outcome.status} reason=${outcome.reason}",
+                )
+
+                is Recovered.Skipped -> SessionLog.line(
+                    "udb-restore ts=${System.currentTimeMillis()} ev=skipped " +
+                        "stream=${outcome.streamId} peer=${outcome.peerId} " +
+                        "reason=another recovery holds this row",
+                )
+            }
+        }
+        val sweep = try {
+            Recovery.sweep(store, listOf(receivedDirectory()), now, Retention())
+        } catch (e: Exception) {
+            SessionLog.line(
+                "udb-restore ts=${System.currentTimeMillis()} ev=cleanup_failed why=${e.message}",
+            )
+            null
+        }
+        if (sweep != null) {
+            SessionLog.line(
+                "udb-restore ts=${System.currentTimeMillis()} ev=cleanup deleted=${sweep.deleted.size} " +
+                    "refused=${sweep.refused.size} failed=${sweep.failed.size} " +
+                    "expired=${sweep.expired.size} pruned=${sweep.pruned.size} " +
+                    "orphans=${sweep.orphans.size}",
+            )
+        }
+        refreshHistory()
+    }
+
+    /** Read one page of the journal back. Called from the io pool only. */
+    private fun refreshHistory() {
+        historyRows = try {
+            journal.page(HISTORY_PAGE, 0L).map { record ->
+                HistoryEntry(
+                    deviceId = record.peerId,
+                    streamId = record.streamId,
+                    name = record.name,
+                    direction = record.direction,
+                    stage = record.status,
+                    size = record.size.coerceAtLeast(0L),
+                    proven = record.durableOffset.coerceAtLeast(0L),
+                    reason = record.reason,
+                )
+            }
+        } catch (e: Exception) {
+            SessionLog.line(
+                "udb-restore ts=${System.currentTimeMillis()} ev=history_failed why=${e.message}",
+            )
+            historyRows
+        }
+        publish()
     }
 
     fun shutdown() {
@@ -782,6 +895,63 @@ class UdbRuntime(private val context: Context) {
             parkedReceives.remove(offer.streamId)?.let { it.partFile.delete() }
         }
         val startedAt = System.currentTimeMillis()
+        // The row is written before the first byte, and it names the two paths the receiver
+        // will actually use - the same rule, asked of the same object, so the journal cannot
+        // describe a file the engine never opens. A receive with no row behind it is a receive
+        // this device would be unable to account for after a restart, so it is refused here
+        // rather than begun and hoped about.
+        val staged = if (offer.resumeFrom != 0L) {
+            resumeOf?.partFile
+        } else {
+            val final = receiver.destinationFor(offer)
+            File(final.parentFile, final.name + ".part")
+        }
+        if (offer.resumeFrom == 0L) {
+            val refusalReason = runCatching {
+                journal.accepted(
+                    Accepted(
+                        peerId = connection.deviceId,
+                        streamId = offer.streamId,
+                        name = sanitizeTransferName(offer.name),
+                        size = offer.size,
+                        chunkSize = offer.chunkSize.toLong(),
+                        fileSha256 = offer.fileSha256,
+                        partPath = requireNotNull(staged).absolutePath,
+                        destPath = requireNotNull(staged).parentFile.let { parent ->
+                            File(parent, staged.name.removeSuffix(".part")).absolutePath
+                        },
+                        generation = 0L,
+                    ),
+                )
+            }.exceptionOrNull()
+            if (refusalReason != null) {
+                connection.sendTransferFrame(
+                    receiver.acceptEnvelope(offer, false, "this device could not record the transfer"),
+                )
+                transferNote = "Refused ${offer.name}: it could not be recorded (${refusalReason.message})."
+                SessionLog.line(
+                    "udb-transfer ts=${System.currentTimeMillis()} sid=${connection.sessionId} " +
+                        "stream=${offer.streamId} ev=no_journal_row why=${refusalReason.message}",
+                )
+                publish()
+                return
+            }
+        }
+        // Durability runs beside flow control. The stage words the receiver reports are the
+        // ones written to the row - on a change only, because a status per chunk would be a
+        // database transaction per 64 KiB for nothing a restart did not already have.
+        var recordedStage: String? = null
+        val durability = journal.checkpoints(
+            offer.streamId,
+            connection.deviceId,
+            CHECKPOINT_BYTES,
+            observe = { event ->
+                SessionLog.line(
+                    "udb-transfer ts=${System.currentTimeMillis()} sid=${connection.sessionId} " +
+                        "stream=${offer.streamId} ev=durability $event",
+                )
+            },
+        )
         val outcome = receiver.receiveChunks(
             offer,
             poll = { waitMillis -> connection.pollDataFrame(waitMillis) },
@@ -798,6 +968,13 @@ class UdbRuntime(private val context: Context) {
             awaitControl = { wait -> awaitControl(connection, offer.streamId, wait) },
             sessionGone = { !connection.socketOpen },
             onStage = { stage, proved ->
+                if (stage != recordedStage) {
+                    recordedStage = stage
+                    // Generation 0 means "keep what the row has": the epoch is recorded by the
+                    // checkpoint beside the bytes that arrived in it, which is the only place
+                    // this side ever learns it from.
+                    journal.stage(offer.streamId, connection.deviceId, stage, proved, 0L, null)
+                }
                 receiving = ReceivingProgress(
                     deviceId = connection.deviceId,
                     streamId = offer.streamId,
@@ -809,6 +986,7 @@ class UdbRuntime(private val context: Context) {
                 )
                 publish()
             },
+            durability = durability,
         )
         transferOwner.remove(offer.streamId)
         connection.clearWish(offer.streamId)
@@ -816,6 +994,7 @@ class UdbRuntime(private val context: Context) {
         when (outcome) {
             is TransferOutcome.Verified -> {
                 parkedReceives.remove(offer.streamId)
+                journal.stage(offer.streamId, connection.deviceId, "done", outcome.bytes, 0L, null)
                 receiving = ReceivingProgress(
                     deviceId = connection.deviceId, streamId = offer.streamId,
                     name = outcome.name, size = outcome.bytes, bytesReceived = outcome.bytes,
@@ -839,6 +1018,10 @@ class UdbRuntime(private val context: Context) {
                 // stays, with the proof, and the screen says interrupted rather than
                 // pretending the transfer is merely waiting.
                 parkedReceives[offer.streamId] = outcome.parked
+                journal.stage(
+                    offer.streamId, connection.deviceId, "interrupted", outcome.written,
+                    outcome.parked.generation, "the session ended; the other device can resume this transfer",
+                )
                 receiving = ReceivingProgress(
                     deviceId = connection.deviceId, streamId = offer.streamId,
                     name = outcome.name, size = offer.size, bytesReceived = outcome.written,
@@ -858,6 +1041,16 @@ class UdbRuntime(private val context: Context) {
             is TransferOutcome.Failed -> {
                 parkedReceives.remove(offer.streamId)
                 val endState = endStateOf(outcome.reason)
+                journal.stage(
+                    offer.streamId, connection.deviceId, endState,
+                    // Nothing is reported as kept: the partial a failure leaves is deleted by
+                    // the receiver, and a row must not describe bytes that no longer exist. Its
+                    // durable offset stays, because that is what recovery reads back and
+                    // settles against the disk.
+                    0L,
+                    0L,
+                    outcome.reason,
+                )
                 receiving = ReceivingProgress(
                     deviceId = connection.deviceId, streamId = offer.streamId,
                     name = outcome.name, size = offer.size, bytesReceived = 0L,
@@ -876,7 +1069,9 @@ class UdbRuntime(private val context: Context) {
                 )
             }
         }
-        publish()
+        // The screen is told, and then the page the history shows is re-read on this thread -
+        // never on the one that draws.
+        refreshHistory()
     }
 
 
@@ -911,6 +1106,31 @@ class UdbRuntime(private val context: Context) {
      * streamed, while the session's own reader keeps the connection alive and
      * answers heartbeats.
      */
+    /**
+     * Keep the read grant for a document the user chose, so a send this run does not finish
+     * can still be revalidated after a restart. The platform hands out a persistable grant
+     * only when the request asked for one, which is why the picker below asks.
+     *
+     * A refusal is reported, never swallowed: the transfer still goes over the session - the
+     * grant this activity already holds is enough for that - but the user is told it will not
+     * survive a restart, instead of being left to discover that from a row that says
+     * `recovery_required` and no reason.
+     *
+     * @return null when the grant is kept, otherwise the words the screen shows.
+     */
+    fun persistDocumentGrant(uri: android.net.Uri): String? = try {
+        appContext.contentResolver.takePersistableUriPermission(
+            uri,
+            android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
+        )
+        null
+    } catch (e: Exception) {
+        SessionLog.line(
+            "udb-app ts=${System.currentTimeMillis()} ev=grant_persist_failed why=${e.message}",
+        )
+        "the document could not be kept for a restart: ${e.message}"
+    }
+
     fun sendFile(deviceId: String, uri: android.net.Uri) {
         val busy = sending?.stage in listOf("awaiting accept", "streaming", "awaiting verdict")
         if (busy) {
@@ -999,6 +1219,35 @@ class UdbRuntime(private val context: Context) {
             sha256 = read.sha256,
             error = null,
         )
+        // The row for an outgoing transfer, written now that this side has read the document
+        // and can name it honestly: the digest it will announce, the length it measured, and
+        // the URI the persistable grant covers. A send with no row is one a restart cannot
+        // revalidate, so a failure here stops the send rather than starting it unaccounted.
+        val rowRefused = runCatching {
+            journal.sending(
+                Sent(
+                    peerId = deviceId,
+                    streamId = streamId,
+                    name = safeName,
+                    size = read.bytes,
+                    chunkSize = DEFAULT_SEND_CHUNK.toLong(),
+                    fileSha256 = read.sha256,
+                    sourceRef = uri.toString(),
+                    destPath = "",
+                    proven = resumeFrom,
+                    // No epoch has been opened yet at the moment the row is written: the
+                    // receiving device names the epoch, and it is recorded with the first
+                    // checkpoint that arrives inside it.
+                    generation = 0L,
+                ),
+            )
+        }.exceptionOrNull()
+        if (rowRefused != null) {
+            transferNote = "Could not record $safeName: ${rowRefused.message}"
+            sendingStreamId = null
+            publish()
+            return
+        }
         transferNote = null
         publish()
         SessionLog.line(
@@ -1013,6 +1262,7 @@ class UdbRuntime(private val context: Context) {
         // against it. Written when the acceptance arrives, read by the credit wait.
         var epoch = 0L
         var stage = "awaiting accept"
+        var recordedSendStage: String? = null
         // (wall ms, bytes) samples kept only long enough to measure a rolling rate.
         val pace = ArrayDeque<Pair<Long, Long>>()
         val outcome = TransferSender.send(
@@ -1039,6 +1289,13 @@ class UdbRuntime(private val context: Context) {
             resumeFrom = resumeFrom,
             onStage = { shown, proved ->
                 stage = shown
+                if (shown != recordedSendStage) {
+                    recordedSendStage = shown
+                    // The sender's own row, on the same rule as the receiver's: state changes
+                    // are written, progress ticks are not. `proven` is framed bytes - a claim
+                    // toward the peer - and the peer's own resume offset stays the authority.
+                    journal.stage(streamId, deviceId, shown, proved, epoch, null)
+                }
                 if (shown == "transferring" || shown == "resuming") {
                     if (firstByteAt == 0L) firstByteAt = System.currentTimeMillis()
                 }
@@ -1108,6 +1365,7 @@ class UdbRuntime(private val context: Context) {
         when (outcome) {
             is SendOutcome.Verified -> {
                 val avg = if (ms > 0) outcome.bytes * 1000 / 1024 / ms else 0L
+                journal.stage(streamId, deviceId, "done", outcome.bytes, epoch, null)
                 sending = SendingProgress(
                     deviceId = deviceId,
                     name = safeName,
@@ -1132,6 +1390,7 @@ class UdbRuntime(private val context: Context) {
             }
 
             is SendOutcome.Declined -> {
+                journal.stage(streamId, deviceId, "cancelled", 0L, epoch, outcome.reason)
                 sending = SendingProgress(
                     deviceId = deviceId,
                     name = safeName,
@@ -1170,15 +1429,14 @@ class UdbRuntime(private val context: Context) {
                         offset = outcome.bytesSent,
                     )
                 }
+                val endWord = if (sessionDied && outcome.bytesSent > 0L) "interrupted" else endStateOf(outcome.reason)
+                journal.stage(streamId, deviceId, endWord, outcome.bytesSent, epoch, outcome.reason)
                 sending = SendingProgress(
                     deviceId = deviceId,
                     name = safeName,
                     size = read.bytes,
                     bytesSent = outcome.bytesSent,
-                    stage = when {
-                        sessionDied && outcome.bytesSent > 0L -> "interrupted"
-                        else -> endStateOf(outcome.reason)
-                    },
+                    stage = endWord,
                     rateKiBps = 0L,
                     avgKiBps = 0L,
                     etaSeconds = null,
@@ -1202,7 +1460,7 @@ class UdbRuntime(private val context: Context) {
                 )
             }
         }
-        publish()
+        refreshHistory()
     }
 
     /** The document's own display name, as its provider reports it. */
@@ -1524,6 +1782,7 @@ class UdbRuntime(private val context: Context) {
                     offset = parked.offset,
                 )
             }.sortedBy { it.name },
+            history = historyRows,
         )
     }
 
@@ -1655,6 +1914,10 @@ class UdbRuntime(private val context: Context) {
 
         /** Only the newest files are listed; the rest stay on disk. */
         private const val MAX_RECEIVED_SHOWN = 20
+
+        /** Rows of transfer history the screen is handed. Bounded, because a device that has
+         * moved files for a year should not draw a year. */
+        private const val HISTORY_PAGE = 50L
 
         /** Chunk size for outgoing files, matching the desktop's default. */
         private const val DEFAULT_SEND_CHUNK = 64 * 1024

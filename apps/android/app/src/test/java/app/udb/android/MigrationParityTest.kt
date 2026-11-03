@@ -124,19 +124,46 @@ class MigrationParityTest {
         }
     }
 
-    /** One Rust statement, found by how it starts and read to its closing quote. */
-    private fun rustStatement(start: String): String {
-        val at = rust.indexOf(start)
-        assertTrue("no Rust statement starting with ${start.take(28)}", at >= 0)
-        val opening = rust.lastIndexOf('"', at)
-        val closing = rust.indexOf('"', at)
-        return rust.substring(opening + 1, closing)
+    /**
+     * One Rust statement, read out of the named Rust function.
+     *
+     * The function is the address, not a phrase: `('paused','interrupted','recovering',
+     * 'completing')` appears in both the pending list and the protection query, and
+     * `DELETE FROM transfer_checkpoints` opens both the prune and the row delete. Searching
+     * the whole file for a phrase would then silently compare whichever happened to be
+     * written first, which proves nothing about the statement this test names.
+     */
+    private fun rustStatementIn(function: String, marker: String): String {
+        val from = rust.indexOf("pub fn $function")
+        assertTrue("store.rs has no pub fn $function", from >= 0)
+        val next = rust.indexOf("pub fn ", from + 1)
+        val body = rust.substring(from, if (next < 0) rust.length else next)
+        val at = body.indexOf(marker)
+        assertTrue("no statement in $function contains ${marker.take(40)}", at >= 0)
+        assertTrue(
+            "${marker.take(40)} is not a unique way to name one statement inside $function",
+            body.indexOf(marker, at + 1) < 0,
+        )
+        val opening = body.lastIndexOf('"', at)
+        val closing = body.indexOf('"', at)
+        return body.substring(opening + 1, closing)
     }
+
+    /**
+     * The same, with Rust's line continuations and column-list interpolation folded away.
+     * The interpolation is filled with the Kotlin column list, which
+     * [everyRecoveryColumnExistsInTheKotlinRowAndInTheSelect] has already proven to be
+     * Rust's own, in the same order.
+     */
+    private fun rustSql(function: String, marker: String): String =
+        rustStatementIn(function, marker)
+            .replace("\\", " ")
+            .replace("{TRANSFER_COLUMNS}", TrustSql.TRANSFER_COLUMNS)
 
     @Test
     fun recoveryClaimsOneRowAndPrunesToEightCheckpoints() {
         val claim = fold(TrustSql.CLAIM_FOR_RECOVERY)
-        assertTrue(TrustSql.CLAIM_FOR_RECOVERY, claim.contains(fold("status IN ('paused','interrupted')")))
+        assertTrue(TrustSql.CLAIM_FOR_RECOVERY, claim.contains(fold("status IN ('receiving','paused','interrupted','completing')")))
         assertTrue(
             "a claim older than the stale bound is reclaimable, so a crash inside " +
                 "recovery cannot strand a transfer: ${TrustSql.CLAIM_FOR_RECOVERY}",
@@ -145,7 +172,10 @@ class MigrationParityTest {
         // The two stacks bind differently - Rust by number, Android by position - so the
         // comparison is of the statement with its binds folded, and it has to be equal, not
         // merely similar.
-        assertEquals(fold(rustStatement("UPDATE transfers SET status='recovering'")), fold(TrustSql.CLAIM_FOR_RECOVERY))
+        assertEquals(
+            fold(rustStatementIn("claim_for_recovery", "UPDATE transfers SET status='recovering'")),
+            fold(TrustSql.CLAIM_FOR_RECOVERY),
+        )
         assertEquals(
             "both stacks bound the checkpoint history the same way",
             8L,
@@ -158,14 +188,67 @@ class MigrationParityTest {
         )
         assertEquals(
             "the checkpoint insert is the same statement on both",
-            fold(rustStatement("INSERT OR REPLACE INTO transfer_checkpoints")),
+            fold(rustStatementIn("record_checkpoint", "INSERT OR REPLACE INTO transfer_checkpoints")),
             fold(TrustSql.INSERT_CHECKPOINT),
         )
         assertEquals(
             "and so is the prune that keeps the history bounded",
-            fold(rustStatement("DELETE FROM transfer_checkpoints")),
+            fold(rustStatementIn("record_checkpoint", "DELETE FROM transfer_checkpoints")),
             fold(TrustSql.PRUNE_CHECKPOINTS),
         )
+    }
+
+    /**
+     * The statements a startup recovery pass and a retention sweep run, compared one to one.
+     *
+     * These decide which row may be touched, in what order a bounded pass drains, and what
+     * a sweep is told it may not delete. A drift here means the two apps recover different
+     * offsets, or one of them deletes a file the other still needs, so the comparison is
+     * equality of the whole statement rather than presence of a clause.
+     */
+    @Test
+    fun recoveryAndRetentionStatementsAreTheSameOnBothStacks() {
+        val pairs = listOf(
+            "the rows a startup pass accounts for" to
+                (TrustSql.SELECT_PENDING_RECOVERY to
+                    rustSql("pending_recovery", "WHERE status IN ('receiving','paused','interrupted','recovering','completing')")),
+            "the compare-and-set that closes one row's recovery" to
+                (TrustSql.RESOLVE_RECOVERY to rustSql("resolve_recovery", "UPDATE transfers SET status=?4")),
+            "the backlog a bounded sweep drains" to
+                (TrustSql.SELECT_SWEEP_CANDIDATES to
+                    rustSql("sweep_candidates", "WHERE status IN ('cancelled','failed','recovery_required'")),
+            "the paths a sweep may not delete" to
+                (TrustSql.SELECT_PROTECTED_ENTRIES to
+                    rustSql("protected_entries", "SELECT dest_path, stream_id, peer_id FROM transfers")),
+            "the paths that make a `.part` file somebody's" to
+                (TrustSql.SELECT_RECORDED_PATHS to
+                    rustSql("recorded_paths", "SELECT dest_path FROM transfers WHERE dest_path <> ''")),
+            "the note that a swept row has no partial left" to
+                (TrustSql.FORGET_PARTIAL to rustSql("forget_partial", "UPDATE transfers SET part_path=''")),
+            "the row a retention pass takes out of history" to
+                (TrustSql.DELETE_TRANSFER to rustSql("delete_transfer", "DELETE FROM transfers WHERE")),
+            "and the checkpoints that left with it" to
+                (TrustSql.DELETE_TRANSFER_CHECKPOINTS to
+                    rustSql("delete_transfer", "DELETE FROM transfer_checkpoints WHERE")),
+        )
+        for ((what, pair) in pairs) {
+            val (kotlin, fromRust) = pair
+            assertEquals(
+                "$what must be the same statement on both stacks",
+                fold(fromRust),
+                fold(kotlin),
+            )
+        }
+        // The orderings are the whole progress argument, so they are worth naming even
+        // though the equality above already covers them.
+        assertTrue(fold(TrustSql.SELECT_SWEEP_CANDIDATES),
+            fold(TrustSql.SELECT_SWEEP_CANDIDATES).contains(fold("ORDER BY (part_path = '') ASC, updated_at ASC, stream_id ASC")))
+        assertTrue(fold(TrustSql.SELECT_PENDING_RECOVERY),
+            fold(TrustSql.SELECT_PENDING_RECOVERY).contains(fold("ORDER BY updated_at DESC, stream_id DESC")))
+        // A completion is stamped once, here rather than at every call site, on both.
+        for (sql in listOf(TrustSql.RESOLVE_RECOVERY, rustSql("resolve_recovery", "UPDATE transfers SET status=?4"))) {
+            assertTrue(fold(sql), fold(sql).contains(fold("completed_at=CASE WHEN ?='completed' AND completed_at=0 THEN ? ELSE completed_at END")))
+        }
     }
 
     @Test

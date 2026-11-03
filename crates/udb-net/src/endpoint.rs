@@ -45,7 +45,7 @@ use tokio::sync::mpsc;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use udb_core::pairing::{PairingRegistry, PairingSession, PAIRING_SECRET_BYTES};
-use udb_core::store::TrustStatus;
+use udb_core::store::{Store, TrustStatus};
 use udb_proto::messages::{
     PairBeginPayload, Platform, TransferAcceptPayload, TransferBeginPayload,
 };
@@ -518,6 +518,16 @@ impl Endpoint {
 
     pub fn self_device_id(&self) -> String {
         self.node.device_id()
+    }
+
+    /// The device store this endpoint was built with, shared rather than copied.
+    ///
+    /// The application owns the database; the endpoint was handed it. This hands the same
+    /// handle back so a transfer journal and a startup recovery pass write into the one
+    /// store the sessions are already using - a second database would be a second answer to
+    /// what a restart should offer.
+    pub fn transfer_store(&self) -> Arc<Mutex<Store>> {
+        self.node.store.clone()
     }
 
     pub fn bound_addr(&self) -> Option<SocketAddr> {

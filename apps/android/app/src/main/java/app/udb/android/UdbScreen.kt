@@ -1,8 +1,11 @@
 package app.udb.android
 
 import android.Manifest
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContract
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
@@ -77,6 +80,32 @@ private fun stateColor(state: DeviceState): Color = when (state) {
     DeviceState.OFFLINE, DeviceState.UNPAIRED, DeviceState.DISCOVERING, DeviceState.AVAILABLE -> Palette.Muted
 }
 
+/**
+ * `ACTION_OPEN_DOCUMENT` with the one thing [ActivityResultContracts.OpenDocument] does not
+ * ask for: a grant that outlives this activity.
+ *
+ * The framework hands out a persistable read grant only when the request says so, and the
+ * document this device chose may be the one a paused send has to be revalidated against after
+ * a restart. Nothing else about the picker changes - same openable filter, same single
+ * document, same absence of any storage permission.
+ */
+private class PersistableOpenDocument :
+    ActivityResultContract<Array<String>, android.net.Uri?>() {
+    override fun createIntent(context: Context, input: Array<String>): Intent =
+        Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = if (input.firstOrNull()?.contains('*') == true) "*/*" else input.firstOrNull() ?: "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, input)
+            addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION,
+            )
+        }
+
+    override fun parseResult(resultCode: Int, intent: Intent?): android.net.Uri? =
+        if (resultCode == android.app.Activity.RESULT_OK) intent?.data else null
+}
+
 @Composable
 fun UdbScreen(runtime: UdbRuntime) {
     val snapshot by runtime.snapshot.collectAsState()
@@ -88,13 +117,23 @@ fun UdbScreen(runtime: UdbRuntime) {
     // The system file picker, not a hand-rolled list: the user's own choice of
     // document is what makes an outgoing file a decision rather than a scan of
     // storage. No storage permission is requested for it.
+    //
+    // The grant is asked for as a *persistable* one, because a transfer the user pauses is a
+    // transfer this device may have to talk about again after a restart - and recovery can
+    // only revalidate a document it is still allowed to open. The take itself happens in the
+    // result callback below, on the thread the platform delivers it on, while the temporary
+    // grant is still alive.
     var sendTarget by remember { mutableStateOf<String?>(null) }
+    var grantNote by remember { mutableStateOf<String?>(null) }
     val sendPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument(),
+        PersistableOpenDocument(),
     ) { uri ->
         val target = sendTarget
         sendTarget = null
-        if (uri != null && target != null) runtime.sendFile(target, uri)
+        if (uri != null && target != null) {
+            grantNote = runtime.persistDocumentGrant(uri)
+            runtime.sendFile(target, uri)
+        }
     }
 
     Surface(modifier = Modifier.fillMaxSize(), color = Palette.Background) {
@@ -143,7 +182,8 @@ fun UdbScreen(runtime: UdbRuntime) {
                     sendPicker.launch(arrayOf("*/*"))
                 },
             )
-            TransfersSection(runtime, snapshot)
+            TransfersSection(runtime, snapshot, grantNote)
+            HistorySection(snapshot)
             NearbySection(devices = snapshot.nearby, discovering = snapshot.discoveryActive)
             snapshot.message?.let { MessageLine(it) }
         }
@@ -609,14 +649,21 @@ private fun formatEpoch(seconds: Long): String {
  * computed by this device from the bytes it actually wrote.
  */
 @Composable
-private fun TransfersSection(runtime: UdbRuntime, snapshot: RuntimeSnapshot) {
+private fun TransfersSection(
+    runtime: UdbRuntime,
+    snapshot: RuntimeSnapshot,
+    grantNote: String?,
+) {
     if (snapshot.incoming.isEmpty() && snapshot.received.isEmpty() &&
-        snapshot.transferNote == null && snapshot.sending == null
+        snapshot.transferNote == null && snapshot.sending == null && grantNote == null
     ) {
         return
     }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         SectionTitle("File transfers")
+        grantNote?.let {
+            Text(it, color = Palette.Warn, style = MaterialTheme.typography.bodySmall)
+        }
         snapshot.incoming.forEach { offer ->
             Column(
                 modifier = Modifier
@@ -817,6 +864,68 @@ private fun TransfersSection(runtime: UdbRuntime, snapshot: RuntimeSnapshot) {
                             fontFamily = FontFamily.Monospace,
                         )
                     }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * This device's own transfer history, as the journal wrote it and startup recovery decided it.
+ *
+ * The words in a row are the stored status, not a rendering of the last progress tick, so a
+ * transfer the database has settled as `recovery_required` cannot be shown as resumable. The
+ * byte count is what *this* side can account for: promised offsets for a receive, framed
+ * bytes for a send - and a send's framed count is a claim toward the peer, which is why a
+ * resume of one starts from the peer's own number rather than this one.
+ */
+@Composable
+private fun HistorySection(snapshot: RuntimeSnapshot) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        SectionTitle("Transfer history")
+        if (snapshot.history.isEmpty()) {
+            Text(
+                "No transfer has been recorded on this device yet.",
+                color = Palette.Muted,
+                style = MaterialTheme.typography.bodySmall,
+            )
+            return
+        }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(220.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            snapshot.history.forEach { row ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Palette.Field, MaterialTheme.shapes.small)
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(row.name, color = Palette.Foreground, style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        "${if (row.direction == "sent") "to" else "from"} ${row.deviceId} · " +
+                            "${row.proven} of ${row.size} bytes accounted for here",
+                        color = Palette.Muted,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    if (row.reason.isNotEmpty()) {
+                        Text(row.reason, color = Palette.Muted, style = MaterialTheme.typography.bodySmall)
+                    }
+                    Text(
+                        row.stage,
+                        color = when (row.stage) {
+                            TrustSql.STATUS_COMPLETED -> Palette.Good
+                            TrustSql.STATUS_FAILED, STATUS_RECOVERY_REQUIRED -> Palette.Bad
+                            TrustSql.STATUS_PAUSED, TrustSql.STATUS_INTERRUPTED, STATUS_COMPLETING -> Palette.Warn
+                            else -> Palette.Muted
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 }
             }
         }

@@ -386,6 +386,27 @@ async fn send_file_to_device(
     let stream_id = stream_id.unwrap_or_else(|| state.next_stream_id());
     let started = std::time::Instant::now();
 
+    // The row for an outgoing transfer, written before the first byte leaves. A sender
+    // stages nothing, so the row names the source instead of a partial; the announced digest
+    // is filled in once this side has computed it, and until then a resume of that send is
+    // refused rather than guessed at.
+    let journal = udb_net::Journal::new(ep.transfer_store());
+    journal
+        .sending(&udb_net::journal::Sent {
+            peer_id: device_id.clone(),
+            stream_id,
+            name: name.clone(),
+            size: total,
+            chunk_size: udb_net::DEFAULT_CHUNK_SIZE as u64,
+            file_sha256: String::new(),
+            source_ref: path.clone(),
+            dest_path: String::new(),
+            proven: resume_from,
+            generation: 0,
+        })
+        .map_err(|why| format!("the transfer could not be recorded, so it was not started: {why}"))?;
+    let journal_peer = device_id.clone();
+
     // The handle this transfer is paused, resumed and cancelled through, and the
     // state the screen is allowed to show. Registered before the engine starts so a
     // press that arrives in the first millisecond reaches it.
@@ -425,6 +446,8 @@ async fn send_file_to_device(
     }
     let emit_app = app.clone();
     let live_control = control.clone();
+    let send_journal = journal.clone();
+    let send_peer = journal_peer.clone();
     // One line per stage change, never per chunk: the phases are what a benchmark
     // needs to separate hashing from streaming from verification, and a log line per
     // chunk would measure the logging instead of the transfer.
@@ -438,6 +461,14 @@ async fn send_file_to_device(
         let sent = p.bytes_sent;
         if stage != last_stage {
             last_stage = stage;
+            send_journal.stage(
+                stream_id,
+                &send_peer,
+                p.stage,
+                sent,
+                status.generation,
+                status.message.as_deref(),
+            );
             eprintln!(
                 "udb-transfer ts={} peer={device_id} stream={stream_id} ev=stage stage={stage} \
                  bytes={sent} epoch={} ms={}",
@@ -469,6 +500,20 @@ async fn send_file_to_device(
     };
     let result = send_transfer(&mut io, &req, &mut progress).await;
     let final_status = control.status();
+    // The terminal state, and - if this side got far enough to compute it - the digest of
+    // the source it actually sent. A row without that digest stays unrevalidable, which is
+    // the honest shape of a send that died during hashing.
+    journal.stage(
+        stream_id,
+        &journal_peer,
+        final_status.stage,
+        final_status.offset,
+        final_status.generation,
+        final_status.message.as_deref(),
+    );
+    if let Ok(report) = &result {
+        journal.announced_digest(stream_id, &journal_peer, &report.sha256);
+    }
     state.unregister(stream_id);
 
     match result {
@@ -778,6 +823,44 @@ async fn accept_incoming_transfer(
     if dest.parent().map(|p| !p.is_dir()).unwrap_or(true) {
         return Err("the chosen destination is not inside a directory".into());
     }
+    // The row is written before the first byte, from the same path rules the engine will
+    // use, so the journal names the file the bytes actually go to. A transfer this device
+    // cannot account for after a restart is a transfer it should not have started, which is
+    // why a failure here refuses the accept rather than carrying on without a record.
+    let journal = udb_net::Journal::new(ep.transfer_store());
+    let part_path = match &parked {
+        Some(p) => p.part_path.clone(),
+        None => udb_net::staged_path(&udb_net::unique_path(&dest)),
+    };
+    if parked.is_none() {
+        journal
+            .accepted(&udb_net::Accepted {
+                peer_id: device_id.clone(),
+                stream_id,
+                name: begin.name.clone(),
+                size: begin.size,
+                chunk_size: begin.chunk_size as u64,
+                file_sha256: begin.file_sha256.clone(),
+                part_path: part_path.to_string_lossy().into_owned(),
+                dest_path: published_destination(&part_path).to_string_lossy().into_owned(),
+                generation: 0,
+            })
+            .map_err(|why| format!("the transfer could not be recorded, so it was not started: {why}"))?;
+    } else {
+        // A resume. The row is the one the interrupted run left, and its status still says
+        // `interrupted`; moving it back to `receiving` is what keeps history from describing
+        // a transfer that is, at this moment, taking bytes. The byte count is this side's own
+        // proved offset, not the number the sender claimed on the wire.
+        journal.stage(
+            stream_id,
+            &device_id,
+            udb_net::TransferStage::Streaming,
+            parked.as_ref().map(|p| p.written).unwrap_or(0),
+            0,
+            None,
+        );
+    }
+    let journal_peer = device_id.clone();
     let mut io = ep
         .transfer_receiver(&device_id)
         .await
@@ -815,6 +898,12 @@ async fn accept_incoming_transfer(
     };
     let emit_app = app.clone();
     let live_control = control.clone();
+    // The journal is written when the *state* changes, not on every progress tick: a row
+    // per chunk would be a database transaction per 64 KiB for no information a restart
+    // did not already have in its checkpoints.
+    let stage_journal = journal.clone();
+    let stage_peer = journal_peer.clone();
+    let mut recorded_stage = udb_net::TransferStage::Streaming;
     // Same discipline as the sending side: a line when the first byte lands and a
     // line at the verdict, nothing in between. The receive phase split is what the
     // benchmark needs, and the peer's own log supplies the rest.
@@ -822,6 +911,17 @@ async fn accept_incoming_transfer(
     let mut last_emit: Option<std::time::Instant> = None;
     let mut progress = |done: u64| {
         let status = live_control.status();
+        if status.stage != recorded_stage {
+            recorded_stage = status.stage;
+            stage_journal.stage(
+                stream_id,
+                &stage_peer,
+                status.stage,
+                status.offset,
+                status.generation,
+                status.message.as_deref(),
+            );
+        }
         let elapsed = started.elapsed();
         if !first_byte && done > 0 {
             first_byte = true;
@@ -864,7 +964,7 @@ async fn accept_incoming_transfer(
     let opts = udb_net::ReceiveOptions {
         control: Some(control.clone()),
         parked: parked.clone(),
-        ..Default::default()
+        checkpoints: Some(journal.checkpoints(stream_id, &journal_peer, udb_net::CHECKPOINT_BYTES)),
     };
     let result = receive_announced_file_with(
         &mut io,
@@ -876,6 +976,17 @@ async fn accept_incoming_transfer(
     )
     .await;
     let final_status = control.status();
+    // One last write, whatever the engine ended on: the terminal stage is the state a restart
+    // reads back. `Done` lands as `completed` beside the file the peer verified; an
+    // interruption lands as `interrupted` beside the partial its checkpoints cover.
+    journal.stage(
+        stream_id,
+        &journal_peer,
+        final_status.stage,
+        final_status.offset,
+        final_status.generation,
+        final_status.message.as_deref(),
+    );
     state.unregister(stream_id);
     drop(io);
 
@@ -1330,6 +1441,150 @@ async fn start_runtime(app: tauri::AppHandle, state: tauri::State<'_, AppState>)
     Ok(info)
 }
 
+/// One row of transfer history, in the words the recovery pass used. `stage` is the stored
+/// status - not a rendering hint - because whether a transfer may be continued is the
+/// question the screen is asking.
+#[derive(Serialize, Clone)]
+struct HistoryRow {
+    device_id: String,
+    stream_id: u64,
+    name: String,
+    direction: String,
+    stage: String,
+    size: u64,
+    proven: u64,
+    reason: String,
+    updated_at: i64,
+}
+
+fn history_row(record: &udb_core::store::TransferRecord) -> HistoryRow {
+    HistoryRow {
+        device_id: record.peer_id.clone(),
+        stream_id: record.stream_id,
+        name: record.name.clone(),
+        direction: record.direction.clone(),
+        stage: record.status.clone(),
+        size: record.size.max(0) as u64,
+        proven: record.durable_offset.max(0) as u64,
+        reason: record.reason.clone(),
+        updated_at: record.updated_at,
+    }
+}
+
+#[tauri::command]
+fn transfer_history(app: tauri::AppHandle, limit: u64, offset: u64) -> Result<Vec<HistoryRow>, String> {
+    let store = open_store(&app)?;
+    let journal = udb_net::Journal::new(Arc::new(Mutex::new(store)));
+    let rows = journal
+        .page(limit.min(200) as i64, offset as i64)
+        .map_err(|e| e.to_string())?;
+    Ok(rows.iter().map(history_row).collect())
+}
+
+/// Startup recovery, on its own thread: first what a restart may honestly offer, then what a
+/// restart may safely clean up.
+///
+/// It runs at startup and nowhere else, because reconciliation reads files that a transfer in
+/// flight is still writing. It sends no byte, grants no credit, resumes nothing on its own and
+/// publishes nothing it did not verify - a person chooses to continue, and this says whether
+/// there is anything to continue from. The hashing it does (one whole-file digest per
+/// resumable outgoing transfer) is why it is not on the UI thread.
+fn recover_at_startup(app: &tauri::AppHandle) {
+    use tauri::Emitter;
+    use udb_net::restore::{self, Recovered};
+
+    let store = match open_store(app) {
+        Ok(store) => Arc::new(Mutex::new(store)),
+        Err(why) => {
+            // Nothing is offered and nothing is deleted when the database cannot be opened.
+            // The alternative is a screen full of claims with no rows behind them.
+            eprintln!(
+                "udb-restore ts={} ev=startup_failed why=database:{why}",
+                wall_ms()
+            );
+            return;
+        }
+    };
+    let journal = udb_net::Journal::new(store.clone());
+    let now = (wall_ms() / 1000) as i64;
+    let database = match store.lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            eprintln!("udb-restore ts={} ev=startup_failed why=database:poisoned", wall_ms());
+            return;
+        }
+    };
+    match restore::run(&database, now, &restore::PathSources::new()) {
+        Ok(report) => {
+            for outcome in &report.outcomes {
+                match outcome {
+                    Recovered::Resumable { stream_id, peer_id, offset, truncated, .. } => {
+                        eprintln!(
+                            "udb-restore ts={} ev=resumable stream={stream_id} peer={peer_id} \
+                             offset={offset} truncated={truncated}",
+                            wall_ms()
+                        );
+                    }
+                    Recovered::Settled { stream_id, peer_id, status, reason } => {
+                        eprintln!(
+                            "udb-restore ts={} ev=settled stream={stream_id} peer={peer_id} \
+                             status={status} reason={reason}",
+                            wall_ms()
+                        );
+                    }
+                    Recovered::Skipped { stream_id, peer_id } => {
+                        eprintln!(
+                            "udb-restore ts={} ev=skipped stream={stream_id} peer={peer_id} \
+                             reason=another recovery holds this row",
+                            wall_ms()
+                        );
+                    }
+                }
+            }
+            eprintln!(
+                "udb-restore ts={} ev=reconciled rows={}",
+                wall_ms(),
+                report.outcomes.len()
+            );
+        }
+        Err(why) => eprintln!(
+            "udb-restore ts={} ev=recovery_failed why={why}",
+            wall_ms()
+        ),
+    }
+    // Windows receives into whichever folder the user chose at the accept dialog, so there is
+    // no staging root this application owns. `sweep` looks for orphan files only inside the
+    // roots it is handed, so none are passed and none are deleted on a guess; rows still
+    // settle, and a settled row's own partial still goes.
+    match restore::sweep(&database, &[], now, &restore::Retention::default()) {
+        Ok(sweep) => eprintln!(
+            "udb-restore ts={} ev=cleanup deleted={} refused={} failed={} expired={} pruned={}",
+            wall_ms(),
+            sweep.deleted.len(),
+            sweep.refused.len(),
+            sweep.failed.len(),
+            sweep.expired.len(),
+            sweep.pruned.len(),
+        ),
+        Err(why) => eprintln!(
+            "udb-restore ts={} ev=cleanup_failed why={why}",
+            wall_ms()
+        ),
+    }
+    drop(database);
+    // The screen shows what the pass decided, so a half-finished transfer is never mistaken
+    // for one that can be continued.
+    match journal.page(50, 0) {
+        Ok(rows) => {
+            let _ = app.emit("udb-history", rows.iter().map(history_row).collect::<Vec<_>>());
+        }
+        Err(why) => eprintln!(
+            "udb-restore ts={} ev=history_failed why={why}",
+            wall_ms()
+        ),
+    }
+}
+
 #[tauri::command]
 fn pairing_offer(state: tauri::State<'_, AppState>, ttl_secs: u64) -> Result<QrOffer, String> {
     let ep = state.require()?;
@@ -1403,6 +1658,17 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
+        // Reconciliation is a startup job, and hashing a resumable source is not something
+        // the window should wait on. Nothing here touches the UI thread; the outcome arrives
+        // as an event, and the screen shows what the pass actually decided.
+        .setup(|app| {
+            let handle = app.handle().clone();
+            std::thread::Builder::new()
+                .name("udb-recovery".into())
+                .spawn(move || recover_at_startup(&handle))
+                .map_err(|e| format!("the startup recovery thread could not start: {e}"))?;
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             device_identity,
             list_devices,
@@ -1420,6 +1686,7 @@ pub fn run() {
             control_transfer,
             transfer_status,
             resume_paused_send,
+            transfer_history,
             forget_device,
             revoke_device,
             device_states,

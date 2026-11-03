@@ -4,12 +4,16 @@
 pub mod discovery;
 pub mod endpoint;
 pub mod error;
+pub mod journal;
 pub mod pair;
 pub mod recovery;
+pub mod restore;
 pub mod runtime;
 pub mod session;
 pub mod tls;
 pub mod transfer;
+
+pub use journal::{Accepted, Journal};
 
 pub use discovery::{
     Discovery, DiscoveryEvent, DiscoveryRoster, ServiceRecord, SERVICE_TYPE, STALE_AFTER_SECS,
@@ -40,8 +44,9 @@ pub use tls::{
 };
 pub use transfer::{
     receive_announced_file, receive_announced_file_with, receive_file, sanitize_transfer_name,
-    send_file, send_transfer, sha256_hex, CREDIT_GRANT_CHUNKS, CHECKPOINT_BYTES,
-    CheckpointCommit, CheckpointProposal, DEFAULT_CHUNK_SIZE, DEFAULT_ACCEPT_TIMEOUT,
+    send_file, send_transfer, sha256_hex, staged_path, unique_path, CREDIT_GRANT_CHUNKS, CHECKPOINT_BYTES,
+    CheckpointCommit, CheckpointProposal, CompletionProof, DEFAULT_CHUNK_SIZE,
+    DEFAULT_ACCEPT_TIMEOUT,
     DEFAULT_IDLE_TIMEOUT, DEFAULT_PAUSE_HOLD, DEFAULT_PAUSE_WAIT, DEFAULT_RESULT_TIMEOUT,
     DurableCheckpoints, DurabilityEvent, DurabilityObserver, MAX_RECEIVE_BYTES, ParkedReceive,
     ReceiveOptions, TRANSFER_WINDOW_CHUNKS, Received, TransferControl, TransferIntent, TransferIo,

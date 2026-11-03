@@ -269,3 +269,65 @@ Tests first and red, in this order: schema/migration, checkpoint/offset semantic
 - Some DocumentsProviders will not grant persistence; those transfers become `recovery_required` by design.
 - The emulator's current instability (load, ANRs under automation) may block parts of §14's live matrix; unrun cases are reported as unrun.
 
+
+## 20. As built in increment #65, and what was actually measured
+
+Startup recovery and retention are now running code on both platforms, not only decisions on
+paper. What follows is what each claim was measured against.
+
+**Managers.** `crates/udb-net/src/restore.rs` (reconcile + sweep) and `crates/udb-net/src/journal.rs`
+(the rows behind it) are mirrored by `Recovery.kt` and `TransferJournal.kt`. A startup pass runs
+once, on a background thread - `recover_at_startup` in `apps/desktop/src-tauri/src/lib.rs`,
+`recoverAtStartup` on the Android `io` pool - and never during a transfer, because reconciliation
+cuts a staged file back to an offset and a live receiver is still writing it. It sends no byte,
+grants no credit and publishes nothing it did not verify.
+
+**Receiving half.** `DurableCheckpoints` gained a `publishing` hook: between "the whole file
+verified" and "the file now has the user's name on it" the application writes `completing`. If
+that write fails, publication stops, the partial is taken back, and the sender is told. Two tests
+per stack hold that seam to its word (`a_verified_file_is_recorded_completing_before_it_is_named`,
+`a_transfer_that_cannot_record_completing_publishes_nothing`, and their Kotlin twins).
+
+**One state more than planned: `receiving`.** The design listed the states a *clean* stop produces.
+An abrupt kill produces another: the row still says the transfer is running. `pending_recovery`,
+`claim_for_recovery` and `protected_entries` now include `receiving`, on both stacks, pinned by
+`MigrationParityTest`. Without it a killed process leaves a partial that is never reconciled, never
+offered, and never cleaned - the exact hole this milestone exists to close.
+
+**Android SAF.** The document picker asks for `FLAG_GRANT_PERSISTABLE_URI_PERMISSION` and takes the
+grant in the result callback while the temporary one is still alive. A revoked or never-persisted
+grant is answered by a reason, not a guess: `Documents.validate` refuses before reading anything.
+`ResolverDocuments` is the thin `ContentResolver` shell; the decisions are in `Documents`, where a
+JVM test can reach them.
+
+**Instrumented execution, and what it found.** The instrumented suite ran for the first time on
+`Pixel_7(AVD) - 17` on 2026-11-03. Its first run failed all six tests with
+`SQLiteException: Queries can be performed using SQLiteDatabase query or rawQuery methods only`,
+thrown from `PRAGMA busy_timeout=5000` going through `execSQL` in `TrustStore.applyDurability` -
+a defect introduced in #64 and invisible to every JVM test, because desktop SQLite tolerates a
+row-returning statement there and Android's wrapper does not. The effect was total: the trust store
+could not be opened, so the application could not start. The pragmas now go through a query and
+report what SQLite granted (`journal_mode=wal synchronous=full busy_timeout=5000`). The suite is
+12 tests, all passing, covering the claim's single-flight, the compare-and-set and its completion
+stamp, the sweep's ordering and protection set, `forgetPartial`, `deleteTransfer` with its
+checkpoints in the same transaction, and `Recovery.run` end to end against a real database and real
+files.
+
+**§19 risk, answered:** Android framework SQLite does honour WAL for this database on this emulator,
+measured by reading the pragma back on a real handle. Not yet known for a physical device.
+
+**Mutation battery, as run.** 30 mutants of the guards this increment added: 26 killed, 2 survived
+and are recorded, 2 rejected by the type checker before they could be tested. Both survivors are the
+same shape - the claim inside publication, `create_new` on Rust and the `exists()` check on Android,
+mutated into "take the name anyway". A single-threaded test cannot produce the race they guard, and
+the destination's own digest is checked before publication is ever reached, so no assertion changes.
+They stay because a second entry point, or a file manager writing into the same folder, is exactly
+what they are for.
+
+**Limits of what is claimed here.** The history screens, the Windows `setup` hook and the Android
+`start()` path are wired and compile-clean, but no restart of both real applications has been
+observed together - that is #66 and it needs the second device. No throughput number in this
+increment comes from a physical device. The instrumented run is an emulator, which is reported as
+such. A `sent` row's announced digest is recorded only once this side has finished hashing, so a send
+killed during hashing is refused with "the announced digest was never recorded", and resuming it
+means sending again - conservative by design.

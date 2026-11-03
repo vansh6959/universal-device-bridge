@@ -70,6 +70,9 @@ class DurableCheckpointTest {
         /** Fail the nth commit (1-based); 0 never fails. */
         var refuseOn = 0
 
+        /** The application's record that publication has begun, when the test wants one. */
+        var publishing: ((CompletionProof) -> Unit)? = null
+
         /** Die in the witness at this point on its nth sighting (1-based). */
         var crashAt: Pair<Point, Int>? = null
 
@@ -106,6 +109,7 @@ class DurableCheckpointTest {
             commit = { commit(it) },
             intervalBytes = intervalBytes,
             observe = { observe(it) },
+            publishing = publishing,
             // A JVM process has no fsync to reach, so the operation is injected. That the
             // promise follows it is what `order` shows, and what the length above proves.
             syncToStorage = { order.add("sync:${it.name}") },
@@ -566,5 +570,78 @@ class DurableCheckpointTest {
             "and the refused offset was never marked committed",
             ledger.events.any { it is DurabilityEvent.Committed && it.offset == 32L },
         )
+    }
+
+    // ---------------------------------------------------------------- publication
+
+    @Test
+    fun aVerifiedFileIsRecordedCompletingBeforeItIsNamed() {
+        // Publication is the commit point, so the row has to say `completing` while the
+        // bytes are still staged. A death in that window is then recovered as "finish
+        // publishing this" rather than as "resume from a number nobody can prove".
+        val dir = tempDir("publishing")
+        val payload = ByteArray(64) { (it % 251).toByte() }
+        val staged = File(dir, "clip.bin.part")
+        val final = File(dir, "clip.bin")
+        val ledger = Ledger(staged)
+        val seen = CopyOnWriteArrayList<String>()
+        ledger.publishing = { proof ->
+            assertTrue(
+                "the hook must run while the bytes are still staged",
+                staged.exists() && !final.exists(),
+            )
+            seen.add("publishing:${proof.size}:${proof.fileSha256.take(8)}")
+            assertEquals("the epoch in force is vouched for too", 1L, proof.generation)
+        }
+        var handed = 0
+        val pieces = pieces(713, payload, 8)
+        val outcome = TransferReceiver(dir).receiveChunks(
+            offer = offer(713, payload.size.toLong(), shaHex(payload)),
+            poll = { _ -> pieces.getOrNull(handed++) },
+            out = { },
+            idleTimeoutMillis = 500L,
+            durability = ledger.seam(Long.MAX_VALUE),
+        )
+        assertTrue("a file that verifies is still delivered: $outcome", outcome is TransferOutcome.Verified)
+        assertEquals(
+            "exactly one publishing record, with the size and digest it is vouching for",
+            listOf("publishing:64:${shaHex(payload).take(8)}"),
+            seen.toList(),
+        )
+        assertTrue("and the delivery happened", payload.contentEquals(final.readBytes()))
+        assertFalse("the staged name is gone, as it was before M5", staged.exists())
+    }
+
+    @Test
+    fun aTransferThatCannotRecordCompletingPublishesNothing() {
+        val dir = tempDir("publish-refused")
+        val payload = ByteArray(64) { (it % 197).toByte() }
+        val staged = File(dir, "clip.bin.part")
+        val final = File(dir, "clip.bin")
+        val ledger = Ledger(staged)
+        ledger.publishing = { throw IllegalStateException("injected: the application cannot record completing") }
+        var handed = 0
+        val out = CopyOnWriteArrayList<Protocol.Envelope>()
+        val pieces = pieces(714, payload, 8)
+        val outcome = TransferReceiver(dir).receiveChunks(
+            offer = offer(714, payload.size.toLong(), shaHex(payload)),
+            poll = { _ -> pieces.getOrNull(handed++) },
+            out = { out.add(it) },
+            idleTimeoutMillis = 500L,
+            durability = ledger.seam(Long.MAX_VALUE),
+        )
+        assertTrue("no record, no publication: $outcome", outcome is TransferOutcome.Failed)
+        val why = (outcome as TransferOutcome.Failed).reason
+        assertTrue("the refusal is the reason: $why", why.contains("completing"))
+        assertFalse("a file no row will ever claim is not delivered in secret", final.exists())
+        assertFalse("and its bytes are not left behind to be trusted later", staged.exists())
+        assertEquals(
+            "the checkpoint that proved the whole file arrived still stands",
+            listOf(64L),
+            ledger.offsets(),
+        )
+        val result = out.last { it.normalizedType() == Protocol.TYPE_TRANSFER_RESULT }
+        val message = ((result.payload as? Protocol.JsonValue.Obj)?.members?.get("message") as? Protocol.JsonValue.Str)?.value ?: ""
+        assertTrue("and the sender is told the same thing: $message", message.contains("could not be recorded"))
     }
 }

@@ -156,6 +156,28 @@ type TransferStatus = {
   message: string;
 };
 
+/**
+ * One row of transfer history, read back from this device's own database.
+ *
+ * `stage` is the stored status - the same word a startup recovery pass wrote - not a
+ * rendering hint, so what the list says and what a resume may do cannot disagree. `proven`
+ * is bytes this side can account for, which is never more than the disk will vouch for.
+ */
+type HistoryRow = {
+  device_id: string;
+  stream_id: number;
+  name: string;
+  direction: string;
+  stage: string;
+  size: number;
+  proven: number;
+  reason: string;
+  updated_at: number;
+};
+
+/** A transfer a restart may honestly be continued. Every other state needs a new transfer. */
+const RESUMABLE_STAGES = ["paused", "interrupted", "completing"];
+
 /** Bytes per second over the most recent `windowMs` of samples. With too few
  * samples to measure a window, the overall rate is the honest answer. */
 function recentRate(samples: Array<{ ms: number; bytes: number }>, windowMs: number) {
@@ -223,6 +245,25 @@ export default function App() {
   const [transferError, setTransferError] = useState<string | null>(null);
   const [incoming, setIncoming] = useState<IncomingOffer | null>(null);
   const [receiveBusy, setReceiveBusy] = useState(false);
+
+  const [history, setHistory] = useState<HistoryRow[]>([]);
+  const [historyBusy, setHistoryBusy] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+
+  /** Read this device's own transfer history back. These are the stored numbers, so a row
+   * that says `interrupted` at 4 MiB is what recovery proved on disk - not what a progress
+   * bar once showed, and never a byte count the peer supplied. */
+  const loadHistory = useCallback(async () => {
+    setHistoryBusy(true);
+    try {
+      setHistory(await invoke<HistoryRow[]>("transfer_history", { limit: 50, offset: 0 }));
+      setHistoryError(null);
+    } catch (e) {
+      setHistoryError(String(e));
+    } finally {
+      setHistoryBusy(false);
+    }
+  }, []);
 
   const unlistenRef = useRef<UnlistenFn | null>(null);
 
@@ -413,6 +454,11 @@ export default function App() {
       }
       paceRef.current.push({ ms: t.elapsed_ms, bytes, total: t.total_bytes });
       setTransfer(t);
+      // A state the database has now been told about is a state the history has to show.
+      // Progress ticks do not re-read the table: nothing in it changes per chunk.
+      if (["done", "failed", "cancelled", "paused", "interrupted"].includes(t.stage)) {
+        void loadHistory();
+      }
     }).then((fn) => {
       if (cancelled) fn();
       else unlisten = fn;
@@ -421,7 +467,24 @@ export default function App() {
       cancelled = true;
       unlisten?.();
     };
-  }, []);
+  }, [loadHistory]);
+
+  // The startup recovery pass reports once it has decided every row a restart left behind.
+  useEffect(() => {
+    void loadHistory();
+    let unlisten: UnlistenFn | null = null;
+    let cancelled = false;
+    listen<HistoryRow[]>("udb-history", () => {
+      if (!cancelled) void loadHistory();
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [loadHistory]);
 
   /** Choose a real file with the native picker, then send it over the session. */
   async function sendToDevice(deviceId: string) {
@@ -755,6 +818,58 @@ export default function App() {
             this device {transfer.sha256 || "—"} · device {transfer.peer_sha256 || "—"}
           </div>
         )}
+      </section>
+
+      <section className="card">
+        <span className="label">Transfer history</span>
+        <p className="muted">
+          What this device's own database holds, including what startup recovery decided
+          after a restart. A transfer is shown as resumable only where the bytes on disk
+          still reproduce what this side promised.
+        </p>
+        <div className="row">
+          <button onClick={loadHistory} disabled={historyBusy}>
+            {historyBusy ? "Reading…" : "Refresh"}
+          </button>
+          {historyError && <span className="status err">{historyError}</span>}
+        </div>
+        <div className="scroll">
+          {history.length === 0 ? (
+            <p className="muted">
+              {historyError
+                ? "History could not be read."
+                : "No transfer has been recorded on this device yet."}
+            </p>
+          ) : (
+            history.map((h) => (
+              <div className="row device-row" key={`${h.device_id}-${h.stream_id}`}>
+                <div>
+                  <span className="value">{h.name}</span>
+                  <div className="sub mono">
+                    {h.direction === "sent" ? "to " : "from "}
+                    {devices.find((d) => d.device_id === h.device_id)?.name ?? h.device_id} ·{" "}
+                    {h.proven.toLocaleString()} of {h.size.toLocaleString()} bytes proved here
+                    {RESUMABLE_STAGES.includes(h.stage)
+                      ? " · a resume can continue from those bytes"
+                      : ""}
+                  </div>
+                  {h.reason && <div className="sub">{h.reason}</div>}
+                </div>
+                <span
+                  className={`status ${
+                    h.stage === "completed"
+                      ? "ok"
+                      : h.stage === "recovery_required" || h.stage === "failed"
+                        ? "err"
+                        : ""
+                  }`}
+                >
+                  {h.stage}
+                </span>
+              </div>
+            ))
+          )}
+        </div>
       </section>
 
       <section className="card">

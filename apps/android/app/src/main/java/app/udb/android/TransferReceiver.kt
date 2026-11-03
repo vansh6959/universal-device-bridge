@@ -80,6 +80,13 @@ sealed class DurabilityEvent {
 data class CheckpointProposal(val offset: Long, val prefixSha256: String, val generation: Long)
 
 /**
+ * What this side vouches for the moment it is about to publish: the whole declared file is
+ * on the staged path and its digest is the one the transfer agreed. Mirrors Rust's
+ * `CompletionProof`.
+ */
+data class CompletionProof(val size: Long, val fileSha256: String, val generation: Long)
+
+/**
  * The receiving half's durability seam - the same shape Rust's `DurableCheckpoints` gives
  * the engine there.
  *
@@ -95,6 +102,13 @@ class DurableCheckpoints(
     /** Bytes to accept between promises; a smaller one means more promises, never fewer. */
     val intervalBytes: Long = CHECKPOINT_BYTES,
     val observe: ((DurabilityEvent) -> Unit)? = null,
+    /**
+     * Called between "verified" and "renamed", so a restart can tell a finished transfer
+     * from an interrupted one. Throwing here stops publication: a delivered file no row will
+     * ever acknowledge is worse for the user than a retry they can see, which is the same
+     * rule that stops the loop when a checkpoint is refused, applied at the last step.
+     */
+    val publishing: ((CompletionProof) -> Unit)? = null,
     /**
      * What "on storage" means here. `FileChannel.force` is the call both the device and a
      * JVM test have, and it is a parameter because the *ordering* it makes true - storage
@@ -851,6 +865,23 @@ class TransferReceiver(private val directory: File) {
             return TransferOutcome.Failed(
                 "digest mismatch: expected ${offer.fileSha256}, computed $actual", final.name, actual,
             )
+        }
+        // Between "verified" and "named" there is one moment a restart has to be able to tell
+        // apart from a half-file, and the application's `completing` row is what says so. If
+        // that record cannot be written, nothing is published.
+        val refusal = durability?.publishing?.let { hook ->
+            try {
+                hook(CompletionProof(written, actual, epoch))
+                null
+            } catch (e: Exception) {
+                e.message ?: e.toString()
+            }
+        }
+        if (refusal != null) {
+            staged.delete()
+            val why = "the completed transfer could not be recorded: $refusal"
+            out(resultEnvelope(offer, false, actual, written, why))
+            return TransferOutcome.Failed(why, final.name, actual)
         }
         if (!staged.renameTo(final)) {
             staged.delete()

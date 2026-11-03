@@ -361,6 +361,18 @@ pub type CheckpointCommit = Arc<dyn Fn(&CheckpointProposal) -> Result<()> + Send
 /// change nothing.
 pub type DurabilityObserver = Arc<dyn Fn(&DurabilityEvent) + Send + Sync>;
 
+/// What this side vouches for at the moment it is about to publish: the whole declared
+/// file is on the staged path and its digest is the one the transfer agreed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionProof {
+    pub size: u64,
+    pub file_sha256: String,
+    pub generation: u64,
+}
+
+/// The application's record that publication has begun, before the name changes.
+pub type MarkCompleting = Arc<dyn Fn(&CompletionProof) -> Result<()> + Send + Sync>;
+
 /// The receiving loop's durability seam.
 ///
 /// The engine owns no database: it knows what it wrote and what it synced, and only the
@@ -376,6 +388,9 @@ pub struct DurableCheckpoints {
     /// value; a smaller one only means more promises, never fewer.
     pub interval: u64,
     pub observe: Option<DurabilityObserver>,
+    /// Called between "verified" and "renamed", so a restart can tell a finished transfer
+    /// from an interrupted one. An error here stops publication: see the call site.
+    pub publishing: Option<MarkCompleting>,
 }
 
 impl std::fmt::Debug for DurableCheckpoints {
@@ -2264,6 +2279,35 @@ Some(why), 0, Some(p.generation))?)
         return Err(NetError::Integrity);
     }
 
+    // Between "verified" and "named" there is one moment a restart has to be able to tell
+    // apart from a half-file, and the application's `completing` row is what says so. If
+    // that record cannot be written, nothing is published: a delivered file no row will
+    // ever acknowledge is worse for the user than a retry they can see, and it is the same
+    // rule that stops the loop when a checkpoint is refused, applied at the last step.
+    if let Some(publishing) = checkpoints.and_then(|c| c.publishing.as_ref()) {
+        if let Err(why) = publishing(&CompletionProof {
+            size: received,
+            file_sha256: actual.clone(),
+            generation: epoch.unwrap_or(0),
+        }) {
+            let _ = std::fs::remove_file(&part_path);
+            let _ = fail(
+                io,
+                stream_id,
+                &begin.file_sha256,
+                &actual,
+                received,
+                "the completed transfer could not be recorded",
+            )
+            .await;
+            if let Some(c) = &control {
+                c.set(TransferStage::Failed, received, Some(&why.to_string()));
+                c.set_staged(None, None);
+            }
+            return Err(why);
+        }
+    }
+
     // The commit point. From the moment the staged file is named the destination the
     // user chose, this transfer is completed and no cancellation may delete it.
     tokio::fs::rename(&part_path, &final_path)
@@ -2996,7 +3040,10 @@ fn message_type_name(t: MessageType) -> String {
     }
 }
 
-fn staged_path(final_path: &Path) -> PathBuf {
+/// Where a receiver stages one file's bytes: beside the destination, named after it. Public
+/// because the application records this path in its journal at the moment it accepts, and
+/// must name the same file the engine will open rather than guess at the rule.
+pub fn staged_path(final_path: &Path) -> PathBuf {
     let name = final_path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -3007,7 +3054,9 @@ fn staged_path(final_path: &Path) -> PathBuf {
         .join(format!("{name}.part"))
 }
 
-fn unique_path(path: &Path) -> PathBuf {
+/// A destination that is taken becomes `(1)`, `(2)`, ... beside it. Never silently
+/// overwritten, so the name the application records is the name the bytes will arrive under.
+pub fn unique_path(path: &Path) -> PathBuf {
     if !path.exists() {
         return path.to_path_buf();
     }

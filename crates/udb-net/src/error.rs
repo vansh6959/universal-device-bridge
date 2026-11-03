@@ -12,6 +12,11 @@ pub enum NetError {
     Pair(#[from] udb_pair::PairError),
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
+    /// Recovery reads and writes the transfer database, so a store failure is a networking
+    /// failure for the application that asked for a restart sweep - it is reported, not
+    /// swallowed, and it never arrives as a bare string.
+    #[error("store: {0}")]
+    Store(#[from] udb_core::error::CoreError),
     #[error("certificate generation failed")]
     Cert,
     #[error("peer certificate pin mismatch")]
