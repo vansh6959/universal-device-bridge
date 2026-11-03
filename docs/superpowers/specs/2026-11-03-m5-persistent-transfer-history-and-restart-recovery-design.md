@@ -316,13 +316,15 @@ files.
 **§19 risk, answered:** Android framework SQLite does honour WAL for this database on this emulator,
 measured by reading the pragma back on a real handle. Not yet known for a physical device.
 
-**Mutation battery, as run.** 30 mutants of the guards this increment added: 26 killed, 2 survived
-and are recorded, 2 rejected by the type checker before they could be tested. Both survivors are the
-same shape - the claim inside publication, `create_new` on Rust and the `exists()` check on Android,
-mutated into "take the name anyway". A single-threaded test cannot produce the race they guard, and
-the destination's own digest is checked before publication is ever reached, so no assertion changes.
-They stay because a second entry point, or a file manager writing into the same folder, is exactly
-what they are for.
+**Mutation battery, as run.** 29 mutants of the guards this increment added: 27 killed, 2 survived
+and recorded, none rejected or unapplied. Two of the 27 were survivors on the first pass - the
+source-length check, and the rule that a completion is stamped exactly once - and were killed only
+after the assertions were strengthened to make each guard observable rather than merely present,
+which is the answer the exercise is for. Both remaining survivors are the same shape: the claim
+inside publication, `create_new` on Rust and the `exists()` check on Android, mutated into "take the
+name anyway". A single-threaded test cannot produce the race they guard, and the destination's own
+digest is checked before publication is ever reached, so no assertion changes. They stay because a
+second entry point, or a file manager writing into the same folder, is exactly what they are for.
 
 **Limits of what is claimed here.** The history screens, the Windows `setup` hook and the Android
 `start()` path are wired and compile-clean, but no restart of both real applications has been
