@@ -50,6 +50,62 @@ const val PAUSE_WAIT_MS: Long = 30_000L
 const val PAUSE_HOLD_MS: Long = 3_600_000L
 
 /**
+ * Bytes accepted between two durable promises. Mirrors Rust's `CHECKPOINT_BYTES`.
+ *
+ * 4 MiB is 64 chunks of the default size, so one sync and one transaction are amortised
+ * across 64 chunks rather than paid for every one of them, while a hard crash costs at
+ * most the interval. It is deliberately far larger than the window: flow control must
+ * never wait for it, and that is what keeps a 1 MiB window from deadlocking against a
+ * 4 MiB promise.
+ */
+const val CHECKPOINT_BYTES: Long = 4L shl 20
+
+/**
+ * The three statements a checkpoint is made of, in the only order that gives the word
+ * "durable" a meaning. Mirrors Rust's `DurabilityEvent`.
+ */
+sealed class DurabilityEvent {
+    /** About to flush this side's buffer and hand the bytes to storage. */
+    data class BeforeSync(val offset: Long) : DurabilityEvent()
+
+    /** [offset] bytes reached storage. Nothing has promised them yet. */
+    data class Synced(val offset: Long) : DurabilityEvent()
+
+    /** The transaction committed, so [offset] is now a number recovery may use. */
+    data class Committed(val offset: Long, val prefixSha256: String, val generation: Long) :
+        DurabilityEvent()
+}
+
+/** What this side asks the application to write down for one checkpoint. */
+data class CheckpointProposal(val offset: Long, val prefixSha256: String, val generation: Long)
+
+/**
+ * The receiving half's durability seam - the same shape Rust's `DurableCheckpoints` gives
+ * the engine there.
+ *
+ * The receiver owns no database: it knows what it wrote and what it synced, and only the
+ * application knows how to make that outlive it. [commit] is one transaction, and an error
+ * from it means no promise exists, so the transfer stops rather than keep accepting bytes
+ * this device cannot account for afterwards. [observe] is told what happened and changes
+ * nothing - the crash-injection tests die inside it, and a production caller can log the
+ * same three points.
+ */
+class DurableCheckpoints(
+    val commit: (CheckpointProposal) -> Unit,
+    /** Bytes to accept between promises; a smaller one means more promises, never fewer. */
+    val intervalBytes: Long = CHECKPOINT_BYTES,
+    val observe: ((DurabilityEvent) -> Unit)? = null,
+    /**
+     * What "on storage" means here. `FileChannel.force` is the call both the device and a
+     * JVM test have, and it is a parameter because the *ordering* it makes true - storage
+     * first, promise after - is what the tests assert, not its effect on a power cut.
+     */
+    val syncToStorage: (File) -> Unit = { file ->
+        java.io.FileOutputStream(file, true).use { it.channel.force(true) }
+    },
+)
+
+/**
  * Read the first [len] bytes of a file and return them with the file's real length and
  * their digest. One buffer at a time, so proving a staged file costs a read and never
  * a copy. Null when the file is shorter than the length claimed - which is exactly the
@@ -376,6 +432,9 @@ class TransferReceiver(private val directory: File) {
         awaitControl: (Long) -> ControlEvent? = { null },
         sessionGone: () -> Boolean = { false },
         onStage: (String, Long) -> Unit = { _, _ -> },
+        /** Set when this device means to still know where the transfer stands after it
+         * has been restarted. Without it the loop is the one M4 shipped, promise-free. */
+        durability: DurableCheckpoints? = null,
     ): TransferOutcome {
         val name = sanitizeTransferName(offer.name)
         check(offer, parked)?.let { return TransferOutcome.Failed(it, name, "") }
@@ -419,6 +478,60 @@ class TransferReceiver(private val directory: File) {
         onStage(if (written > 0) "resuming" else "receiving", written)
 
         var sink = openStaged(staged, written > 0)
+        var sinkOpen = true
+
+        // The offset a checkpoint row already covers. A resume starts from the number its
+        // parked record was built from, and both halves of M4 guarantee that number was
+        // promised before it was ever answered: a pause syncs and commits before it replies,
+        // and a restart's resume offset comes out of the walk over committed rows. So
+        // nothing is claimed durable here that a digest has not already vouched for.
+        var durable = written
+        // The last promise kept, so an interruption can hand on exactly what it promised.
+        var promised: Pair<Long, String>? = null
+
+        /**
+         * Make [offset] durable: drain this side's buffer, hand the bytes to storage, and
+         * only then ask for the promise.
+         *
+         * Nothing in the data path waits on this and nothing in the credit path reads it -
+         * the grant is paid before this is ever called, which is the whole reason a 4 MiB
+         * interval and a 1 MiB window can coexist. An offset already promised is not
+         * promised twice, so the final chunk, a pause and a session death can each force one
+         * without arguing about which of them arrived first.
+         *
+         * @return the reason the promise could not be made, or null when it stands.
+         */
+        fun promiseDurable(offset: Long): String? {
+            val seam = durability ?: return null
+            if (offset <= durable) return null
+            seam.observe?.invoke(DurabilityEvent.BeforeSync(offset))
+            try {
+                // The buffer is this side's own: bytes still in it have not reached the file,
+                // so a promise taken before the drain would describe a length the storage has
+                // not taken. Flush first, then hand what is there down.
+                if (sinkOpen) sink.flush()
+                seam.syncToStorage(staged)
+            } catch (e: Exception) {
+                return "the staged file could not be made durable: ${e.message}"
+            }
+            seam.observe?.invoke(DurabilityEvent.Synced(offset))
+            // The digest of exactly these bytes, from the running hash cloned at this offset
+            // - the proof a later run re-hashes against, instead of a length to trust.
+            val prefix = try {
+                Protocol.hex((digest.clone() as MessageDigest).digest())
+            } catch (e: Exception) {
+                return "the prefix digest could not be computed: ${e.message}"
+            }
+            try {
+                seam.commit(CheckpointProposal(offset, prefix, epoch))
+            } catch (e: Exception) {
+                return "the checkpoint database refused: "
+            }
+            seam.observe?.invoke(DurabilityEvent.Committed(offset, prefix, epoch))
+            durable = offset
+            promised = offset to prefix
+            return null
+        }
 
         /**
          * Answer a resume: close, read the staged file back from disk, hash the bytes
@@ -473,6 +586,7 @@ class TransferReceiver(private val directory: File) {
                         holding = false
                         boundary = null
                         sink = openStaged(staged, true)
+                        sinkOpen = true
                     }
                 }
 
@@ -488,9 +602,20 @@ class TransferReceiver(private val directory: File) {
                     if (written == b) {
                         runCatching { sink.flush() }
                         runCatching { sink.close() }
+                        sinkOpen = false
                         val prefix = rehashPrefix(staged, written)
                         if (prefix == null || prefix.second != written) {
                             failure = "the staged file is not what this side just confirmed"
+                            break
+                        }
+                        // The offset named in `pause_ok` is what a resume continues from and,
+                        // after a restart, what a recovery manager reads. Both only mean
+                        // something if a checkpoint row already covers them, so the promise is
+                        // made before the answer: a pause the user can see is a pause the disk
+                        // can prove.
+                        val refusal = promiseDurable(written)
+                        if (refusal != null) {
+                            failure = refusal
                             break
                         }
                         paused = ParkedStaged(
@@ -539,6 +664,7 @@ class TransferReceiver(private val directory: File) {
                             holding = false
                             boundary = null
                             sink = openStaged(staged, true)
+                        sinkOpen = true
                         }
                         is ControlEvent.SessionLost -> {
                             // The session died with a confirmed pause behind it. These
@@ -645,6 +771,12 @@ class TransferReceiver(private val directory: File) {
                 if (chunk.final) {
                     if (written != offer.size) {
                         failure = "declared ${offer.size} bytes, received $written"
+                    } else {
+                        // The whole file is worth promising, whatever the interval said: a
+                        // restart that finds a staged file the length of the transfer and a
+                        // checkpoint covering it can re-verify and publish instead of
+                        // starting the transfer again.
+                        failure = promiseDurable(written)
                     }
                     done = true
                     break
@@ -656,19 +788,49 @@ class TransferReceiver(private val directory: File) {
                     sinceGrant = 0L
                 }
                 onStage("receiving", written)
+                // Durability runs beside flow control, never in front of it. The grant and
+                // the byte count have both already been reported, so a sync and a
+                // transaction - however long the storage takes - cannot be what stops the
+                // sender from having room or the screen from showing progress.
+                val seam = durability
+                if (seam != null && written - durable >= seam.intervalBytes.coerceAtLeast(1L)) {
+                    failure = promiseDurable(written)
+                    if (failure != null) break
+                }
             }
         } catch (e: IOException) {
             failure = "could not write the file: ${e.message}"
         } finally {
             runCatching { sink.flush() }
             runCatching { sink.close() }
+            sinkOpen = false
         }
 
         val record = paused
         if (interrupted && record != null && record.prefixSha256.isNotEmpty()) {
-            // The session died with provable bytes behind a confirmed pause. They stay,
-            // because this device can account for them; nothing else does.
-            return TransferOutcome.Interrupted(record, final.name, written)
+            // The session died with a confirmed pause behind it, so these bytes are kept -
+            // and they are promised before anything is reported, because a restart can only
+            // account for an offset a checkpoint covers. Best effort: a database that cannot
+            // make one must not turn a reported interruption into a second failure, and
+            // reconciliation will find the older promise and resume from that instead.
+            val refusal = promiseDurable(written)
+            if (refusal != null) {
+                SessionLog.line(
+                    "udb-transfer ts=${System.currentTimeMillis()} stream=${offer.streamId} " +
+                        "ev=checkpoint_failed offset=$written why=$refusal",
+                )
+            }
+            // The record handed back describes exactly the bytes kept. The number the pause
+            // was confirmed on is stale once the transfer resumed, and a resume that appended
+            // past it would duplicate bytes the sender is about to send again.
+            val proof = promised?.takeIf { it.first == written }?.second
+                ?: runCatching { Protocol.hex((digest.clone() as MessageDigest).digest()) }.getOrNull()
+            val parked = if (proof != null && staged.length() == written) {
+                record.copy(written = written, prefixSha256 = proof, generation = epoch)
+            } else {
+                record
+            }
+            return TransferOutcome.Interrupted(parked, final.name, parked.written)
         }
         if (failure != null) {
             // Nothing that looks complete may survive a failure.

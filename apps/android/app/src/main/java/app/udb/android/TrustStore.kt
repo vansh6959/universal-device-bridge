@@ -68,6 +68,54 @@ data class PairingAudit(
 )
 
 /**
+ * One transfer: what it was, where its bytes are, and what this device has *promised*
+ * about them. Field for field the row Rust's `udb_core::store::TransferRecord` reads and
+ * writes, so either app can open a database the other produced.
+ *
+ * `durableOffset` is the only offset here that recovery may use, and `prefixSha256` is its
+ * proof: they arrive as a pair or not at all. `received` may legitimately run ahead of it
+ * after a crash - that is the uncommitted tail, and it is discarded rather than resumed.
+ */
+data class TransferRecord(
+    val streamId: Long,
+    val peerId: String,
+    val name: String,
+    val size: Long,
+    val received: Long = 0,
+    val fileSha256: String,
+    /** `sent` or `received`, from this device's point of view. */
+    val direction: String,
+    /** One of the `STATUS_*` names in [TrustSql]. */
+    val status: String,
+    val generation: Long = 0,
+    val chunkSize: Long = 0,
+    val partPath: String = "",
+    val destPath: String = "",
+    val durableOffset: Long = 0,
+    val prefixSha256: String = "",
+    /** A file path on Windows, a document URI on Android. A reference, never a secret. */
+    val sourceRef: String = "",
+    /** Size and modification time, or the document's own version: enough to re-identify it. */
+    val sourceIdentity: String = "",
+    val protocolVersion: Long = 1,
+    val reason: String = "",
+    val createdAt: Long = 0,
+    val completedAt: Long = 0,
+    val cancelledAt: Long = 0,
+)
+
+/**
+ * One committed checkpoint: `offset` bytes were synced to the staged file and promised
+ * together with the digest of exactly those bytes, in `generation`.
+ */
+data class Checkpoint(
+    val offset: Long,
+    val prefixSha256: String,
+    val generation: Long,
+    val createdAt: Long,
+)
+
+/**
  * All UDB trust-store SQL in one place.
  *
  * The schema is the Rust migration sequence verbatim - `crates/udb-core/src/store.rs`
@@ -134,6 +182,43 @@ object TrustSql {
             """.trimIndent(),
             "CREATE UNIQUE INDEX IF NOT EXISTS devices_public_key ON devices(public_key)",
         ),
+        // 3: what recovery needs to know, and the checkpoints it re-verifies against.
+        //
+        // Every number here is a claim, not an authority: `durable_offset` is only ever
+        // advanced after the file was synced and the prefix digest was computed over exactly
+        // those bytes, and recovery re-derives both from disk before it trusts either.
+        // Statement for statement this is Rust's migration 3 - `MigrationParityTest` fails
+        // if the two ever drift.
+        listOf(
+            "ALTER TABLE transfers ADD COLUMN generation INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE transfers ADD COLUMN chunk_size INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE transfers ADD COLUMN part_path TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE transfers ADD COLUMN dest_path TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE transfers ADD COLUMN durable_offset INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE transfers ADD COLUMN prefix_sha256 TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE transfers ADD COLUMN source_ref TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE transfers ADD COLUMN source_identity TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE transfers ADD COLUMN protocol_version INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE transfers ADD COLUMN reason TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE transfers ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE transfers ADD COLUMN completed_at INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE transfers ADD COLUMN cancelled_at INTEGER NOT NULL DEFAULT 0",
+            """
+            CREATE TABLE IF NOT EXISTS transfer_checkpoints (
+                stream_id INTEGER NOT NULL,
+                peer_id TEXT NOT NULL,
+                offset INTEGER NOT NULL,
+                prefix_sha256 TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (stream_id, peer_id, offset)
+            )
+            """.trimIndent(),
+            """
+            CREATE INDEX IF NOT EXISTS checkpoints_by_offset
+                ON transfer_checkpoints(stream_id, peer_id, offset DESC)
+            """.trimIndent(),
+        ),
     )
 
     const val DEVICE_COLUMNS =
@@ -172,6 +257,101 @@ object TrustSql {
         "SELECT sid_hash,peer_device_id,outcome,transcript_sha256,created_at FROM pairing_audit " +
             "ORDER BY id DESC LIMIT ?"
 
+    // ------------------------------------------------------------------ transfers
+    //
+    // The column list, the order of it, and every clause below are
+    // `crates/udb-core/src/store.rs` verbatim. Android binds by position where Rust binds
+    // by number, so `?3` here is `?` with the third argument - and nothing else differs.
+
+    const val TRANSFER_COLUMNS =
+        "stream_id,peer_id,name,size,received,file_sha256,direction,status," +
+            "generation,chunk_size,part_path,dest_path,durable_offset,prefix_sha256,source_ref," +
+            "source_identity,protocol_version,reason,created_at,completed_at,cancelled_at,updated_at"
+
+    /**
+     * Insert or update a transfer row. Idempotent, and conservative in the three ways
+     * recovery depends on: `created_at` is not in the update list at all, the durable
+     * offset and the epoch only ever move forward, and the prefix digest changes only
+     * together with the offset it describes.
+     */
+    const val UPSERT_TRANSFER =
+        "INSERT INTO transfers (stream_id,peer_id,name,size,received,file_sha256,direction,status," +
+            "generation,chunk_size,part_path,dest_path,durable_offset,prefix_sha256," +
+            "source_ref,source_identity,protocol_version,reason,created_at,completed_at," +
+            "cancelled_at,updated_at) " +
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) " +
+            "ON CONFLICT(stream_id,peer_id) DO UPDATE SET " +
+            "name=excluded.name, size=excluded.size, received=excluded.received, " +
+            "file_sha256=excluded.file_sha256, direction=excluded.direction, status=excluded.status, " +
+            "generation=MAX(excluded.generation, transfers.generation), " +
+            "chunk_size=excluded.chunk_size, part_path=excluded.part_path, dest_path=excluded.dest_path, " +
+            "durable_offset=MAX(excluded.durable_offset, transfers.durable_offset), " +
+            "prefix_sha256=CASE WHEN excluded.durable_offset >= transfers.durable_offset " +
+            "THEN excluded.prefix_sha256 ELSE transfers.prefix_sha256 END, " +
+            "source_ref=excluded.source_ref, source_identity=excluded.source_identity, " +
+            "protocol_version=excluded.protocol_version, reason=excluded.reason, " +
+            "completed_at=COALESCE(NULLIF(excluded.completed_at,0), transfers.completed_at), " +
+            "cancelled_at=COALESCE(NULLIF(excluded.cancelled_at,0), transfers.cancelled_at), " +
+            "updated_at=excluded.updated_at"
+
+    const val SELECT_TRANSFER = "SELECT $TRANSFER_COLUMNS FROM transfers WHERE stream_id=? AND peer_id=?"
+    const val SELECT_ALL_TRANSFERS = "SELECT $TRANSFER_COLUMNS FROM transfers ORDER BY stream_id DESC"
+    const val SELECT_TRANSFERS_PAGE =
+        "SELECT $TRANSFER_COLUMNS FROM transfers ORDER BY updated_at DESC, stream_id DESC LIMIT ? OFFSET ?"
+
+    /** Rows a deliberate resume may legitimately be offered for: nothing terminal, and
+     * nothing already under recovery. */
+    const val SELECT_RECOVERABLE =
+        "SELECT $TRANSFER_COLUMNS FROM transfers WHERE status IN ('paused','interrupted') " +
+            "ORDER BY updated_at DESC, stream_id DESC"
+
+    /**
+     * Move one row into `recovering`, and let the caller count the rows it changed.
+     *
+     * The `WHERE` clause is the whole exclusion argument: a row another recovery already
+     * claimed is no longer `paused` or `interrupted`, so a second caller changes nothing. A
+     * `recovering` row older than [RECOVERY_CLAIM_STALE_SECONDS] belongs to a recovery that
+     * died halfway, and is claimable again - otherwise that transfer could never be
+     * recovered without editing the database by hand.
+     */
+    const val CLAIM_FOR_RECOVERY =
+        "UPDATE transfers SET status='recovering', updated_at=? " +
+            "WHERE stream_id=? AND peer_id=? " +
+            "AND (status IN ('paused','interrupted') " +
+            "OR (status='recovering' AND ?-updated_at>=?))"
+
+    const val INSERT_CHECKPOINT =
+        "INSERT OR REPLACE INTO transfer_checkpoints " +
+            "(stream_id,peer_id,offset,prefix_sha256,generation,created_at) VALUES (?,?,?,?,?,?)"
+
+    /** The checkpoint history stays bounded: recovery re-hashes each candidate in the
+     * worst case, and an unbounded history turns a restart into a whole-file scan per row. */
+    const val PRUNE_CHECKPOINTS =
+        "DELETE FROM transfer_checkpoints WHERE stream_id=? AND peer_id=? AND offset NOT IN " +
+            "(SELECT offset FROM transfer_checkpoints WHERE stream_id=? AND peer_id=? " +
+            "ORDER BY offset DESC LIMIT ?)"
+
+    const val SELECT_CHECKPOINTS =
+        "SELECT offset,prefix_sha256,generation,created_at FROM transfer_checkpoints " +
+            "WHERE stream_id=? AND peer_id=? ORDER BY offset DESC"
+
+    /** One status for every row recovery may offer, and one for every ending. */
+    const val STATUS_RECEIVING = "receiving"
+    const val STATUS_PAUSED = "paused"
+    const val STATUS_INTERRUPTED = "interrupted"
+    const val STATUS_RECOVERING = "recovering"
+    const val STATUS_COMPLETED = "completed"
+    const val STATUS_CANCELLED = "cancelled"
+    const val STATUS_FAILED = "failed"
+    const val STATUS_RECOVERY_REQUIRED = "recovery_required"
+
+    /** How many checkpoints a transfer keeps. Mirrors Rust's `CHECKPOINTS_KEPT`. */
+    const val CHECKPOINTS_KEPT = 8L
+
+    /** How long a `recovering` row may sit untouched before it may be claimed again.
+     * Mirrors Rust's `RECOVERY_CLAIM_STALE_SECONDS`. */
+    const val RECOVERY_CLAIM_STALE_SECONDS = 300L
+
     /** Trust flips `paired`, stamps `first_paired_at` once, and clears `revoked_at`. */
     const val SET_TRUST =
         "UPDATE devices SET trust_status=?, paired=?, " +
@@ -180,6 +360,51 @@ object TrustSql {
 
     const val SELECT_SCHEMA_VERSION = "SELECT COALESCE(MAX(version),0) FROM schema_version"
     const val RECORD_SCHEMA_VERSION = "INSERT INTO schema_version(version) VALUES (?)"
+
+    // ------------------------------------------------------------------ durability
+    //
+    // Recovery's promise is that a committed checkpoint outlives an abrupt kill, so the
+    // SQLite settings that decide it are configured here rather than taken on trust from
+    // the platform default. WAL alone is not enough: with `synchronous=NORMAL` a commit can
+    // be lost to a power cut, and the checkpoint row *is* the promise. Commits happen only
+    // at checkpoint boundaries, so FULL costs at most one extra sync per 4 MiB.
+
+    const val SET_JOURNAL_MODE = "PRAGMA journal_mode=WAL"
+    const val SET_SYNCHRONOUS = "PRAGMA synchronous=FULL"
+    const val SET_BUSY_TIMEOUT = "PRAGMA busy_timeout=5000"
+    const val READ_JOURNAL_MODE = "PRAGMA journal_mode"
+    const val READ_SYNCHRONOUS = "PRAGMA synchronous"
+
+    /** `synchronous` is a number; the names are what both stacks report and compare. */
+    fun synchronousName(value: Long): String = when (value) {
+        0L -> "off"
+        1L -> "normal"
+        2L -> "full"
+        3L -> "extra"
+        else -> "unknown"
+    }
+
+    /** The bind order of [UPSERT_TRANSFER], with the one column a re-insert may not move. */
+    fun transferArgs(record: TransferRecord, now: Long): Array<Any?> {
+        val born = if (record.createdAt == 0L) now else record.createdAt
+        return arrayOf(
+            record.streamId, record.peerId, record.name, record.size, record.received,
+            record.fileSha256, record.direction, record.status, record.generation,
+            record.chunkSize, record.partPath, record.destPath, record.durableOffset,
+            record.prefixSha256, record.sourceRef, record.sourceIdentity,
+            record.protocolVersion, record.reason, born, record.completedAt,
+            record.cancelledAt, now,
+        )
+    }
+
+    fun checkpointArgs(streamId: Long, peerId: String, offset: Long, prefixSha256: String, generation: Long, now: Long): Array<Any?> =
+        arrayOf(streamId, peerId, offset, prefixSha256, generation, now)
+
+    fun pruneArgs(streamId: Long, peerId: String): Array<Any?> =
+        arrayOf(streamId, peerId, streamId, peerId, CHECKPOINTS_KEPT)
+
+    fun claimArgs(streamId: Long, peerId: String, now: Long): Array<Any?> =
+        arrayOf(now, streamId, peerId, now, RECOVERY_CLAIM_STALE_SECONDS)
 
     fun setTrustArgs(status: TrustStatus, now: Long): Array<Any?> {
         val wire = status.wire
@@ -231,16 +456,48 @@ object TrustSql {
  * The device trust store: SQLite through `androidx.sqlite`, schema equivalent to
  * Rust's migration 2.
  *
- * All SQL lives in [TrustSql] so the two implementations can be diffed by eye. The
- * statements need a real SQLite handle, so coverage is an instrumentation test
- * (`TrustStoreInstrumentedTest`, run on the emulator) rather than a JVM unit test:
- * `androidx.sqlite` binds the helper to a `Context`, and there is no framework-free
- * way to open a database from `testDebugUnitTest`.
+ * All SQL lives in [TrustSql] so the two implementations can be diffed by eye - and
+ * `MigrationParityTest` reads the Rust file and fails if they ever drift. The statements
+ * need a real SQLite handle, so their execution is covered by
+ * `TrustStoreInstrumentedTest`, which runs on device or emulator: `androidx.sqlite` binds
+ * the helper to a `Context`, and there is no framework-free way to open a database from
+ * `testDebugUnitTest`. What the JVM suite does cover is every part of recovery that is not
+ * the engine: the reconciliation walk, the checkpoint protocol in the receive loop, and the
+ * parity of the statements themselves.
  */
 class TrustStore private constructor(private val helper: SupportSQLiteOpenHelper) {
 
     init {
-        applyMigrations(helper.writableDatabase)
+        val db = helper.writableDatabase
+        applyDurability(db)
+        applyMigrations(db)
+    }
+
+    /**
+     * Set the durability settings recovery depends on, then read them back and log what
+     * SQLite actually granted. `journal_mode` can be declined (a read-only or networked
+     * file keeps its old mode), so the value is reported rather than assumed - and a
+     * device that ended up on `delete` or `normal` is visible in the log instead of being
+     * a promise that quietly never existed.
+     */
+    private fun applyDurability(db: SupportSQLiteDatabase) {
+        db.execSQL(TrustSql.SET_BUSY_TIMEOUT)
+        // A PRAGMA with a value both applies and reports, so the set and the read-back are
+        // the same statement and cannot disagree with each other.
+        val journal = firstText(db, TrustSql.SET_JOURNAL_MODE) ?: "unknown"
+        val synchronous = firstLong(db, TrustSql.SET_SYNCHRONOUS) ?: -1L
+        SessionLog.line(
+            "udb-app ts=${System.currentTimeMillis()} ev=db_config " +
+                "journal_mode=$journal synchronous=${TrustSql.synchronousName(synchronous)}",
+        )
+    }
+
+    /** The durability SQLite granted this database, as `(journal_mode, synchronous)`. */
+    fun durability(): Pair<String, String> {
+        val db = helper.readableDatabase
+        val journal = firstText(db, TrustSql.READ_JOURNAL_MODE) ?: "unknown"
+        val synchronous = TrustSql.synchronousName(firstLong(db, TrustSql.READ_SYNCHRONOUS) ?: -1L)
+        return Pair(journal, synchronous)
     }
 
     private fun applyMigrations(db: SupportSQLiteDatabase) {
@@ -392,6 +649,117 @@ class TrustStore private constructor(private val helper: SupportSQLiteOpenHelper
         }
         return out
     }
+
+    // ------------------------------------------------------------------ transfers
+    //
+    // The receiving half's own bookkeeping. Nothing here is an authority on its own bytes:
+    // every offset a caller reads out of these rows is re-derived from the staged file
+    // before it is used again, which is what [Reconcile] is for.
+
+    /** Idempotent, and monotonic in the two columns recovery is built on. */
+    fun putTransfer(record: TransferRecord, now: Long) {
+        helper.writableDatabase.execSQL(TrustSql.UPSERT_TRANSFER, TrustSql.transferArgs(record, now))
+    }
+
+    fun getTransfer(streamId: Long, peerId: String): TransferRecord? =
+        queryTransfer(helper.readableDatabase, TrustSql.SELECT_TRANSFER, arrayOf(streamId, peerId))
+
+    fun listTransfers(): List<TransferRecord> =
+        queryTransfers(helper.readableDatabase, TrustSql.SELECT_ALL_TRANSFERS, emptyArray())
+
+    /** History for the screen: newest activity first, and bounded. */
+    fun transfersPage(limit: Long, offset: Long): List<TransferRecord> =
+        queryTransfers(helper.readableDatabase, TrustSql.SELECT_TRANSFERS_PAGE, arrayOf(limit, offset))
+
+    fun recoverableTransfers(): List<TransferRecord> =
+        queryTransfers(helper.readableDatabase, TrustSql.SELECT_RECOVERABLE, emptyArray())
+
+    /**
+     * Move one row into `recovering` and report whether this caller won.
+     *
+     * This is the single-flight guard: two recovery passes over the same database - a second
+     * start while the first is still running, or two entry points that both woke up - cannot
+     * both modify one transfer, because only the first changes a row.
+     */
+    fun claimForRecovery(streamId: Long, peerId: String, now: Long): Boolean =
+        changed(
+            TrustSql.CLAIM_FOR_RECOVERY,
+            TrustSql.claimArgs(streamId, peerId, now),
+        )
+
+    /** Record that `offset` bytes were synced and committed together, keeping the history bounded. */
+    fun recordCheckpoint(streamId: Long, peerId: String, offset: Long, prefixSha256: String, generation: Long, now: Long) {
+        val db = helper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.execSQL(TrustSql.INSERT_CHECKPOINT, TrustSql.checkpointArgs(streamId, peerId, offset, prefixSha256, generation, now))
+            db.execSQL(TrustSql.PRUNE_CHECKPOINTS, TrustSql.pruneArgs(streamId, peerId))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** This transfer's committed checkpoints, newest first - the order the walk expects. */
+    fun checkpoints(streamId: Long, peerId: String): List<Checkpoint> {
+        val out = ArrayList<Checkpoint>()
+        helper.readableDatabase.query(
+            SimpleSQLiteQuery(TrustSql.SELECT_CHECKPOINTS, arrayOf(streamId, peerId)),
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                out.add(
+                    Checkpoint(
+                        offset = cursor.getLong(0),
+                        prefixSha256 = cursor.getString(1),
+                        generation = cursor.getLong(2),
+                        createdAt = cursor.getLong(3),
+                    ),
+                )
+            }
+        }
+        return out
+    }
+
+    private fun queryTransfer(db: SupportSQLiteDatabase, sql: String, args: Array<Any?>): TransferRecord? =
+        db.query(SimpleSQLiteQuery(sql, args)).use { if (it.moveToFirst()) readTransfer(it) else null }
+
+    private fun queryTransfers(db: SupportSQLiteDatabase, sql: String, args: Array<Any?>): List<TransferRecord> {
+        val out = ArrayList<TransferRecord>()
+        db.query(SimpleSQLiteQuery(sql, args)).use { cursor ->
+            while (cursor.moveToNext()) out.add(readTransfer(cursor))
+        }
+        return out
+    }
+
+    private fun readTransfer(cursor: android.database.Cursor): TransferRecord = TransferRecord(
+        streamId = cursor.getLong(cursor.getColumnIndexOrThrow("stream_id")),
+        peerId = cursor.getString(cursor.getColumnIndexOrThrow("peer_id")),
+        name = cursor.getString(cursor.getColumnIndexOrThrow("name")),
+        size = cursor.getLong(cursor.getColumnIndexOrThrow("size")),
+        received = cursor.getLong(cursor.getColumnIndexOrThrow("received")),
+        fileSha256 = cursor.getString(cursor.getColumnIndexOrThrow("file_sha256")),
+        direction = cursor.getString(cursor.getColumnIndexOrThrow("direction")),
+        status = cursor.getString(cursor.getColumnIndexOrThrow("status")),
+        generation = cursor.getLong(cursor.getColumnIndexOrThrow("generation")),
+        chunkSize = cursor.getLong(cursor.getColumnIndexOrThrow("chunk_size")),
+        partPath = cursor.getString(cursor.getColumnIndexOrThrow("part_path")),
+        destPath = cursor.getString(cursor.getColumnIndexOrThrow("dest_path")),
+        durableOffset = cursor.getLong(cursor.getColumnIndexOrThrow("durable_offset")),
+        prefixSha256 = cursor.getString(cursor.getColumnIndexOrThrow("prefix_sha256")),
+        sourceRef = cursor.getString(cursor.getColumnIndexOrThrow("source_ref")),
+        sourceIdentity = cursor.getString(cursor.getColumnIndexOrThrow("source_identity")),
+        protocolVersion = cursor.getLong(cursor.getColumnIndexOrThrow("protocol_version")),
+        reason = cursor.getString(cursor.getColumnIndexOrThrow("reason")),
+        createdAt = cursor.getLong(cursor.getColumnIndexOrThrow("created_at")),
+        completedAt = cursor.getLong(cursor.getColumnIndexOrThrow("completed_at")),
+        cancelledAt = cursor.getLong(cursor.getColumnIndexOrThrow("cancelled_at")),
+    )
+
+    private fun firstText(db: SupportSQLiteDatabase, sql: String): String? =
+        db.query(SimpleSQLiteQuery(sql)).use { if (it.moveToFirst()) it.getString(0) else null }
+
+    private fun firstLong(db: SupportSQLiteDatabase, sql: String): Long? =
+        db.query(SimpleSQLiteQuery(sql)).use { if (it.moveToFirst()) it.getLong(0) else null }
 
     fun close() = helper.close()
 
