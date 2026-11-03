@@ -47,7 +47,7 @@ yet implemented. See [DEVELOPMENT.md](./DEVELOPMENT.md) for the phase plan and
 - **Desktop** — `npm run build` (tsc + Vite) succeeds; the release Windows binary
   builds (`apps/desktop/src-tauri/target/release/desktop.exe`, 9.3 MB).
 - **Android** — `./gradlew assembleDebug testDebugUnitTest` is **BUILD
-  SUCCESSFUL**: `app-debug.apk` (~33 MB) and 159 JVM tests pass, including the
+  SUCCESSFUL**: `app-debug.apk` (~33 MB) and 162 JVM tests pass, including the
   shared framing vector `00000002016869` proving the Kotlin mirror matches Rust.
 - **Clippy** — `cargo clippy --workspace --all-targets`: no errors, and no warning in
   code this milestone wrote; the 19 that remain are in files it did not touch.
@@ -59,11 +59,19 @@ yet implemented. See [DEVELOPMENT.md](./DEVELOPMENT.md) for the phase plan and
   delivered `f04e5862…`, and a 100 MiB Android → Windows transfer paused at 63,766,528
   bytes, held 31 s, and delivered `d3184585…` - each hash equal to the source's.
   Cancels were taken from both sides, including while paused; nothing was published and
-  no staged file was left. Engine throughput over real TLS on loopback is unchanged by
+  no staged file was left. A session torn down mid-transfer was resumed deliberately on
+  the other side: 100 MiB Windows → Android paused at 5,767,168, left incomplete, then
+  completed at `382e4071…` on a trusted reconnect; 100 MiB Android → Windows paused at
+  12,910,592, disconnected, and after reconnecting resumed from that receiver-proven
+  offset - the staged prefix hashed equal to the same length of the source before a byte
+  moved - and delivered `d444a4fa508f…`, equal to the source at three independent hashes.
+  Engine throughput over real TLS on loopback is unchanged by
   M4 within measurement noise (20.6–30.3 MiB/s depending on machine load, 11 MB peak
   working set at 1 GiB); a 10 s pause costs 0 ms of process CPU and moves 0 bytes.
-  Through the emulator the same files move at 1.4–3.7 MB/s, which is the emulator's
-  network path, not the engine. No physical Android device was available; see
+  Through the emulator the same files have moved anywhere between 0.26 and 3.7 MB/s
+  depending on how much else was driving the emulator at the time - the app's own log
+  rates are quoted per run in `diary.md` - which is the emulator's network path, not the
+  engine. No physical Android device was available; see
   `diary.md` for the labelled numbers and for what is still unverified.
 
 
