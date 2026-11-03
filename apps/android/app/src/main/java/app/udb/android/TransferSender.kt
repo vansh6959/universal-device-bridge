@@ -30,6 +30,13 @@ sealed class ControlEvent {
 
     /** The transfer was ended, by the peer or by this device's user. */
     data class Cancelled(val why: String) : ControlEvent()
+
+    /** The session went away. This is not a cancellation: a transfer parked behind a
+     * confirmed pause keeps the bytes it proved, so a resume stays possible, while a
+     * cancelled one throws its staged file away on purpose. */
+    object SessionLost : ControlEvent() {
+        override fun toString() = "SessionLost"
+    }
 }
 
 /**
@@ -603,6 +610,12 @@ object TransferSender {
                 // The boundary marker is this side's own message; a copy from a peer
                 // that has it confused with the confirmation says nothing new.
                 is ControlEvent.Paused -> Unit
+                is ControlEvent.SessionLost -> {
+                    // An interruption, not a cancellation: what the other side holds is
+                    // still provable there, and this side's own record is kept so the
+                    // send can be resumed deliberately after reconnecting.
+                    return PauseOutcome.Stopped(SendOutcome.Failed("the session ended", sent))
+                }
                 is ControlEvent.Cancelled -> {
                     onStage("cancelled", sent)
                     return PauseOutcome.Stopped(SendOutcome.Failed(ev.why, sent))
@@ -684,6 +697,10 @@ object TransferSender {
                         onStage("resuming", pausedAt)
                         return resume(ev.accept, pausedAt)
                     }
+                    is ControlEvent.SessionLost ->
+                        return PauseOutcome.Stopped(
+                            SendOutcome.Failed("the session ended", pausedAt),
+                        )
                     is ControlEvent.Cancelled -> {
                         onStage("cancelled", pausedAt)
                         return PauseOutcome.Stopped(SendOutcome.Failed(ev.why, pausedAt))

@@ -540,6 +540,14 @@ class TransferReceiver(private val directory: File) {
                             boundary = null
                             sink = openStaged(staged, true)
                         }
+                        is ControlEvent.SessionLost -> {
+                            // The session died with a confirmed pause behind it. These
+                            // bytes are proved, so they are kept: the transfer is
+                            // interrupted, and a resume can be chosen deliberately after
+                            // reconnecting. A cancellation deletes them instead.
+                            interrupted = true
+                            break
+                        }
                         is ControlEvent.Cancelled -> {
                             failure = ev.why
                             break
@@ -586,6 +594,10 @@ class TransferReceiver(private val directory: File) {
                             }
                             is ControlEvent.Paused -> if (ev.generation == epoch) {
                                 boundary = ev.offset
+                            }
+                            is ControlEvent.SessionLost -> {
+                                interrupted = true
+                                stopped = true
                             }
                             is ControlEvent.Cancelled -> {
                                 failure = ev.why

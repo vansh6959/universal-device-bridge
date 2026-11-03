@@ -18,6 +18,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // The lifecycle is logged because a transfer that outlives its Activity is only
+        // explainable afterwards if the log says which of the two happened: the process
+        // restarts, or just the screen. They demand different handling.
+        SessionLog.line("udb-app ts=${System.currentTimeMillis()} ev=activity_created")
         val node = UdbRuntime(this)
         runtime = node
         node.start()

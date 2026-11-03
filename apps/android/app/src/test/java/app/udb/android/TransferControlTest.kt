@@ -994,6 +994,190 @@ class TransferControlTest {
         assertFalse("and the staged file is gone", File(dir, "take.bin.part").exists())
     }
 
+    /**
+     * The session died while this device sat behind a confirmed pause. Those bytes are
+     * proved - the length written and the digest of exactly that prefix - so they stay,
+     * the transfer is an interruption rather than a failure, nothing is published, and no
+     * verdict is claimed for a conversation that is already gone. Without this the
+     * deliberate resume after reconnecting has nothing to check against, and a resume
+     * claim gets refused for bytes this device did hold.
+     */
+    @Test
+    fun aSessionThatDiesWhileParkedKeepsTheBytesItProved() {
+        val dir = tempDir("rx-session-died")
+        val payload = ByteArray(48) { (it % 101).toByte() }
+        val offer = offer(650, payload.size.toLong(), shaHex(payload))
+        val out = java.util.concurrent.CopyOnWriteArrayList<Protocol.Envelope>()
+        val pieces = payload.size / 8
+        var handed = 0
+        var wish = SessionConnection.WISH_RUNNING
+        var requestGiven = false
+        var boundaryGiven = false
+
+        val outcome = TransferReceiver(dir).receiveChunks(
+            offer = offer,
+            poll = { _ ->
+                if (handed < 2) {
+                    val at = handed * 8
+                    val piece = chunk(
+                        650, handed.toLong(), payload.copyOfRange(at, at + 8), handed == pieces - 1,
+                    )
+                    handed++
+                    Protocol.decodeChunk(piece)
+                } else {
+                    null
+                }
+            },
+            out = { out.add(it) },
+            idleTimeoutMillis = 1_000L,
+            wish = { wish },
+            setWish = { value -> wish = value },
+            // The socket is gone by the time anything asks; the pause handshake had
+            // already been answered, so the proved bytes predate the loss.
+            sessionGone = { true },
+            awaitControl = { _ ->
+                when {
+                    !requestGiven -> {
+                        requestGiven = true
+                        ControlEvent.PauseRequested(1)
+                    }
+                    !boundaryGiven -> {
+                        boundaryGiven = true
+                        ControlEvent.Paused(16L, 1)
+                    }
+                    else -> ControlEvent.SessionLost
+                }
+            },
+        )
+
+        val stopped = outcome as? TransferOutcome.Interrupted
+        assertTrue("a dead session interrupts, it does not fail: $outcome", stopped != null)
+        assertEquals(16L, stopped?.parked?.written)
+        assertEquals(1L, stopped?.parked?.generation)
+        assertTrue(
+            "the record keeps the digest that proves those bytes",
+            stopped?.parked?.prefixSha256?.isNotEmpty() == true,
+        )
+        val staged = File(dir, "take.bin.part")
+        assertTrue("the staged file stays, for the resume", staged.exists())
+        assertEquals(16L, staged.length())
+        assertFalse("nothing is published", File(dir, "take.bin").exists())
+        assertEquals(
+            "no verdict is claimed over a session that is gone",
+            0,
+            out.count { it.normalizedType() == Protocol.TYPE_TRANSFER_RESULT },
+        )
+        assertEquals(
+            "the pause was confirmed exactly once before the loss",
+            1,
+            out.count { it.normalizedType() == Protocol.TYPE_TRANSFER_PAUSE_OK },
+        )
+    }
+
+    /**
+     * The rule the application's first look has to apply: a resume claim is refused only
+     * when this device holds no record to weigh it against. Asking that question before
+     * the record is consulted refuses every honest resume - which is what the real device
+     * did to a file whose bytes, length and prefix digest were all still there.
+     */
+    @Test
+    fun aResumeClaimIsJudgedAgainstTheRecordThisDeviceHolds() {
+        val dir = tempDir("rx-check")
+        val payload = ByteArray(48) { (it % 31).toByte() }
+        val part = File(dir, "take.bin.part")
+        part.writeBytes(payload.copyOfRange(0, 16))
+        val parked = ParkedStaged(
+            streamId = 660, generation = 1, name = "take.bin", size = payload.size.toLong(),
+            chunkSize = 8, fileSha256 = shaHex(payload), partFile = part,
+            written = 16L, prefixSha256 = shaHex(payload.copyOfRange(0, 16)),
+        )
+        val receiver = TransferReceiver(dir)
+        val claim = offer(660, payload.size.toLong(), shaHex(payload), resumeFrom = 16L)
+
+        assertTrue(
+            "a claim this device can prove must be allowed to reach the user",
+            receiver.check(claim, parked) == null,
+        )
+        assertTrue(
+            "the same claim with nothing behind it is refused",
+            receiver.check(claim, null)?.contains("no paused transfer") == true,
+        )
+        val otherStream = offer(661, payload.size.toLong(), shaHex(payload), resumeFrom = 16L)
+        assertTrue(
+            "and so is one aimed at a different transfer",
+            receiver.check(otherStream, parked)?.contains("different") == true,
+        )
+        val rehashed = offer(660, payload.size.toLong(), "0".repeat(64), resumeFrom = 16L)
+        assertTrue(
+            "a re-announced digest is not the one that was paused behind",
+            receiver.check(rehashed, parked)?.contains("digest") == true,
+        )
+    }
+
+    /**
+     * The other half of the same live defect: a sender parked behind a confirmed pause
+     * whose session then dies. It must end with the words the application uses to decide
+     * whether a resumable record is worth keeping - and those words must not read as a
+     * cancellation, or the sender throws away bytes the receiver has already proved.
+     */
+    @Test
+    fun aSenderParkedByADeadSessionEndsInterruptedNotCancelled() {
+        val payload = ByteArray(48) { (it % 97).toByte() }
+        val s = Scenario(payload)
+        val stages = java.util.concurrent.CopyOnWriteArrayList<String>()
+        var requestGiven = false
+        var confirmedGiven = false
+
+        val outcome = TransferSender.send(
+            streamId = 520,
+            name = "died-while-parked.bin",
+            size = payload.size.toLong(),
+            declaredSha = shaHex(payload),
+            chunkSize = s.chunkSize,
+            open = { streamOf(payload) },
+            out = { s.out(it) },
+            dataOut = { s.dataOut(it) },
+            awaitAccept = { accept(520, 2, 1) },
+            awaitResult = {
+                throw AssertionError("a send the session cut short has no verdict to await")
+            },
+            awaitCredit = { if (s.chunks().size < payload.size / s.chunkSize) 2L else 0L },
+            cancelled = { false },
+            progress = { },
+            wish = { s.wish },
+            setWish = { value -> s.wish = value },
+            awaitControl = {
+                val framed = s.chunks().sumOf { c -> c.data.size }
+                val sawMarker = s.envelopes.any { it.normalizedType() == Protocol.TYPE_TRANSFER_PAUSED }
+                when {
+                    framed >= 16 && !requestGiven -> {
+                        requestGiven = true
+                        ControlEvent.PauseRequested(1)
+                    }
+                    sawMarker && !confirmedGiven -> {
+                        confirmedGiven = true
+                        ControlEvent.PauseConfirmed(16L, 1)
+                    }
+                    else -> ControlEvent.SessionLost
+                }
+            },
+            onStage = { stage, _ -> stages.add(stage) },
+        )
+
+        val failed = outcome as? SendOutcome.Failed
+        assertTrue("a dead session ends the parked send: $outcome", failed != null)
+        assertEquals(16L, failed?.bytesSent)
+        assertFalse(
+            "the reason is what the application weighs before it keeps a resume record, " +
+                "so a lost session must not say cancelled: ${failed?.reason}",
+            failed?.reason?.contains("cancel") == true,
+        )
+        assertFalse(
+            "and no stage may claim a cancellation either: $stages",
+            stages.contains("cancelled"),
+        )
+    }
+
     /** A payload field read as text, whether the frame carried a number or a string. */
     private fun memberOf(env: Protocol.Envelope, key: String): String? =
         when (val v = (env.payload as? Protocol.JsonValue.Obj)?.members?.get(key)) {

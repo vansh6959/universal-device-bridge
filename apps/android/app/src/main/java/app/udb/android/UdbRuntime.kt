@@ -197,13 +197,6 @@ class UdbRuntime(private val context: Context) {
         val offset: Long,
     )
 
-    /** Sends interrupted in this run, kept so a resume stays a deliberate act rather
-     * than something that happens behind the user's back. */
-    private val parkedSends = java.util.concurrent.ConcurrentHashMap<Long, ParkedSend>()
-
-    /** Staged files this device proved before a session died, by stream id. */
-    private val parkedReceives = java.util.concurrent.ConcurrentHashMap<Long, ParkedStaged>()
-
     /** Seeded from the clock so a stream id from a previous run is never reused. */
     private val streamSeq = java.util.concurrent.atomic.AtomicLong(
         (System.currentTimeMillis() / 1000L) % (1L shl 40) shl 20
@@ -697,7 +690,11 @@ class UdbRuntime(private val context: Context) {
             publish()
             return
         }
-        val refusal = receiver.check(offer)
+        // The record this device parked for this stream id is part of the validation:
+        // a resume claim is only invalid when there is nothing to check it against, and
+        // asking that question before the record is consulted refused every honest
+        // resume, including one this device had just proved.
+        val refusal = receiver.check(offer, parkedReceives[offer.streamId])
         if (refusal != null) {
             // Refused before the user is even asked: no file, no bytes on the wire.
             connection.sendTransferFrame(receiver.acceptEnvelope(offer, false, refusal))
@@ -1261,7 +1258,9 @@ class UdbRuntime(private val context: Context) {
                 return ControlEvent.Cancelled("cancelled by the other device")
             }
             if (!connection.socketOpen) {
-                return ControlEvent.Cancelled("the session ended")
+                // Not a cancellation. Whatever this side has proved stays proved, so a
+                // deliberate resume after reconnecting has something to check against.
+                return ControlEvent.SessionLost
             }
             // A sender also hears the receiver's resume answer on the reply queue,
             // which is where the reader puts every acceptance.
@@ -1592,6 +1591,23 @@ class UdbRuntime(private val context: Context) {
 
             companion object {
         private const val TAG = "UdbRuntime"
+
+        /**
+         * Sends interrupted in this run, kept so a resume stays a deliberate act rather
+         * than something that happens behind the user's back, and the staged files this
+         * device *proved* before a session died, by stream id.
+         *
+         * Both are scoped to the process, not to the Activity. On Android a session dies
+         * precisely because the app was backgrounded and its Activity destroyed while the
+         * process - and the provable bytes on its disk - stayed alive; scoping these to
+         * the Activity threw the proof away at the moment it became needed, so the
+         * receiver had nothing to resume against and refused its own file. A process
+         * restart still loses them, on purpose: surviving that is M5's restart recovery,
+         * and nothing here pretends to offer it.
+         */
+        private val parkedSends = java.util.concurrent.ConcurrentHashMap<Long, ParkedSend>()
+        private val parkedReceives =
+            java.util.concurrent.ConcurrentHashMap<Long, ParkedStaged>()
         private const val CERT_FILE = "udb-device-cert.txt"
         private const val APPROVAL_TIMEOUT_MS = 120_000L
         private const val STALE_SWEEP_SECONDS = 15L
