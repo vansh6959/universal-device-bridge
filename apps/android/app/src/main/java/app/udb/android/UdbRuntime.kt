@@ -185,6 +185,9 @@ class UdbRuntime(private val context: Context) {
         Thread(runnable, "udb-io").apply { isDaemon = true }
     }
 
+    /** The tasks that outlive the call that started them, so their death is a log line. */
+    private val tasks = NamedTasks(io)
+
     /**
      * This device's TLS material, built on [io] rather than here.
      *
@@ -286,8 +289,10 @@ class UdbRuntime(private val context: Context) {
         publish()
         startDiscovery()
         // Reconciling a restart means reading files and hashing documents. It runs once, on
-        // the io pool, and never on the thread that draws the screen.
-        io.submit { recoverAtStartup() }
+        // the io pool, and never on the thread that draws the screen. It is named because a
+        // pass that threw part-way through would otherwise be indistinguishable from a restart
+        // that found nothing to recover.
+        tasks.start("recoverAtStartup") { recoverAtStartup() }
     }
 
     /**
@@ -309,11 +314,19 @@ class UdbRuntime(private val context: Context) {
         }
         report?.outcomes?.forEach { outcome ->
             when (outcome) {
-                is Recovered.Resumable -> SessionLog.line(
-                    "udb-restore ts=${System.currentTimeMillis()} ev=resumable " +
-                        "stream=${outcome.streamId} peer=${outcome.peerId} " +
-                        "offset=${outcome.offset} truncated=${outcome.truncated}",
-                )
+                is Recovered.Resumable -> {
+                    // Hand the proof to the receiver, which is the only thing that can answer a
+                    // resume offer. A restart that proved 8 MiB and parked nothing refuses the
+                    // sender's honest resume as an unknown transfer and loses the whole file.
+                    val parked = outcome.parkable()
+                    if (parked != null) parkedReceives[outcome.record.streamId] = parked
+                    SessionLog.line(
+                        "udb-restore ts=${System.currentTimeMillis()} ev=resumable " +
+                            "stream=${outcome.record.streamId} peer=${outcome.record.peerId} " +
+                            "offset=${outcome.offset} truncated=${outcome.truncated} " +
+                            "parked=${if (parked != null) "yes" else "no"}",
+                    )
+                }
 
                 is Recovered.Settled -> SessionLog.line(
                     "udb-restore ts=${System.currentTimeMillis()} ev=settled " +
@@ -655,8 +668,7 @@ class UdbRuntime(private val context: Context) {
                     endpoints[peerId] = ep
                     store.markConnected(peerId, System.currentTimeMillis() / 1000L, ep)
                 }
-                io.submit { connection.readLoop() }
-                io.submit { connection.heartbeatLoop { live[peerId] !== connection } }
+                startSessionTasks(connection)
                 setPairing(null)
                 publish()
             },
@@ -777,12 +789,7 @@ class UdbRuntime(private val context: Context) {
             states[record.id] = DeviceState.CONNECTED
             notes.remove(record.id)
             store.markConnected(record.id, System.currentTimeMillis() / 1000L, endpoint)
-            io.submit { connection.readLoop() }
-            io.submit { connection.heartbeatLoop { live[record.id] !== connection } }
-            // The consumer of this session's data frames. It reads nothing from the
-            // socket itself - the reader hands it chunks - so heartbeats keep running
-            // while a file arrives.
-            io.submit { transferPump(connection) }
+            startSessionTasks(connection)
             publish()
             return connection
         } catch (e: Exception) {
@@ -812,6 +819,28 @@ class UdbRuntime(private val context: Context) {
     }
 
     // ---------- incoming transfers ----------
+
+    /**
+     * Everything a live session has to keep running, started from one place.
+     *
+     * A session begins two ways on this device - dialling a peer from a stored endpoint, and
+     * adopting the socket a completed pairing run was already speaking on - and all three tasks
+     * belong to both. The reader fills the bounded hand-off queues and touches no UI; the
+     * heartbeat keeps the session answerable; the pump consumes what the reader received. It
+     * reads nothing from the socket itself, so heartbeats keep running while a file arrives.
+     *
+     * Starting a session without the pump is the worst of the three mistakes available: the
+     * reader accepts an offer into its queue of one, so nothing is dropped and nothing is
+     * logged, and the peer waits for an answer this device will never send. It looks, from
+     * both screens, exactly like a device that had been told to ignore the transfer.
+     */
+    private fun startSessionTasks(connection: SessionConnection) {
+        tasks.start("readLoop") { connection.readLoop() }
+        tasks.start("heartbeatLoop") {
+            connection.heartbeatLoop { live[connection.deviceId] !== connection }
+        }
+        tasks.start("transferPump") { transferPump(connection) }
+    }
 
     /**
      * The per-session consumer of `transfer_begin`. It runs on the IO pool, never

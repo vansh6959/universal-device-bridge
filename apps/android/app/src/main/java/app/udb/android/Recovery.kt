@@ -83,12 +83,43 @@ fun interface Sources {
 /** What one row came to after a pass looked at it. */
 sealed class Recovered {
     data class Resumable(
-        val streamId: Long,
-        val peerId: String,
+        /** The row as this pass found it: name, size, digest, epoch and staged path. */
+        val record: TransferRecord,
         val offset: Long,
         val prefixSha256: String,
         val truncated: Boolean,
-    ) : Recovered()
+    ) : Recovered() {
+        /**
+         * The parked record this proof entitles the receiver to resume against, or null when
+         * there is nothing to append to.
+         *
+         * Recovery is the only thing that can say what bytes survived a process that died: it
+         * walked the committed checkpoints, re-hashed the prefix, and cut the staged file back
+         * to the offset it could vouch for. That answer has to reach the receiver, because the
+         * receiver validates every resume claim against a parked record of its own and refuses
+         * one it cannot check. Without this the device says `ev=resumable offset=8388608` to its
+         * own log and then answers the sender's honest resume with "no paused transfer with
+         * that id" - the proof existed and went nowhere, which is the difference between a
+         * restart that costs 8 MiB of transfer and one that costs the whole file again.
+         *
+         * Nothing is parked for a proof of zero bytes or a row with no staged file: either way
+         * there are no bytes here to append to, and the next offer is a fresh transfer.
+         */
+        fun parkable(): ParkedStaged? {
+            if (offset <= 0L || record.partPath.isEmpty()) return null
+            return ParkedStaged(
+                streamId = record.streamId,
+                generation = record.generation,
+                name = record.name,
+                size = record.size,
+                chunkSize = record.chunkSize.toInt(),
+                fileSha256 = record.fileSha256,
+                partFile = File(record.partPath),
+                written = offset,
+                prefixSha256 = prefixSha256,
+            )
+        }
+    }
 
     data class Settled(
         val streamId: Long,
@@ -270,7 +301,7 @@ object Recovery {
         val won = rows.resolveRecovery(record.streamId, record.peerId, STATUS_RECOVERING,
             TrustSql.STATUS_INTERRUPTED, offset, prefixSha256, "", now)
         outcomes.add(
-            if (won) Recovered.Resumable(record.streamId, record.peerId, offset, prefixSha256, truncated)
+            if (won) Recovered.Resumable(record, offset, prefixSha256, truncated)
             else Recovered.Skipped(record.streamId, record.peerId)
         )
     }

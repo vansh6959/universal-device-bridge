@@ -1014,3 +1014,34 @@ fn completed_rows_are_history_and_never_offered_for_recovery() {
     assert!(dest.exists() && !part.exists(), "history does not touch the file");
     assert_eq!(world.row(29).completed_at, 1_500, "or its timestamps");
 }
+
+#[test]
+fn a_proven_resume_becomes_the_parked_record_the_receiver_validates_against() {
+    let world = World::new("parkable");
+    let payload = vec![5u8; 64];
+    world.interrupted_receive(41, "clip.mkv", &payload, 32);
+    let outcomes = world.run(5_000);
+    let Recovered::Resumable { offset, prefix_sha256, .. } = &outcomes[0] else {
+        panic!("expected the interrupted row to come back resumable, got {outcomes:?}");
+    };
+    let parked = restore::parkable(&world.row(41), *offset, prefix_sha256)
+        .expect("a restart that proved bytes has to be able to offer them to a resume");
+    assert_eq!(parked.stream_id, 41);
+    assert_eq!(parked.written, 32, "the record carries this pass's proof, not the row's number");
+    assert_eq!(parked.prefix_sha256, sha(&payload[..32]));
+    assert_eq!(parked.name, "clip.mkv");
+    assert_eq!(parked.size, 64);
+    assert_eq!(parked.chunk_size, 8);
+    assert_eq!(parked.generation, 1);
+    assert_eq!(parked.file_sha256, sha(&payload));
+    assert_eq!(parked.part_path, world.received("clip.mkv").1);
+
+    // Two shapes park nothing: a proof of zero bytes is a fresh transfer, and a row whose
+    // staged file is gone has no bytes for anybody to append to.
+    assert_eq!(restore::parkable(&world.row(41), 0, prefix_sha256), None, "zero is not a resume");
+    let no_part = TransferRecord { part_path: String::new(), ..world.row(41) };
+    assert!(
+        restore::parkable(&no_part, 32, prefix_sha256).is_none(),
+        "a row with no partial behind it is not a partial anybody can continue"
+    );
+}

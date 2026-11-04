@@ -2,6 +2,8 @@ package app.udb.android
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -182,7 +184,7 @@ class RecoveryTest {
     private fun resumable(verdict: Recovered, stream: Long, at: Long, prefix: String, cut: Boolean) {
         assertTrue("expected a resume for $stream, got $verdict", verdict is Recovered.Resumable)
         val r = verdict as Recovered.Resumable
-        assertEquals(stream, r.streamId)
+        assertEquals(stream, r.record.streamId)
         assertEquals("the resume offset is the promise, not the file", at, r.offset)
         assertEquals(prefix, r.prefixSha256)
         assertEquals(cut, r.truncated)
@@ -208,6 +210,61 @@ class RecoveryTest {
     }
 
     @Test
+    fun aProvenResumeReachesTheReceiverAsAParkedRecord() {
+        val root = dir("park")
+        val payload = ByteArray(64) { (it % 17).toByte() }
+        val rows = Rows()
+        staged(21, root, "clip.mkv", payload, 32L, 48, listOf(8L, 16L, 24L, 32L))
+        rows.put(receivedRow(21, root, "clip.mkv", payload, 32L))
+
+        val outcome = Recovery.run(rows.store(), 5000L, reachable).outcomes[0]
+        val parked = (outcome as Recovered.Resumable).parkable()
+        assertNotNull(
+            "recovery proved 32 bytes, and the receiver then said it had no paused transfer " +
+                "to resume - the proof never reached it",
+            parked,
+        )
+        assertEquals(21L, parked!!.streamId)
+        assertEquals("clip.mkv", parked.name)
+        assertEquals(64L, parked.size)
+        assertEquals(sha(payload), parked.fileSha256)
+        assertEquals(8, parked.chunkSize)
+        assertEquals(1L, parked.generation)
+        assertEquals(File(rows.row(21).partPath), parked.partFile)
+        assertEquals("the offset is what recovery proved, not a number off the wire", 32L, parked.written)
+        assertEquals(sha(payload.copyOf(32)), parked.prefixSha256)
+
+        // With the proof in hand, this transfer's resume is a claim this device can check.
+        val receiver = TransferReceiver(root)
+        val offer = TransferOffer(21L, "clip.mkv", 64L, 8, sha(payload), 40L)
+        assertNull(
+            "a resume of the transfer this device just proved was refused: " +
+                receiver.check(offer, parked),
+            receiver.check(offer, parked),
+        )
+        assertNotNull(
+            "and with nothing parked behind it the same offer is still an unknown one",
+            receiver.check(offer, null),
+        )
+    }
+
+    @Test
+    fun aProofWithNoPartialOrNoBytesBehindItParksNothing() {
+        val root = dir("nopark")
+        val payload = ByteArray(64) { 3 }
+        val row = receivedRow(22, root, "clip.mkv", payload, 32L)
+        val prefix = sha(payload.copyOf(32))
+        assertNull(
+            "a staged file with no path is a row, not bytes anybody can append to",
+            Recovered.Resumable(row.copy(partPath = ""), 32L, prefix, false).parkable(),
+        )
+        assertNull(
+            "zero proven bytes is a fresh transfer, not a resume of one",
+            Recovered.Resumable(row, 0L, prefix, false).parkable(),
+        )
+    }
+
+    @Test
     fun aSecondPassResolvesToTheSamePlaceAndCutsNothingTwice() {
         val root = dir("twice")
         val payload = ByteArray(64) { 9 }
@@ -218,10 +275,13 @@ class RecoveryTest {
         val first = Recovery.run(rows.store(), 5000L, reachable).outcomes
         val bytes = received(root, "clip.mkv").second.readBytes()
         val second = Recovery.run(rows.store(), 6000L, reachable).outcomes
-        assertEquals(first.map { "$it" }, second.map { "$it" }.let {
-            // only the one-time truncation flag differs between the two passes
-            it.map { line -> line.replace("truncated=false", "truncated=true") }
-        })
+        val opened = first.single() as Recovered.Resumable
+        val again = second.single() as Recovered.Resumable
+        assertEquals(opened.record.streamId, again.record.streamId)
+        assertEquals("the second pass resolves to a different place", opened.offset, again.offset)
+        assertEquals("and promises something else", opened.prefixSha256, again.prefixSha256)
+        assertEquals("the cut is a one-time act", true, opened.truncated)
+        assertEquals("and a second pass finds nothing left to cut", false, again.truncated)
         assertArrayEquals(bytes, received(root, "clip.mkv").second.readBytes())
     }
 

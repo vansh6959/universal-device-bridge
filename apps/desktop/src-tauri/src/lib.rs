@@ -1518,10 +1518,29 @@ fn recover_at_startup(app: &tauri::AppHandle) {
         Ok(report) => {
             for outcome in &report.outcomes {
                 match outcome {
-                    Recovered::Resumable { stream_id, peer_id, offset, truncated, .. } => {
+                    Recovered::Resumable {
+                        stream_id,
+                        peer_id,
+                        offset,
+                        prefix_sha256,
+                        truncated,
+                    } => {
+                        // The proof goes to the receiver, which is the only thing that can
+                        // answer a resume offer. Logging an offset and parking nothing leaves
+                        // this device refusing the peer's honest resume as an unknown transfer.
+                        let parked = database
+                            .get_transfer(*stream_id, peer_id)
+                            .ok()
+                            .flatten()
+                            .as_ref()
+                            .and_then(|row| restore::parkable(row, *offset, prefix_sha256));
+                        let parked_note = if parked.is_some() { "yes" } else { "no" };
+                        if let Some(record) = parked {
+                            app.state::<AppState>().park_receive(*stream_id, record);
+                        }
                         eprintln!(
                             "udb-restore ts={} ev=resumable stream={stream_id} peer={peer_id} \
-                             offset={offset} truncated={truncated}",
+                             offset={offset} truncated={truncated} parked={parked_note}",
                             wall_ms()
                         );
                     }

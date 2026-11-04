@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::Result;
 use crate::recovery::{reconcile_staged, StagedTransfer, StagedVerdict};
+use crate::transfer::ParkedReceive;
 use udb_core::store::{
     self, Store, TransferRecord, TrustStatus, STATUS_INTERRUPTED, STATUS_RECOVERY_REQUIRED,
 };
@@ -131,6 +132,40 @@ pub enum Recovered {
     },
     /// Another recovery holds it, or it moved on while this pass was looking.
     Skipped { stream_id: u64, peer_id: String },
+}
+
+/// The parked record a restart's proof entitles the receiver to resume against, or `None`
+/// when there are no bytes here to append to.
+///
+/// Recovery is the only thing that can say which bytes survived a process that died: it walked
+/// the committed checkpoints, re-hashed each prefix against the staged file, and cut the file
+/// back to the offset it could vouch for. That answer has to reach the receiver, which validates
+/// every resume claim against a parked record of its own and refuses one it cannot check. If the
+/// proof stops at the log line, this device records `ev=resumable offset=8388608` and then
+/// answers the peer's honest resume with "no paused transfer with that id to resume" - the
+/// difference between a restart that costs 8 MiB of transfer and one that costs the whole file.
+///
+/// Mirrors Kotlin's `Recovered.Resumable.parkable()`.
+pub fn parkable(record: &TransferRecord, offset: u64, prefix_sha256: &str) -> Option<ParkedReceive> {
+    if offset == 0 || record.part_path.is_empty() {
+        return None;
+    }
+    let size = u64::try_from(record.size).ok()?;
+    let chunk_size = u32::try_from(record.chunk_size).ok()?;
+    let generation = u64::try_from(record.generation).ok()?;
+    Some(ParkedReceive {
+        stream_id: record.stream_id,
+        generation,
+        name: record.name.clone(),
+        size,
+        chunk_size,
+        file_sha256: record.file_sha256.clone(),
+        part_path: PathBuf::from(&record.part_path),
+        // The offset this pass proved - never `record.durable_offset`, which is what the row
+        // claims and exactly the number the disk may have disagreed with.
+        written: offset,
+        prefix_sha256: prefix_sha256.to_string(),
+    })
 }
 
 #[derive(Debug, Default, Clone)]

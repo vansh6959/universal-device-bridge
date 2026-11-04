@@ -414,11 +414,35 @@ class TrustStoreInstrumentedTest {
 
             // A second pass over the same state must reach the same place without cutting
             // again - the property that makes a double start harmless rather than destructive.
+            // The row snapshot is compared by what it promises, not as a whole value, because
+            // each pass legitimately rewrites `updated_at`.
             val again = Recovery.run(store, 6_000L, Sources { null }).outcomes.single()
-            assertEquals(
-                "the same offset, now without a truncation to report",
-                Recovered.Resumable(551L, "peer-f", 32L, sha(payload.copyOf(32)), false),
-                again,
+                as Recovered.Resumable
+            assertEquals("the same offset", 32L, again.offset)
+            assertEquals("the same promise", sha(payload.copyOf(32)), again.prefixSha256)
+            assertFalse("and nothing left to cut", again.truncated)
+
+            // The proof has to reach the receiver. On a real handle, with the row this pass
+            // resolved, a resume of this transfer is only checkable if the outcome became a
+            // parked record - the gap that made a device refuse its own resumable transfer.
+            val parked = again.parkable()
+            assertNotNull("a resumable outcome parked nothing", parked)
+            assertEquals(551L, parked!!.streamId)
+            assertEquals("clip.mkv", parked.name)
+            assertEquals(64L, parked.size)
+            assertEquals(8, parked.chunkSize)
+            assertEquals(1L, parked.generation)
+            assertEquals(sha(payload), parked.fileSha256)
+            assertEquals(part, parked.partFile)
+            assertEquals("the parked offset is the proof", 32L, parked.written)
+            assertEquals(sha(payload.copyOf(32)), parked.prefixSha256)
+            assertNull(
+                "a row with no staged file behind it parks nothing",
+                again.copy(record = again.record.copy(partPath = "")).parkable(),
+            )
+            assertNull(
+                "and a proof of zero bytes is a fresh transfer, not a resume",
+                again.copy(offset = 0L).parkable(),
             )
         } finally {
             store.close()
