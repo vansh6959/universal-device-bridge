@@ -382,4 +382,43 @@ class TransferJournalTest {
         val unreadable = Documents(FakeDocuments(size = null, digest = null)).validate(sentRecord())
         assertNotNull(unreadable)
     }
+
+    @Test
+    fun aCompletedSendRecordsTheWholeFileAsProvedRatherThanWhereItBegan() {
+        // Mirrors the desktop's `a_completed_send_records_the_whole_file_as_proved_rather_than_
+        // where_it_began`. A sender stages nothing, so no checkpoint seam ever advances its
+        // durable offset - which is honest mid-flight and wrong at the end, because the peer's
+        // verdict on every byte is the one proof a sender is actually handed.
+        val journal = journal()
+        journal.sending(sentOffer(700, sha(payload())))
+        assertEquals("the row starts at what this side had written", 16L, row(700).durableOffset)
+
+        assertTrue(journal.stage(700, peer, "transferring", 40L, 0L, null))
+        assertEquals(
+            "bytes this side wrote are not bytes anybody vouched for",
+            16L,
+            row(700).durableOffset,
+        )
+        assertEquals("while the write position does move", 40L, row(700).received)
+
+        assertTrue(journal.stage(700, peer, "done", 64L, 0L, null))
+        val done = row(700)
+        assertEquals(TrustSql.STATUS_COMPLETED, done.status)
+        assertEquals(
+            "a completed send proved the whole file, not the offset it restarted from",
+            64L,
+            done.durableOffset,
+        )
+        assertEquals(
+            "and the digest it records is of exactly that prefix",
+            sha(payload()),
+            done.prefixSha256,
+        )
+
+        // A send that ended any other way keeps the understated number: nothing was vouched
+        // for, so nothing may be claimed.
+        journal.sending(sentOffer(701, sha(payload())))
+        assertTrue(journal.stage(701, peer, "failed", 24L, 0L, "peer went away"))
+        assertEquals("a failed send proves nothing", 16L, row(701).durableOffset)
+    }
 }

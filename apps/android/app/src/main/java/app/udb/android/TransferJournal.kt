@@ -184,10 +184,22 @@ class TransferJournal(private val rows: JournalRows) {
         }
         if (existing.status == TrustSql.STATUS_COMPLETED && wanted != TrustSql.STATUS_COMPLETED) return true
         val now = nowSeconds()
+        // A completed send is the peer's verdict on every byte of the file, and it is the only
+        // durability a sender is ever handed: this side stages nothing, so no checkpoint seam
+        // advances its offset. Left alone, the row of a finished transfer keeps claiming the
+        // offset its first attempt happened to start from - a number no disk vouched for -
+        // and history then shows that as what was proved. Mirrors `write_stage` on the desktop.
+        val proved = existing.direction == "sent" &&
+            wanted == TrustSql.STATUS_COMPLETED &&
+            existing.size > 0L &&
+            bytes >= existing.size &&
+            existing.fileSha256.isNotEmpty()
         rows.putTransfer(
             existing.copy(
                 status = wanted,
                 received = bytes,
+                durableOffset = if (proved) existing.size else existing.durableOffset,
+                prefixSha256 = if (proved) existing.fileSha256 else existing.prefixSha256,
                 generation = if (generation != 0L) generation else existing.generation,
                 reason = reason ?: existing.reason,
                 completedAt = if (wanted == TrustSql.STATUS_COMPLETED && existing.completedAt == 0L) now else existing.completedAt,

@@ -547,3 +547,46 @@ fn a_resumed_send_is_offered_only_after_the_source_is_re_read_from_disk() {
         "and the offset no longer provable is not left in the row to be trusted later"
     );
 }
+
+#[test]
+fn a_completed_send_records_the_whole_file_as_proved_rather_than_where_it_began() {
+    // A sender stages nothing, so no checkpoint seam ever advances its durable offset: the
+    // number in the row is the one written when the attempt began. That is honest while the
+    // transfer is in flight - it is this side's own write position, and recovery offers it as
+    // a claim the receiver re-proves - but a *finished* send whose row still says "16 of 64
+    // bytes proved" is a lie in the other direction: the peer hashed every byte and agreed.
+    let world = World::new("sent-complete");
+    let path = source(&world.dir, "delivered.bin", &sending_payload());
+    let journal = Journal::new(world.store.clone());
+    journal.sending(&sent(601, &path, 16)).unwrap();
+
+    // Mid-flight, a stage write invents no durability.
+    assert!(journal.stage(601, "peer-a", TransferStage::Streaming, 40, 0, None));
+    let mid = world.row(601);
+    assert_eq!(
+        16, mid.durable_offset,
+        "bytes this side wrote are not bytes anybody vouched for"
+    );
+    assert_eq!(40, mid.received, "while the write position does move");
+
+    // The peer verified every byte: history says so, and names the digest of exactly those.
+    assert!(journal.stage(601, "peer-a", TransferStage::Done, 64, 0, None));
+    let done = world.row(601);
+    assert_eq!(udb_core::store::STATUS_COMPLETED, done.status);
+    assert_eq!(
+        64, done.durable_offset,
+        "a completed send proved the whole file, not the offset it restarted from"
+    );
+    assert_eq!(
+        sha(&sending_payload()),
+        done.prefix_sha256,
+        "and the digest it records is of exactly that prefix"
+    );
+
+    // A send that ended any other way keeps the understated number: nothing was vouched for,
+    // so nothing may be claimed.
+    journal.sending(&sent(602, &path, 16)).unwrap();
+    assert!(journal.stage(602, "peer-a", TransferStage::Failed, 24, 0, Some("peer went away")));
+    let failed = world.row(602);
+    assert_eq!(16, failed.durable_offset, "a failed send proves nothing");
+}

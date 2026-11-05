@@ -136,6 +136,12 @@ impl Journal {
     /// Record an outgoing transfer: the same row discipline, from the other side. It names
     /// the source file rather than a staged one, because a sender stages nothing, and there
     /// is therefore no partial of ours for a cleanup to consider.
+    ///
+    /// `Sent.proven` is this side's own write position, and while the transfer is in flight
+    /// that is what the row's `durable_offset` holds: recovery offers it to the peer as a
+    /// claim, and the receiver re-proves it against its own disk before a byte moves. It is
+    /// not a promise this device can keep, and `write_stage` replaces it with the whole file
+    /// the moment the peer's verdict says the file arrived.
     pub fn sending(&self, offer: &Sent) -> Result<(), NetError> {
         let now = now_seconds();
         let record = TransferRecord {
@@ -239,6 +245,20 @@ impl Journal {
         }
         record.status = wanted.into();
         record.received = bytes as i64;
+        // A completed send is the peer's verdict on every byte of the file, and it is the only
+        // durability a sender is ever handed: this side stages nothing, so no checkpoint seam
+        // advances its offset. Left alone, the row of a finished transfer keeps claiming the
+        // offset its first attempt happened to start from - a number no disk vouched for - and
+        // history then shows that as what was proved.
+        if wanted == store::STATUS_COMPLETED
+            && record.direction == "sent"
+            && record.size > 0
+            && bytes as i64 >= record.size
+            && !record.file_sha256.is_empty()
+        {
+            record.durable_offset = record.size;
+            record.prefix_sha256 = record.file_sha256.clone();
+        }
         if generation != 0 {
             record.generation = generation as i64;
         }

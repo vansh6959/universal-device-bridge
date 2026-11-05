@@ -88,6 +88,9 @@ impl DeviceRecord {
 /// against the file, not an instruction: `durable_offset` and `prefix_sha256` describe
 /// bytes that were synced *and* committed, which is the only offset recovery may resume
 /// from, and `source_identity` is what the source has to match before a resume starts.
+/// A `sent` row is the one row with no disk of its own to consult: while it is in flight
+/// its `durable_offset` is this side's write position, offered as a claim the receiver
+/// re-proves, and only the peer's verdict at completion makes it a proof.
 #[derive(Debug, Clone, Default)]
 pub struct TransferRecord {
     pub stream_id: u64,
