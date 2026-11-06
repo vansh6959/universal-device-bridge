@@ -330,6 +330,10 @@ object TransferSender {
          * the peer can also be *left* by a press on this screen. */
         setWish: (String) -> Unit = {},
         awaitControl: (Long) -> ControlEvent? = { null },
+        /** True once the session carrying this transfer has ended by itself. Asked before
+         * [cancelled], because a peer whose process died is not a person who pressed cancel:
+         * the bytes that crossed are provable and the send is worth keeping for a resume. */
+        sessionGone: () -> Boolean = { false },
         resumeFrom: Long = 0L,
         /** The stage a transfer reports as it goes, with the bytes this side can prove.
          * The screen shows this, not what a button was last asked for. */
@@ -400,6 +404,15 @@ object TransferSender {
 
             var streamEnded = false
             while (!streamEnded) {
+                // A session that died is not a person who pressed cancel. The bytes already
+                // over there are provable and a resume is the user's choice to make, so this
+                // is asked first: answering a peer that is gone with a cancel frame, and
+                // calling it "cancelled by the user", threw that choice away - the sender
+                // kept nothing and a killed receiver cost the whole file.
+                if (sessionGone()) {
+                    onStage("interrupted", sent)
+                    return SendOutcome.Failed("the session ended after $sent bytes", sent)
+                }
                 if (cancelled() || wish() == SessionConnection.WISH_CANCELLED) {
                     abandon(streamId, out, "cancelled by the user")
                     onStage("cancelled", sent)

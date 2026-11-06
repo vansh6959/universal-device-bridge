@@ -502,4 +502,45 @@ class TransferSenderTest {
         assertEquals(3L, TransferSender.parseCredit(creditEnvelope(7, 3), 7))
         assertNull(TransferSender.parseAccept(creditEnvelope(7, 3)))
     }
+
+    @Test
+    fun aSessionThatDiesMidSendIsInterruptedAndNotAUserCancellation() {
+        // Killing the receiving application is not somebody pressing cancel. The bytes that
+        // already crossed are provable, and the sender keeping them is what makes a resume
+        // possible - so a dead session must be reported as the session ending, must not answer
+        // a peer that is gone with a cancel frame, and must not read as a cancellation anywhere
+        // the runtime could read it. It did: the sender's own cancellation predicate included
+        // "the session is not connected", so a killed receiver cost the user the whole file.
+        val payload = ByteArray(64)
+        val rec = Recorder()
+        var produced = 0
+        val stages = mutableListOf<String>()
+        val outcome = TransferSender.send(
+            streamId = 8282,
+            name = "dying.bin",
+            size = payload.size.toLong(),
+            declaredSha = shaHex(payload),
+            chunkSize = 8,
+            open = { streamOf(payload) },
+            out = rec::sendEnvelope,
+            dataOut = { bytes -> produced++; rec.sendData(bytes) },
+            awaitAccept = { _ -> acceptEnvelope(8282, true, null) },
+            awaitResult = { _ -> null },
+            awaitCredit = { 0L },
+            cancelled = { false },
+            progress = {},
+            sessionGone = { produced >= 2 },
+            onStage = { word, _ -> stages.add(word) },
+        )
+        assertTrue("expected a failure, got $outcome", outcome is SendOutcome.Failed)
+        val reason = (outcome as SendOutcome.Failed).reason
+        assertFalse("a dead session was reported as a cancellation: $reason", reason.contains("cancel"))
+        assertTrue("the reason never says the session ended: $reason", reason.contains("session"))
+        assertFalse(
+            "a cancel frame was sent at a peer that is already gone",
+            rec.envelopes.any { it.type == Protocol.TYPE_TRANSFER_CANCEL },
+        )
+        assertEquals("the death was noticed at the next chunk boundary", 2, produced)
+        assertEquals("the last stage a dead session may report", "interrupted", stages.last())
+    }
 }

@@ -820,6 +820,14 @@ private fun TransfersSection(
                             "${parked.name}: ${parked.offset} of ${parked.size} bytes",
                             color = Palette.Muted,
                             style = MaterialTheme.typography.bodySmall,
+                            // The name and the two counts are longer than a narrow screen:
+                            // unweighted, this text ran to the edge and pushed the Resume
+                            // button past it, so the one action that continues an interrupted
+                            // send could not be reached. It is the button that matters here,
+                            // so the text gives way and the button stays.
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                         )
                         OutlinedButton(onClick = { runtime.resumeSend(parked.streamId) }) {
                             Text("Resume", color = Palette.Foreground)

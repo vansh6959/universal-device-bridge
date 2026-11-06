@@ -1315,6 +1315,10 @@ class UdbRuntime(private val context: Context) {
             wish = { connection.wishFor(streamId) },
             setWish = { value -> connection.postWish(streamId, value) },
             awaitControl = { wait -> awaitControl(connection, streamId, wait) },
+            // The session ending is its own fact, asked before the cancellation wish: a peer
+            // whose process was killed leaves provable bytes behind, and the send is then
+            // something the user may choose to resume rather than something they cancelled.
+            sessionGone = { !connection.socketOpen },
             resumeFrom = resumeFrom,
             onStage = { shown, proved ->
                 stage = shown
@@ -1447,7 +1451,13 @@ class UdbRuntime(private val context: Context) {
                 // user can make in this run. A cancel or a digest refusal keeps nothing,
                 // because there is nothing left to resume from.
                 val sessionDied = !connection.socketOpen
-                if (sessionDied && outcome.bytesSent > 0L && !outcome.reason.contains("cancel")) {
+                val endWord = if (sessionDied && outcome.bytesSent > 0L) "interrupted" else endStateOf(outcome.reason)
+                // One classification, used by the row, the log and the resume offer alike. It
+                // used to be three: the park was decided by whether the reason happened to
+                // contain the word "cancel", which a dead session did, so the sender kept
+                // nothing while the row went on to say `interrupted` - history and behaviour
+                // disagreeing in the same breath.
+                if (endWord == "interrupted") {
                     parkedSends[streamId] = ParkedSend(
                         deviceId = deviceId,
                         uri = uri,
@@ -1458,7 +1468,6 @@ class UdbRuntime(private val context: Context) {
                         offset = outcome.bytesSent,
                     )
                 }
-                val endWord = if (sessionDied && outcome.bytesSent > 0L) "interrupted" else endStateOf(outcome.reason)
                 journal.stage(streamId, deviceId, endWord, outcome.bytesSent, epoch, outcome.reason)
                 sending = SendingProgress(
                     deviceId = deviceId,
@@ -1484,7 +1493,7 @@ class UdbRuntime(private val context: Context) {
                 }
                 SessionLog.line(
                     "udb-transfer ts=${System.currentTimeMillis()} sid=${connection.sessionId} " +
-                        "stream=$streamId ev=${endStateOf(outcome.reason)}_send " +
+                        "stream=$streamId ev=${endWord}_send " +
                         "bytes=${outcome.bytesSent} reason=${outcome.reason}",
                 )
             }
