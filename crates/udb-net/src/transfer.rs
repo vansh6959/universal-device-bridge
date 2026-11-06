@@ -2341,14 +2341,16 @@ Some(why), 0, Some(p.generation))?)
 }
 
 /// Account for an ended-not-completed receive: keep the staged file only when the
-/// session died *and* a pause was confirmed on it, and say which of the three endings
-/// this was.
+/// session died *and* this side can say what the bytes it holds are, and say which of
+/// the three endings this was.
 ///
-/// The second half of that condition is what makes retention honest. A confirmed
-/// pause came with a length and a prefix digest this side proved, so the bytes left
-/// behind are accountable and a deliberate resume can check them. A transfer that
-/// died mid-stream has no such proof - it is half a file with nothing to say about
-/// itself, and M3's rule stands: nothing that looks complete survives a failure.
+/// Two proofs make retention honest, and neither is the sender's claim. A confirmed
+/// pause came with a length and a prefix digest this side proved before it answered.
+/// Since M5 a committed durable checkpoint is the same proof on its own - which is what
+/// #66's Test 4 found missing: a sender killed with nobody having pressed Pause fell
+/// through to a failure that deleted 12 MiB this side had already synced, digested and
+/// written to its database. A transfer that died before the first promise has neither
+/// proof, and M3's rule stands: nothing that looks complete survives a failure.
 #[allow(clippy::too_many_arguments)]
 async fn finish_failed<I: TransferIo + ?Sized>(
     io: &mut I,
@@ -2364,7 +2366,7 @@ async fn finish_failed<I: TransferIo + ?Sized>(
     checkpoints: Option<&DurableCheckpoints>,
     durable: &mut u64,
 ) {
-    let interrupted = session_lost(e) && pause_confirmed;
+    let interrupted = session_lost(e) && (pause_confirmed || *durable > 0);
     if let Some(f) = file.as_mut() {
         let _ = f.flush().await;
     }

@@ -3471,6 +3471,23 @@ fn staged_now(part: &Path, payload: &[u8], chunk: u64, stored: Vec<Checkpoint>) 
     }
 }
 
+/// Wait until the seam has committed a checkpoint at `offset`. A test that kills the session
+/// right after feeding bytes would otherwise be racing the durability seam, and the outcome it
+/// reports would depend on which of them won rather than on the rule under test.
+async fn wait_until_stored(ck: &Checkpoints, stream: u64, offset: u64) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if ck.stored(stream).iter().any(|c| c.offset >= offset) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "no checkpoint at {offset} was committed for stream {stream}; stored = {:?}",
+        ck.stored(stream)
+    );
+}
+
 #[tokio::test]
 async fn a_death_between_the_write_and_the_sync_leaves_an_uncommitted_tail() {
     let after = crash_at(123, EventPoint::BeforeSync, 3).await;
@@ -3981,3 +3998,84 @@ async fn a_transfer_that_cannot_record_completing_publishes_nothing() {
         "the checkpoint that proved the whole file arrived still stands"
     );
 }
+
+#[tokio::test]
+async fn a_sender_that_dies_without_a_pause_keeps_the_bytes_its_checkpoints_prove() {
+    // #66 Test 4, on the physical pair: the phone was sending, nobody ever pressed Pause, and
+    // the phone's process was killed. This PC committed three durable checkpoints - 12,582,912
+    // bytes the disk had taken and a digest covered - and then deleted the staged file, because
+    // `finish_failed` only treats a dead session as an interruption when a pause was confirmed.
+    // The pause is M4's proof; since M5 a committed checkpoint is the same proof on its own, and
+    // an unpaused transfer is the ordinary case. Android was fixed this way in `c62311f`; this is
+    // the Rust half, which that commit did not mirror.
+    let dir = tempfile::tempdir().unwrap();
+    let payload = binary_payload(64);
+    let sha = sha256_hex(&payload);
+    let dest = dir.path().join("unpaused-death.bin");
+    let part = dir.path().join("unpaused-death.bin.part");
+    let control = TransferControl::new();
+    let (mut client, server) = tls_pair().await;
+
+    let mut ck = seam(dir.path(), 140, &part, 16, Injected::Clean);
+    let opts = ReceiveOptions {
+        control: Some(control.clone()),
+        parked: None,
+        checkpoints: ck.cps.take(),
+    };
+    let begin = begin_payload(140, "unpaused-death.bin", payload.len() as u64, 8, &sha, 0);
+    let receive = spawn_receiving(server, begin, dest.clone(), opts);
+    read_accept(&mut client).await;
+    // Three chunks = 24 bytes. The 16-byte interval means one promise is already committed
+    // before the death, which is the whole point: there is a durable number to keep.
+    feed(&mut client, 140, &payload, 8, 0, 3).await;
+    wait_until_stored(&ck, 140, 16).await;
+
+    drop(client);
+    let err = receive.await.unwrap().expect_err("the sender's process is gone");
+    assert!(
+        matches!(err, NetError::Closed | NetError::Io(_)),
+        "{err:?}"
+    );
+
+    assert_eq!(
+        TransferStage::Interrupted,
+        control.status().stage,
+        "a vanished sender is not a failure that discards progress: {:?}",
+        control.status()
+    );
+    assert!(part.exists(), "the bytes a checkpoint covers are kept");
+    assert_eq!(
+        24,
+        std::fs::metadata(&part).unwrap().len(),
+        "and every byte that arrived is still there"
+    );
+    assert!(!dest.exists(), "a half file is never published");
+    let mut promised = ck
+        .stored(140)
+        .iter()
+        .map(|c| c.offset)
+        .collect::<Vec<_>>();
+    promised.sort();
+    assert_eq!(
+        vec![16, 24],
+        promised,
+        "the interruption promises what it is about to hand to a restart, before it reports"
+    );
+
+    // The point of keeping them: a restarted sender's resume has something to answer with.
+    match reconcile_staged(&staged_now(&part, &payload, 8, ck.stored(140))) {
+        StagedVerdict::Resumable {
+            offset,
+            prefix_sha256,
+            truncated,
+        } => {
+            assert_eq!(offset, 24, "the resume continues from the promise, not the pause");
+            assert_eq!(prefix_sha256, sha256_hex(&payload[..24]));
+            assert!(!truncated, "and the file already ends where the promise does");
+        }
+        other => panic!(
+            "a dead sender with a committed checkpoint must still be resumable: {other:?}"
+        ),
+    }
+}
+
