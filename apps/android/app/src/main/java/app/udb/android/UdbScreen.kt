@@ -655,7 +655,8 @@ private fun TransfersSection(
     grantNote: String?,
 ) {
     if (snapshot.incoming.isEmpty() && snapshot.received.isEmpty() &&
-        snapshot.transferNote == null && snapshot.sending == null && grantNote == null
+        snapshot.transferNote == null && snapshot.sending == null && grantNote == null &&
+        snapshot.resumableSends.isEmpty()
     ) {
         return
     }
