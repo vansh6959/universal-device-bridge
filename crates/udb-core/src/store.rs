@@ -88,15 +88,24 @@ impl DeviceRecord {
 /// against the file, not an instruction: `durable_offset` and `prefix_sha256` describe
 /// bytes that were synced *and* committed, which is the only offset recovery may resume
 /// from, and `source_identity` is what the source has to match before a resume starts.
-/// A `sent` row is the one row with no disk of its own to consult: while it is in flight
-/// its `durable_offset` is this side's write position, offered as a claim the receiver
-/// re-proves, and only the peer's verdict at completion makes it a proof.
+///
+/// A `sent` row is the one row with no disk of its own to consult, and its two offsets
+/// mean different things:
+/// - `received` is this side's write-position hint - the bytes it framed onto the session.
+///   Startup recovery reads it back as the number a restarted sender *offers*.
+/// - `durable_offset` is receiver-proven progress, and a sender may not invent it: it stays
+///   zero for the whole life of an in-flight send, because only the peer's checkpoints -
+///   which arrive on a `received` row - and the peer's final verdict prove bytes. A `sent`
+///   row whose `durable_offset` is non-zero has therefore been verified complete by the
+///   receiver, and holds the whole file.
 #[derive(Debug, Clone, Default)]
 pub struct TransferRecord {
     pub stream_id: u64,
     pub peer_id: String,
     pub name: String,
     pub size: i64,
+    /// For a `received` row, bytes this side took in. For a `sent` row, the write-position
+    /// hint described above - a claim toward the peer, never a position this device writes at.
     pub received: i64,
     pub file_sha256: String,
     pub direction: String,
@@ -107,6 +116,8 @@ pub struct TransferRecord {
     pub chunk_size: i64,
     pub part_path: String,
     pub dest_path: String,
+    /// Bytes proved durable *by the receiver* (a receive: its own synced checkpoints; a
+    /// send: the peer's verdict at completion, which is the whole file).
     pub durable_offset: i64,
     pub prefix_sha256: String,
     pub source_ref: String,

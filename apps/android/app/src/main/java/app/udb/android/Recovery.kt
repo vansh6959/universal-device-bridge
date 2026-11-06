@@ -103,7 +103,8 @@ sealed class Recovered {
          * restart that costs 8 MiB of transfer and one that costs the whole file again.
          *
          * Nothing is parked for a proof of zero bytes or a row with no staged file: either way
-         * there are no bytes here to append to, and the next offer is a fresh transfer.
+         * there are no bytes *here* to append to, and the next offer is a fresh transfer. That
+         * makes this the receiver's half only; a `sent` row is parked by [parkableSend].
          */
         fun parkable(): ParkedStaged? {
             if (offset <= 0L || record.partPath.isEmpty()) return null
@@ -119,6 +120,38 @@ sealed class Recovered {
                 prefixSha256 = prefixSha256,
             )
         }
+
+        /**
+         * What a restarted *sender* may re-announce, or null when this row cannot support even
+         * a hint.
+         *
+         * A send owns no staged file, so there is nothing here to prove against the disk: the
+         * whole claim is the write-position hint, plus the two facts the pass just re-checked on
+         * this side - that the source is still reachable and still hashes to what was announced.
+         * Without this the sender restarts, proves its own source, logs `ev=resumable` and then
+         * has nothing to hand its Resume control, so the offer dies in the log line and the user
+         * re-sends a whole file the peer partly holds.
+         *
+         * The receiver answers this offer with the offset it can prove on *its* disk, and that
+         * answer - never [offset] - is where the continuing send starts. Mirrors Rust's
+         * `restore::parked_send`.
+         */
+        fun parkableSend(): ParkedSendOffer? {
+            if (record.direction != "sent") return null
+            if (record.sourceRef.isEmpty() || record.fileSha256.isEmpty()) return null
+            if (offset <= 0L || offset > record.size.coerceAtLeast(0L)) return null
+            return ParkedSendOffer(
+                streamId = record.streamId,
+                peerId = record.peerId,
+                name = record.name,
+                size = record.size,
+                chunkSize = record.chunkSize,
+                fileSha256 = record.fileSha256,
+                sourceRef = record.sourceRef,
+                hint = offset,
+                generation = record.generation,
+            )
+        }
     }
 
     data class Settled(
@@ -130,6 +163,25 @@ sealed class Recovered {
 
     data class Skipped(val streamId: Long, val peerId: String) : Recovered()
 }
+
+/**
+ * What a restarted sender may re-announce: the same stream the peer knows this file by, the
+ * document to reopen, and the offset this side means to *offer*.
+ *
+ * `hint` is a claim toward the receiver, never a position this device writes at, and it is not
+ * durability: a `sent` row's `durableOffset` stays at zero until the peer's verdict arrives.
+ */
+data class ParkedSendOffer(
+    val streamId: Long,
+    val peerId: String,
+    val name: String,
+    val size: Long,
+    val chunkSize: Long,
+    val fileSha256: String,
+    val sourceRef: String,
+    val hint: Long,
+    val generation: Long,
+)
 
 data class Report(val outcomes: List<Recovered>)
 
@@ -184,13 +236,22 @@ object Recovery {
             // Everything after this belongs to a pass that owns the row, and every write it
             // makes is a compare-and-set from `recovering`, so a second actor cannot collide.
             if (record.direction == "sent") {
+                // A send has no disk of its own to reconcile. What it has is a hint - the bytes
+                // this side framed, kept in `received` - and one thing this side can still
+                // prove: that the source is reachable and still hashes to what was announced.
+                val hint = record.received.coerceAtLeast(0L)
                 val reason = sources.validate(record)
-                if (reason == null) {
-                    finishResumable(rows, record, record.durableOffset.coerceAtLeast(0L),
-                        record.prefixSha256, false, now, outcomes)
-                } else {
-                    settle(rows, record, STATUS_RECOVERING, STATUS_RECOVERY_REQUIRED, 0L, "",
-                        reason, now, outcomes)
+                when {
+                    reason != null -> settle(rows, record, STATUS_RECOVERING, STATUS_RECOVERY_REQUIRED,
+                        0L, "", reason, now, outcomes)
+                    hint > record.size.coerceAtLeast(0L) -> settle(rows, record, STATUS_RECOVERING,
+                        STATUS_RECOVERY_REQUIRED, 0L, "",
+                        "this side recorded bytes past the end of the file it was sending, so " +
+                            "no resume can be offered", now, outcomes)
+                    hint <= 0L -> settle(rows, record, STATUS_RECOVERING, STATUS_RECOVERY_REQUIRED,
+                        0L, "", "nothing of this file had been sent when it stopped, so it has " +
+                        "to start over", now, outcomes)
+                    else -> finishResumable(rows, record, hint, "", false, true, now, outcomes)
                 }
                 continue
             }
@@ -224,7 +285,8 @@ object Recovery {
         )
         when (verdict) {
             is StagedVerdict.Resumable -> finishResumable(
-                rows, record, verdict.offset, verdict.prefixSha256, verdict.truncated, now, outcomes,
+                rows, record, verdict.offset, verdict.prefixSha256, verdict.truncated, false,
+                now, outcomes,
             )
             is StagedVerdict.Unusable -> settle(
                 rows, record, STATUS_RECOVERING, STATUS_RECOVERY_REQUIRED, 0L, "", verdict.reason,
@@ -296,10 +358,15 @@ object Recovery {
 
     private fun finishResumable(
         rows: TransferRows, record: TransferRecord, offset: Long, prefixSha256: String,
-        truncated: Boolean, now: Long, outcomes: MutableList<Recovered>,
+        truncated: Boolean, offerOnly: Boolean, now: Long, outcomes: MutableList<Recovered>,
     ) {
+        // `offerOnly` is the sender's case: the offset is a hint this side may offer but
+        // cannot prove, so it reaches the application in the outcome and not the row's
+        // durable column. A receive's offset is the opposite - the pass just re-hashed those
+        // exact bytes - and lands in the row as the durability it re-derived.
         val won = rows.resolveRecovery(record.streamId, record.peerId, STATUS_RECOVERING,
-            TrustSql.STATUS_INTERRUPTED, offset, prefixSha256, "", now)
+            TrustSql.STATUS_INTERRUPTED, if (offerOnly) 0L else offset,
+            if (offerOnly) "" else prefixSha256, "", now)
         outcomes.add(
             if (won) Recovered.Resumable(record, offset, prefixSha256, truncated)
             else Recovered.Skipped(record.streamId, record.peerId)

@@ -268,8 +268,14 @@ class TransferJournalTest {
             record.partPath,
         )
         assertEquals(
-            "the offset this side framed is a claim toward the receiver, not a position to write at",
+            "the offset this side framed is kept as its own write-position hint",
             16L,
+            record.received,
+        )
+        assertEquals(
+            "and is never recorded as durability: only the receiver proves bytes, and a " +
+                "sender stages none",
+            0L,
             record.durableOffset,
         )
         assertEquals("a send in flight is a row a restart has to account for", TrustSql.STATUS_RECEIVING, record.status)
@@ -386,17 +392,19 @@ class TransferJournalTest {
     @Test
     fun aCompletedSendRecordsTheWholeFileAsProvedRatherThanWhereItBegan() {
         // Mirrors the desktop's `a_completed_send_records_the_whole_file_as_proved_rather_than_
-        // where_it_began`. A sender stages nothing, so no checkpoint seam ever advances its
-        // durable offset - which is honest mid-flight and wrong at the end, because the peer's
-        // verdict on every byte is the one proof a sender is actually handed.
+        // where_it_began`. A sender stages nothing, so nothing it frames is a promise: the hint
+        // lives in `received` and `durableOffset` stays at zero through the whole attempt. The
+        // peer's verdict at the end is the one proof a sender is handed, and that - not the
+        // hint - is what the row then records as proved.
         val journal = journal()
         journal.sending(sentOffer(700, sha(payload())))
-        assertEquals("the row starts at what this side had written", 16L, row(700).durableOffset)
+        assertEquals("the row starts with the hint and no proof", 16L, row(700).received)
+        assertEquals("and nothing whatever claimed as durable", 0L, row(700).durableOffset)
 
         assertTrue(journal.stage(700, peer, "transferring", 40L, 0L, null))
         assertEquals(
             "bytes this side wrote are not bytes anybody vouched for",
-            16L,
+            0L,
             row(700).durableOffset,
         )
         assertEquals("while the write position does move", 40L, row(700).received)
@@ -415,10 +423,35 @@ class TransferJournalTest {
             done.prefixSha256,
         )
 
-        // A send that ended any other way keeps the understated number: nothing was vouched
-        // for, so nothing may be claimed.
+        // A send that ended any other way keeps nothing proved: a hint is not a receipt.
         journal.sending(sentOffer(701, sha(payload())))
         assertTrue(journal.stage(701, peer, "failed", 24L, 0L, "peer went away"))
-        assertEquals("a failed send proves nothing", 16L, row(701).durableOffset)
+        assertEquals("a failed send proves nothing", 0L, row(701).durableOffset)
+        assertEquals("while the hint says how far this side got", 24L, row(701).received)
+    }
+
+    @Test
+    fun aResumedSendThatFramedNothingDoesNotUndoTheHintItWasOffered() {
+        // Mirrors the desktop's `a_failed_resume_attempt_does_not_burn_the_hint_it_was_
+        // offered`. The write-position hint is cumulative across attempts: a resumed send that
+        // dies at the acceptance framed nothing of its own, and recording that zero would tell
+        // the next startup there is nothing to resume while the peer still holds the bytes.
+        val journal = journal()
+        journal.sending(sentOffer(702, sha(payload())))
+        assertTrue(journal.stage(702, peer, "interrupted", 16L, 1L, "the session went away"))
+        assertEquals(16L, row(702).received)
+
+        journal.sending(sentOffer(702, sha(payload())).copy(proven = 16L))
+        assertTrue(journal.stage(702, peer, "interrupted", 0L, 1L, "the peer never answered"))
+        assertEquals(
+            "an attempt that framed nothing leaves the earlier bytes on the record",
+            16L,
+            row(702).received,
+        )
+        assertEquals("and it is still not durability", 0L, row(702).durableOffset)
+
+        // Bytes past the hint do extend it - the rule is monotone, not frozen.
+        assertTrue(journal.stage(702, peer, "interrupted", 40L, 1L, "gone again"))
+        assertEquals(40L, row(702).received)
     }
 }

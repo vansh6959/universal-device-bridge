@@ -320,11 +320,28 @@ class UdbRuntime(private val context: Context) {
                     // sender's honest resume as an unknown transfer and loses the whole file.
                     val parked = outcome.parkable()
                     if (parked != null) parkedReceives[outcome.record.streamId] = parked
+                    // The sender's half: a restarted app has the stream id, the document and
+                    // the hint, which is exactly what its Resume control needs. Parking only the
+                    // receiver's shape leaves a restarted sender with a row it can prove and no
+                    // way to offer it, so the user re-sends bytes the peer already holds.
+                    val offered = outcome.parkableSend()
+                    if (offered != null) {
+                        parkedSends[offered.streamId] = ParkedSend(
+                            deviceId = offered.peerId,
+                            uri = android.net.Uri.parse(offered.sourceRef),
+                            name = offered.name,
+                            size = offered.size,
+                            sha256 = offered.fileSha256,
+                            chunkSize = offered.chunkSize.toInt(),
+                            offset = offered.hint,
+                        )
+                    }
                     SessionLog.line(
-                        "udb-restore ts=${System.currentTimeMillis()} ev=resumable " +
-                            "stream=${outcome.record.streamId} peer=${outcome.record.peerId} " +
+                        "udb-restore ts=${System.currentTimeMillis()} " +
+                            (if (offered != null) "ev=resumable_send" else "ev=resumable") +
+                            " stream=${outcome.record.streamId} peer=${outcome.record.peerId} " +
                             "offset=${outcome.offset} truncated=${outcome.truncated} " +
-                            "parked=${if (parked != null) "yes" else "no"}",
+                            "parked=${if (offered != null) "yes" else if (parked != null) "yes" else "no"}",
                     )
                 }
 
@@ -1219,6 +1236,12 @@ class UdbRuntime(private val context: Context) {
             stream.use { TransferSender.digestOf(it) }
         } catch (e: Exception) {
             transferNote = "Could not read $safeName: ${e.message}"
+            // Only a resumed send has a row to settle. A fresh one has nothing recorded yet,
+            // and a resume whose document is unreadable must not leave that row `interrupted`
+            // and offered again at every startup.
+            if (resumeStreamId != 0L) {
+                journal.refuse(streamId, deviceId, e.message ?: "the document could not be read")
+            }
             sending = SendingProgress(
                 deviceId = deviceId,
                 name = safeName,

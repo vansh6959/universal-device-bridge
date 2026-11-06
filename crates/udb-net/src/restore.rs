@@ -145,6 +145,10 @@ pub enum Recovered {
 /// answers the peer's honest resume with "no paused transfer with that id to resume" - the
 /// difference between a restart that costs 8 MiB of transfer and one that costs the whole file.
 ///
+/// This is the receiver's half only. A `sent` row owns no staged file, so parking one is
+/// [`parked_send`]'s job; handing this function a sent row yields `None`, correctly, because
+/// there are no bytes *here* to append to.
+///
 /// Mirrors Kotlin's `Recovered.Resumable.parkable()`.
 pub fn parkable(record: &TransferRecord, offset: u64, prefix_sha256: &str) -> Option<ParkedReceive> {
     if offset == 0 || record.part_path.is_empty() {
@@ -166,6 +170,65 @@ pub fn parkable(record: &TransferRecord, offset: u64, prefix_sha256: &str) -> Op
         written: offset,
         prefix_sha256: prefix_sha256.to_string(),
     })
+}
+
+/// What a restarted sender may re-announce: the same stream the peer knows this file by, the
+/// source to reopen, and the offset this side means to *offer*.
+///
+/// A send owns no staged file, so there is nothing here to prove against the disk: the whole
+/// claim is the write-position hint, plus the two facts recovery just re-checked on this side
+/// before calling - that the source still exists and still hashes to what was announced. The
+/// receiver answers the offer with the offset it can prove on *its* disk, and that answer, not
+/// this number, is where the continuing send starts.
+///
+/// Returns `None` when the row cannot support even a hint: no row for a sender, a source this
+/// side cannot name, a hint past the end of a file it cannot have framed, or an offset of zero,
+/// which is a fresh transfer rather than a resume.
+///
+/// Mirrors Kotlin's `Recovered.Resumable.parkableSend()`.
+pub fn parked_send(record: &TransferRecord, hint: u64) -> Option<ParkedSend> {
+    if record.direction != "sent" || record.source_ref.is_empty() || record.file_sha256.is_empty()
+    {
+        return None;
+    }
+    let size = u64::try_from(record.size).ok()?;
+    let chunk_size = u64::try_from(record.chunk_size).ok()?;
+    let generation = u64::try_from(record.generation).ok()?;
+    if hint == 0 || hint > size {
+        return None;
+    }
+    Some(ParkedSend {
+        stream_id: record.stream_id,
+        peer_id: record.peer_id.clone(),
+        name: record.name.clone(),
+        size,
+        chunk_size,
+        file_sha256: record.file_sha256.clone(),
+        source_ref: record.source_ref.clone(),
+        // The pass's own hint. `record.durable_offset` is deliberately not consulted: a sender
+        // has no receiver-proven bytes to name until the peer's verdict arrives, and offering
+        // the hint under the *receiver's* authority is exactly the confusion this row shape
+        // exists to prevent.
+        hint,
+        generation,
+    })
+}
+
+/// What a restarted sender may re-announce: the same stream the peer knows the file by, the
+/// source to reopen, and the offset this side means to offer as its claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParkedSend {
+    pub stream_id: u64,
+    pub peer_id: String,
+    pub name: String,
+    pub size: u64,
+    pub chunk_size: u64,
+    pub file_sha256: String,
+    pub source_ref: String,
+    /// The sender's own write-position hint. A claim toward the receiver, never a position
+    /// this device writes at: the resume starts from whatever the receiver answers.
+    pub hint: u64,
+    pub generation: u64,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -203,9 +266,41 @@ pub fn run(store: &Store, now: i64, sources: &dyn Sources) -> Result<Report> {
         // Everything after this line is a pass that owns the row, and every write it makes
         // is a compare-and-set from `recovering`, so a second actor cannot collide with it.
         if record.direction == "sent" {
+            // A send has no disk of its own to reconcile. What it has is a hint - the bytes
+            // this side framed, kept in `received` - and one thing this side can still prove:
+            // that the source is present, whole, and hashes to what the peer was told.
+            let hint = record.received.max(0) as u64;
+            let size = record.size.max(0) as u64;
             match sources.validate(&record) {
-                Ok(()) => finish_resumable(store, &record, record.durable_offset.max(0) as u64,
-                                          &record.prefix_sha256, false, now, &mut report)?,
+                // The hint is offered, never honoured as a position: the receiver's answer
+                // to the resume decides where bytes restart. Nothing is recorded as durable,
+                // because a pass on this side cannot prove anything about the peer's disk.
+                Ok(()) if hint > 0 && hint <= size => finish_resumable(
+                    store, &record, hint, "", false, true, now, &mut report,
+                )?,
+                Ok(()) if hint > size => settle(
+                    store,
+                    &record,
+                    store::STATUS_RECOVERING,
+                    STATUS_RECOVERY_REQUIRED,
+                    0,
+                    "",
+                    "this side recorded bytes past the end of the file it was sending, so no \
+                     resume can be offered",
+                    now,
+                    &mut report,
+                )?,
+                Ok(()) => settle(
+                    store,
+                    &record,
+                    store::STATUS_RECOVERING,
+                    STATUS_RECOVERY_REQUIRED,
+                    0,
+                    "",
+                    "nothing of this file had been sent when it stopped, so it has to start over",
+                    now,
+                    &mut report,
+                )?,
                 Err(reason) => settle(
                     store,
                     &record,
@@ -464,7 +559,7 @@ fn resolve_received(
     };
     match reconcile_staged(&staged) {
         StagedVerdict::Resumable { offset, prefix_sha256, truncated } => {
-            finish_resumable(store, record, offset, &prefix_sha256, truncated, now, report)
+            finish_resumable(store, record, offset, &prefix_sha256, truncated, false, now, report)
         }
         StagedVerdict::Unusable { reason } => settle(
             store,
@@ -567,12 +662,19 @@ fn digest_of(path: &Path) -> std::io::Result<String> {
 
 /// Put the row back where a deliberate resume can find it, with the offset and digest the
 /// disk just reproduced rather than the pair it was woken up with.
+///
+/// `offer_only` is the sender's case: the offset is a hint this side may *offer* but cannot
+/// prove, so it goes to the application in the outcome and not into the row's durable
+/// column. A receive's offset is the opposite - the pass re-hashed those exact bytes - and
+/// lands in the row as the durability it just re-derived.
+#[allow(clippy::too_many_arguments)] // it mirrors `resolve_recovery`, bind for bind
 fn finish_resumable(
     store: &Store,
     record: &TransferRecord,
     offset: u64,
     prefix_sha256: &str,
     truncated: bool,
+    offer_only: bool,
     now: i64,
     report: &mut Report,
 ) -> Result<()> {
@@ -581,8 +683,8 @@ fn finish_resumable(
         &record.peer_id,
         store::STATUS_RECOVERING,
         STATUS_INTERRUPTED,
-        offset as i64,
-        prefix_sha256,
+        if offer_only { 0 } else { offset as i64 },
+        if offer_only { "" } else { prefix_sha256 },
         "",
         now,
     )?;

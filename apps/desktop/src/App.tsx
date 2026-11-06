@@ -474,8 +474,23 @@ export default function App() {
     void loadHistory();
     let unlisten: UnlistenFn | null = null;
     let cancelled = false;
+    // A send this PC stopped before it was restarted belongs to no live transfer, so nothing
+    // would render the card its Resume lives on. It is asked for whenever the history is
+    // re-read - which is how the recovery pass says it has finished - rather than assumed to
+    // have arrived before this page was listening.
+    const adoptResumableSend = () =>
+      invoke<TransferUpdate | null>("resumable_send")
+        .then((offer) => {
+          if (cancelled || !offer) return;
+          setTransfer((current) => (current ? current : offer));
+        })
+        .catch(() => {});
+    adoptResumableSend();
     listen<HistoryRow[]>("udb-history", () => {
-      if (!cancelled) void loadHistory();
+      if (!cancelled) {
+        void loadHistory();
+        adoptResumableSend();
+      }
     }).then((fn) => {
       if (cancelled) fn();
       else unlisten = fn;

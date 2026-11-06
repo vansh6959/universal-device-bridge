@@ -31,9 +31,11 @@ data class Accepted(
     val generation: Long,
 )
 
-/** What this device promised to send. [proven] is a claim toward the receiver, never a
- * position this device writes at: the receiver answers a resume with its own offset, and
- * that answer is the only number a continuing send is started from. */
+/** What this device promised to send. [proven] is this side's own write position, and the row
+ * keeps it as exactly that: it lands in `received`, never in `durableOffset`. It is a claim
+ * toward the receiver, not a position this device writes at and not durability - the receiver
+ * answers a resume with its own offset, and that answer is the only number a continuing send
+ * is started from. */
 data class Sent(
     val peerId: String,
     val streamId: Long,
@@ -124,7 +126,13 @@ class TransferJournal(private val rows: JournalRows) {
 
     /** Record an outgoing transfer. It names the document rather than a staged file, because
      * this side stages nothing, and there is therefore no partial of ours for a sweep to
-     * consider. */
+     * consider.
+     *
+     * `Sent.proven` is kept as what it is: this side's write position, recorded in `received`
+     * as the hint startup recovery will offer. `durableOffset` stays at zero for the whole
+     * life of an in-flight send, because nothing this device framed has been proved on
+     * anybody's disk. Only the peer's verdict - which [stage] records as the whole file -
+     * gives a sent row a durable offset. */
     fun sending(offer: Sent) {
         val now = nowSeconds()
         rows.putTransfer(
@@ -141,7 +149,7 @@ class TransferJournal(private val rows: JournalRows) {
                 chunkSize = offer.chunkSize,
                 partPath = "",
                 destPath = offer.destPath,
-                durableOffset = offer.proven,
+                durableOffset = 0L,
                 prefixSha256 = "",
                 sourceRef = offer.sourceRef,
                 protocolVersion = PairingEngine.PROTOCOL_VERSION.toLong(),
@@ -184,11 +192,20 @@ class TransferJournal(private val rows: JournalRows) {
         }
         if (existing.status == TrustSql.STATUS_COMPLETED && wanted != TrustSql.STATUS_COMPLETED) return true
         val now = nowSeconds()
-        // A completed send is the peer's verdict on every byte of the file, and it is the only
-        // durability a sender is ever handed: this side stages nothing, so no checkpoint seam
-        // advances its offset. Left alone, the row of a finished transfer keeps claiming the
-        // offset its first attempt happened to start from - a number no disk vouched for -
-        // and history then shows that as what was proved. Mirrors `write_stage` on the desktop.
+        // For a `sent` row `received` is the write-position hint a restart will offer, and it is
+        // cumulative across attempts: a resumed send that dies at the acceptance has framed
+        // nothing *itself*, and writing that zero over the hint would settle a row the peer
+        // still holds bytes for. A receive's count is this side's own bytes and moves freely in
+        // both directions, because its truth is the staged file rather than a claim.
+        val received = if (existing.direction == "sent") {
+            maxOf(existing.received, bytes)
+        } else {
+            bytes
+        }
+        // The peer's verdict on every byte of the file is the only durability a sender is ever
+        // handed, and that verdict is the whole file. Nothing else moves a sent row's durable
+        // offset off zero - not the hint, and no mid-flight byte count. Mirrors `write_stage`
+        // on the desktop.
         val proved = existing.direction == "sent" &&
             wanted == TrustSql.STATUS_COMPLETED &&
             existing.size > 0L &&
@@ -197,7 +214,7 @@ class TransferJournal(private val rows: JournalRows) {
         rows.putTransfer(
             existing.copy(
                 status = wanted,
-                received = bytes,
+                received = received,
                 durableOffset = if (proved) existing.size else existing.durableOffset,
                 prefixSha256 = if (proved) existing.fileSha256 else existing.prefixSha256,
                 generation = if (generation != 0L) generation else existing.generation,
@@ -206,6 +223,30 @@ class TransferJournal(private val rows: JournalRows) {
                 cancelledAt = if (wanted == TrustSql.STATUS_CANCELLED && existing.cancelledAt == 0L) now else existing.cancelledAt,
             ),
             now,
+        )
+        return true
+    }
+
+    /**
+     * Take a row out of the resumable states for good, and say which proof was missing.
+     *
+     * A resume that cannot even be attempted - the document cannot be opened, the grant is
+     * gone, the peer has no record of the stream - has to become a state rather than a toast
+     * message: a row left `interrupted` is offered again at every startup, and the screen
+     * keeps a Resume button for a transfer that cannot run. Mirrors `refuse` on the desktop.
+     */
+    fun refuse(streamId: Long, peerId: String, reason: String): Boolean {
+        val existing = rows.getTransfer(streamId, peerId) ?: return false
+        rows.putTransfer(
+            existing.copy(
+                status = STATUS_RECOVERY_REQUIRED,
+                reason = reason,
+                // The write-position hint is left as it was: it records what this side did,
+                // and withdrawing a claim the peer never honoured would rewrite history.
+                durableOffset = 0L,
+                prefixSha256 = "",
+            ),
+            nowSeconds(),
         )
         return true
     }

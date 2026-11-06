@@ -6,6 +6,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
@@ -22,6 +23,17 @@ import java.nio.file.Files
  * for a complete one.
  */
 class TransferReceiverTest {
+
+    /**
+     * `SessionLog.sink` is one global, and its default writes to `android.util.Log`, which a
+     * JVM test cannot reach. Every other suite here captures it in a `@Before`; this class did
+     * not, so it passed only while some earlier class happened to leave the sink captured -
+     * and the two tests that log a refusal failed the moment the order changed.
+     */
+    @Before
+    fun captureSessionLog() {
+        SessionLog.sink = { }
+    }
 
     private fun dir(): File = Files.createTempDirectory("udb-recv").toFile().apply { deleteOnExit() }
 
@@ -467,5 +479,87 @@ class TransferReceiverTest {
         val verified = outcome as? TransferOutcome.Verified
         assertNotNull("a foreign chunk must not fail this file: $outcome", verified)
         assertArrayEquals(payload, File(directory, "kept.bin").readBytes())
+    }
+
+    // ------------------------------------------------------ a peer that dies is not a cancel
+
+    @Test
+    fun aSenderWhoseProcessDiedIsAnInterruptionAndNotACancellation() {
+        // The application's `cancelled` predicate answers true the moment the session state
+        // drops, which is exactly what a killed sender does. #66's Test 3 caught this on the
+        // receiving half: the phone wrote `ev=cancelled reason=cancelled by sender`, parked
+        // nothing and left 8,388,608 proved bytes unresumable - while its own journal row said
+        // `cancelled`, a state the sweep deletes the partial of. A dead process is not a person
+        // who pressed cancel, and the sender side already asks `sessionGone` first for this
+        // reason (`513c245`).
+        val payload = ByteArray(32) { (it % 11).toByte() }
+        val queue = ArrayDeque<Protocol.Chunk>()
+        // Four of eight chunks arrive; then the sender is gone and nothing more ever comes.
+        payload.toList().chunked(4).map { it.toByteArray() }.take(4).forEachIndexed { i, piece ->
+            queue.add(
+                Protocol.decodeChunk(
+                    Protocol.encodeChunk(7, i.toLong(), (i * 4).toLong(), false, piece)
+                )
+            )
+        }
+        val directory = dir()
+        val outcome = TransferReceiver(directory).receiveChunks(
+            offer(name = "dying.bin", size = 32, chunkSize = 4, sha = shaHex(payload)),
+            poll = { queue.removeFirstOrNull() },
+            cancelled = { true },
+            out = {},
+            idleTimeoutMillis = 400,
+            sessionGone = { true },
+        )
+        val interrupted = outcome as? TransferOutcome.Interrupted
+        assertNotNull(
+            "a peer whose process died must leave resumable bytes, not a cancellation: $outcome",
+            interrupted,
+        )
+        interrupted!!
+        assertEquals("the bytes that really arrived are the resume offset", 16L, interrupted.written)
+        assertEquals(16L, interrupted.parked.written)
+        assertEquals(
+            "and the parked proof is the digest of exactly those bytes",
+            shaHex(payload.sliceArray(0 until 16)),
+            interrupted.parked.prefixSha256,
+        )
+        assertTrue(
+            "the staged file stays, because a resume appends to it",
+            interrupted.parked.partFile.isFile,
+        )
+        assertEquals(16L, interrupted.parked.partFile.length())
+        assertFalse(
+            "nothing is published from a half file",
+            File(directory, "dying.bin").exists(),
+        )
+    }
+
+    @Test
+    fun aRealCancellationStillCancelsWhenTheSessionIsAlive() {
+        // The other half of the same rule: a press on this screen, or a cancel frame from a
+        // peer that is still connected, is a cancellation and keeps nothing. Ordering the two
+        // facts wrongly in either direction costs the user either their choice or their bytes.
+        val payload = ByteArray(32) { (it % 13).toByte() }
+        val queue = ArrayDeque<Protocol.Chunk>()
+        payload.toList().chunked(4).map { it.toByteArray() }.take(2).forEachIndexed { i, piece ->
+            queue.add(
+                Protocol.decodeChunk(
+                    Protocol.encodeChunk(7, i.toLong(), (i * 4).toLong(), false, piece)
+                )
+            )
+        }
+        val outcome = TransferReceiver(dir()).receiveChunks(
+            offer(name = "cancelled.bin", size = 32, chunkSize = 4, sha = shaHex(payload)),
+            poll = { queue.removeFirstOrNull() },
+            cancelled = { true },
+            out = {},
+            idleTimeoutMillis = 400,
+            sessionGone = { false },
+        )
+        val failed = outcome as? TransferOutcome.Failed
+        assertNotNull("a live session and a cancel wish is a cancellation: $outcome", failed)
+        failed!!
+        assertTrue(failed.reason, failed.reason.contains("cancel"))
     }
 }

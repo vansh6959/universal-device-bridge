@@ -535,7 +535,13 @@ pub fn sanitize_transfer_name(raw: &str) -> String {
 
 /// Hash a file by reading a fixed buffer at a time, so a 4 GiB file costs the
 /// same memory as a 4 KiB one.
-async fn hash_file(path: &Path) -> Result<String> {
+///
+/// Public because the application needs this digest *before* it writes the row that a restart
+/// will revalidate: an engine-private hash meant the announced digest could only be recorded
+/// after the peer's verdict, so a sender killed mid-transfer had no digest on its row and
+/// startup recovery had to refuse it. The engine still hashes for itself - that pass is what
+/// the announcement carries - and a resume re-proves the source again.
+pub async fn hash_file(path: &Path) -> Result<String> {
     let mut file = File::open(path).await?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; DEFAULT_CHUNK_SIZE as usize];

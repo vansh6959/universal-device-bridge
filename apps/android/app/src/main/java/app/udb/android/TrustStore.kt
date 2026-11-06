@@ -75,6 +75,16 @@ data class PairingAudit(
  * `durableOffset` is the only offset here that recovery may use, and `prefixSha256` is its
  * proof: they arrive as a pair or not at all. `received` may legitimately run ahead of it
  * after a crash - that is the uncommitted tail, and it is discarded rather than resumed.
+ *
+ * A `sent` row is the one row with no disk of its own to consult, and its two offsets mean
+ * different things:
+ * - `received` is this side's write-position hint - the bytes it framed onto the session.
+ *   Startup recovery reads it back as the number a restarted sender *offers*.
+ * - `durableOffset` is receiver-proven progress, and a sender may not invent it: it stays
+ *   zero for the whole life of an in-flight send, because only the peer's checkpoints (which
+ *   arrive on a `received` row) and the peer's final verdict prove bytes. A `sent` row whose
+ *   `durableOffset` is non-zero has therefore been verified complete by the receiver, and
+ *   holds the whole file.
  */
 data class TransferRecord(
     val streamId: Long,

@@ -33,9 +33,11 @@ pub struct Accepted {
     pub generation: u64,
 }
 
-/// What this side promised to send. The offset here is a claim toward the receiver, never a
-/// position this device writes at: the receiver answers a resume with its own offset, and
-/// that answer is the only number a continuing send is started from.
+/// What this side promised to send. `proven` is this device's own write position, and it
+/// travels to the journal as a *hint*: it lands in `received` and never in `durable_offset`,
+/// because while a send is in flight this device has proved nothing about anybody's disk.
+/// The receiver answers a resume with its own offset, and that answer is the only number a
+/// continuing send is started from.
 #[derive(Debug, Clone)]
 pub struct Sent {
     pub peer_id: String,
@@ -49,6 +51,7 @@ pub struct Sent {
     pub source_ref: String,
     /// The peer's chosen destination, recorded for history. This side owns no path to it.
     pub dest_path: String,
+    /// Bytes this side had framed when the row was written - a hint, recorded as one.
     pub proven: u64,
     pub generation: u64,
 }
@@ -137,11 +140,12 @@ impl Journal {
     /// the source file rather than a staged one, because a sender stages nothing, and there
     /// is therefore no partial of ours for a cleanup to consider.
     ///
-    /// `Sent.proven` is this side's own write position, and while the transfer is in flight
-    /// that is what the row's `durable_offset` holds: recovery offers it to the peer as a
-    /// claim, and the receiver re-proves it against its own disk before a byte moves. It is
-    /// not a promise this device can keep, and `write_stage` replaces it with the whole file
-    /// the moment the peer's verdict says the file arrived.
+    /// `Sent.proven` is this side's own write position, and the row keeps it as exactly that:
+    /// it lands in `received`, where startup recovery reads it back as the hint a restarted
+    /// sender offers. `durable_offset` stays at zero, because nothing this device framed has
+    /// been proved on anybody's disk. Only the peer's final verdict - recorded by
+    /// `write_stage` when a send completes - gives a sent row a durable offset, and it gives
+    /// it the whole file.
     pub fn sending(&self, offer: &Sent) -> Result<(), NetError> {
         let now = now_seconds();
         let record = TransferRecord {
@@ -157,7 +161,7 @@ impl Journal {
             chunk_size: offer.chunk_size as i64,
             part_path: String::new(),
             dest_path: offer.dest_path.clone(),
-            durable_offset: offer.proven as i64,
+            durable_offset: 0,
             prefix_sha256: String::new(),
             source_ref: offer.source_ref.clone(),
             source_identity: String::new(),
@@ -191,6 +195,37 @@ impl Journal {
             Err(why) => {
                 eprintln!(
                     "udb-journal ts={} stream={stream_id} ev=digest_failed why={why}",
+                    now_seconds()
+                );
+                false
+            }
+        }
+    }
+
+    /// Take a row out of the resumable states for good, and say which proof was missing.
+    ///
+    /// This is the state a transfer lands in when a resume cannot even be attempted - the
+    /// source cannot be opened, the grant is gone, the peer has no record of the stream. A
+    /// stage word cannot express it, because every word in `status_for` describes a transfer
+    /// this side might still continue, and a row like this must not be offered again at the
+    /// next startup. The write-position hint is left exactly as it was: it is history, and
+    /// withdrawing a claim nobody honoured would rewrite what this side actually did.
+    pub fn refuse(&self, stream_id: u64, peer_id: &str, reason: &str) -> bool {
+        let written = || -> Result<bool, NetError> {
+            let store = self.locked()?;
+            let Some(mut record) = store.get_transfer(stream_id, peer_id)? else {
+                return Ok(false);
+            };
+            record.status = store::STATUS_RECOVERY_REQUIRED.into();
+            record.reason = reason.into();
+            store.put_transfer(&record, now_seconds())?;
+            Ok(true)
+        };
+        match written() {
+            Ok(wrote) => wrote,
+            Err(why) => {
+                eprintln!(
+                    "udb-journal ts={} stream={stream_id} ev=refuse_failed why={why}",
                     now_seconds()
                 );
                 false
@@ -244,12 +279,21 @@ impl Journal {
             return Ok(true);
         }
         record.status = wanted.into();
-        record.received = bytes as i64;
-        // A completed send is the peer's verdict on every byte of the file, and it is the only
-        // durability a sender is ever handed: this side stages nothing, so no checkpoint seam
-        // advances its offset. Left alone, the row of a finished transfer keeps claiming the
-        // offset its first attempt happened to start from - a number no disk vouched for - and
-        // history then shows that as what was proved.
+        // For a `sent` row `received` is the write-position hint a restart will offer, and it
+        // is cumulative across attempts: a resumed send that dies at the acceptance has
+        // framed nothing *itself*, and writing that zero over the hint would settle a row the
+        // peer still holds bytes for. A receive's count is this side's own bytes and moves
+        // freely in both directions, because its truth is the staged file rather than a claim.
+        record.received = if record.direction == "sent" {
+            record.received.max(bytes as i64)
+        } else {
+            bytes as i64
+        };
+        // The peer's verdict on every byte of the file is the only durability a sender is
+        // ever handed: this side stages nothing, so no checkpoint seam advances its offset,
+        // and the write-position hint in `received` is never copied into `durable_offset`.
+        // A *finished* send whose row still says "0 proved" would be a lie in the other
+        // direction, so the verdict lands here as the whole file.
         if wanted == store::STATUS_COMPLETED
             && record.direction == "sent"
             && record.size > 0

@@ -716,7 +716,16 @@ class TransferReceiver(private val directory: File) {
                 while (!stopped && piece == null && waited < idleTimeoutMillis &&
                     written < (boundary ?: Long.MAX_VALUE)
                 ) {
-                    if (cancelled()) {
+                    // A session that died is not a person who pressed cancel. The application's
+                    // `cancelled` predicate answers true as soon as the session state drops, so
+                    // without this guard a killed sender is written up as `cancelled by sender`,
+                    // nothing is parked, and the bytes that really arrived become a row the sweep
+                    // may delete - which is what #66's Test 3 caught on the receiving half. The
+                    // death itself is still read where it can be told from a wish: after a poll
+                    // that found nothing, through `SessionLost` or `sessionGone` below. Asking it
+                    // *before* draining would throw away the chunks that are already queued and
+                    // prove a digest over bytes this side never took.
+                    if (cancelled() && !sessionGone()) {
                         failure = "cancelled by sender"
                         stopped = true
                         break
@@ -821,30 +830,51 @@ class TransferReceiver(private val directory: File) {
         }
 
         val record = paused
-        if (interrupted && record != null && record.prefixSha256.isNotEmpty()) {
-            // The session died with a confirmed pause behind it, so these bytes are kept -
-            // and they are promised before anything is reported, because a restart can only
-            // account for an offset a checkpoint covers. Best effort: a database that cannot
-            // make one must not turn a reported interruption into a second failure, and
-            // reconciliation will find the older promise and resume from that instead.
-            val refusal = promiseDurable(written)
-            if (refusal != null) {
-                SessionLog.line(
-                    "udb-transfer ts=${System.currentTimeMillis()} stream=${offer.streamId} " +
-                        "ev=checkpoint_failed offset=$written why=$refusal",
-                )
-            }
-            // The record handed back describes exactly the bytes kept. The number the pause
-            // was confirmed on is stale once the transfer resumed, and a resume that appended
-            // past it would duplicate bytes the sender is about to send again.
+        if (interrupted) {
+            // The proof of the bytes this side actually holds: the offset the durability seam
+            // last promised, or - when nothing was promised at that exact count - the digest of
+            // the stream state right here. Both are this device's own number, computed from the
+            // bytes it wrote, and neither is the sender's claim.
             val proof = promised?.takeIf { it.first == written }?.second
                 ?: runCatching { Protocol.hex((digest.clone() as MessageDigest).digest()) }.getOrNull()
-            val parked = if (proof != null && staged.length() == written) {
-                record.copy(written = written, prefixSha256 = proof, generation = epoch)
-            } else {
-                record
+            if (proof != null && staged.length() == written) {
+                // A session that died mid-stream, with no pause ever asked for, is the case #66's
+                // Test 3 found unhandled: only a confirmed pause could produce an interruption, so
+                // a killed sender fell through to "digest mismatch" against a file that was merely
+                // unfinished - and the bytes this side had already synced and promised were thrown
+                // away behind a failure. The durable checkpoints say what arrived; that is enough
+                // to keep them, and enough to answer a resume with.
+                if (record != null || durability != null) {
+                    val refusal = promiseDurable(written)
+                    if (refusal != null) {
+                        SessionLog.line(
+                            "udb-transfer ts=${System.currentTimeMillis()} stream=${offer.streamId} " +
+                                "ev=checkpoint_failed offset=$written why=$refusal",
+                        )
+                    }
+                }
+                val base = record ?: ParkedStaged(
+                    streamId = offer.streamId,
+                    generation = epoch,
+                    name = offer.name,
+                    size = offer.size,
+                    chunkSize = offer.chunkSize,
+                    fileSha256 = offer.fileSha256,
+                    partFile = staged,
+                    written = written,
+                    prefixSha256 = proof,
+                )
+                // The record handed back describes exactly the bytes kept. The number the pause
+                // was confirmed on is stale once the transfer resumed, and a resume that appended
+                // past it would duplicate bytes the sender is about to send again.
+                val parked = base.copy(written = written, prefixSha256 = proof, generation = epoch)
+                return TransferOutcome.Interrupted(parked, final.name, parked.written)
             }
-            return TransferOutcome.Interrupted(parked, final.name, parked.written)
+            if (record != null && record.prefixSha256.isNotEmpty()) {
+                // The bytes this side cannot prove are not kept on a promise: the pause record
+                // still says where the transfer stood, and the staged file stays as it is.
+                return TransferOutcome.Interrupted(record, final.name, record.written)
+            }
         }
         if (failure != null) {
             // Nothing that looks complete may survive a failure.

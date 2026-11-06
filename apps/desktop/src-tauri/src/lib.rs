@@ -387,9 +387,17 @@ async fn send_file_to_device(
     let started = std::time::Instant::now();
 
     // The row for an outgoing transfer, written before the first byte leaves. A sender
-    // stages nothing, so the row names the source instead of a partial; the announced digest
-    // is filled in once this side has computed it, and until then a resume of that send is
-    // refused rather than guessed at.
+    // stages nothing, so the row names the source instead of a partial.
+    //
+    // The digest is computed here, before the row exists, rather than taken from the finished
+    // transfer: a sender that is killed mid-file has no verdict to record, and a row without an
+    // announced digest cannot be revalidated by a restart - which is what made #66's Test 3
+    // settle a resumable send as `recovery_required`. Android already writes its row this way.
+    // The engine hashes the file again for its own announcement, and the completion path still
+    // corrects the row to the digest it actually sent.
+    let announced = udb_net::hash_file(source)
+        .await
+        .map_err(|why| format!("the source could not be hashed, so it was not sent: {why}"))?;
     let journal = udb_net::Journal::new(ep.transfer_store());
     journal
         .sending(&udb_net::journal::Sent {
@@ -398,7 +406,7 @@ async fn send_file_to_device(
             name: name.clone(),
             size: total,
             chunk_size: udb_net::DEFAULT_CHUNK_SIZE as u64,
-            file_sha256: String::new(),
+            file_sha256: announced,
             source_ref: path.clone(),
             dest_path: String::new(),
             proven: resume_from,
@@ -571,7 +579,9 @@ async fn send_file_to_device(
                         device_id: device_id.clone(),
                         path: path.clone(),
                         name: name.clone(),
+                        size: total,
                         offset: final_status.offset,
+                        generation: final_status.generation,
                     },
                 );
             }
@@ -695,7 +705,7 @@ fn transfer_status(
             stream_id,
             stage: "interrupted",
             offset: parked.offset,
-            generation: 0,
+            generation: parked.generation,
             peer_controls: true,
             message: format!("{} can be resumed", parked.name),
         };
@@ -731,6 +741,11 @@ async fn resume_paused_send(
         return Err("the session must be reconnected before this can be resumed".into());
     }
     if !std::path::Path::new(&parked.path).is_file() {
+        // The source went away while this device was closed, so no resume can be attempted at
+        // all. Settling the row is the honest half of the refusal: left `interrupted`, it would
+        // be offered again at every startup and the screen would keep a Resume that cannot run.
+        let journal = udb_net::Journal::new(state.require()?.transfer_store());
+        journal.refuse(stream_id, &parked.device_id, "the source file is gone, so this has to start over");
         return Err("the source file is gone, so this must be sent again from the start".into());
     }
     send_file_to_device(
@@ -742,6 +757,47 @@ async fn resume_paused_send(
         Some(stream_id),
     )
     .await
+}
+
+/// The interrupted send a restarted application has to offer, in the shape its transfer
+/// card already renders.
+///
+/// A send parked by `recover_at_startup` belongs to no live transfer, so nothing on the
+/// screen would otherwise show it - and a Resume the user cannot reach is not a resume. This
+/// is the same defect #66 fixed on Android, where the row's own text pushed the button off
+/// the display. The card is filled from this side's journal, so every number in it is one
+/// this device actually holds: `bytes_sent` is the write-position hint, and the offset a
+/// resumed send really continues from is the one the receiver answers with.
+///
+/// The highest stream id wins when more than one send is parked, because stream ids only
+/// ever increase; the rest stay parked and are offered by their own resume command.
+#[tauri::command]
+fn resumable_send(state: tauri::State<'_, AppState>) -> Option<TransferUpdate> {
+    let (stream_id, p) = state
+        .parked_sends
+        .lock()
+        .ok()
+        .and_then(|m| m.iter().max_by_key(|(id, _)| *id).map(|(id, p)| (*id, p.clone())))?;
+    Some(TransferUpdate {
+        device_id: p.device_id,
+        name: p.name,
+        stage: "interrupted",
+        direction: "to_android",
+        bytes_sent: p.offset,
+        bytes_received: 0,
+        total_bytes: p.size,
+        elapsed_ms: 0,
+        sha256: String::new(),
+        peer_sha256: String::new(),
+        verified: false,
+        message: "this PC stopped sending it; the other device keeps what it proved".into(),
+        stream_id,
+        generation: p.generation,
+        paused_offset: p.offset,
+        // The receiver names the epoch when it answers, and an interrupted send is resumed
+        // by re-announcing it, which is a control this side can always offer.
+        peer_controls: true,
+    })
 }
 
 /// Refuse a file another device offered to send.
@@ -1209,15 +1265,22 @@ struct LiveTransfer {
 }
 
 /// What this side kept of a send the session cut short, so that a deliberate resume
-/// can re-announce the same file. In memory only, for this run: M5 owns anything that
-/// has to survive the application closing.
+/// can re-announce the same file. In memory for this run - and after a restart, rebuilt by
+/// startup recovery from the journal row, which is where the write-position hint lives.
+#[derive(Clone)]
 struct ParkedSend {
     device_id: String,
     path: String,
     name: String,
+    /// The declared size of the whole file, so the screen can show a restarted send as the
+    /// transfer it is rather than as a byte count with no total.
+    size: u64,
     /// Bytes this side framed before the session went away. A claim toward the
     /// receiver, never a position this side writes at.
     offset: u64,
+    /// The epoch the row was last proved in, so the screen can say which generation a
+    /// resume will open next.
+    generation: u64,
 }
 
 struct AppState {
@@ -1525,15 +1588,43 @@ fn recover_at_startup(app: &tauri::AppHandle) {
                         prefix_sha256,
                         truncated,
                     } => {
+                        let row = database
+                            .get_transfer(*stream_id, peer_id)
+                            .ok()
+                            .flatten();
+                        // A restarted *sender* has no staged file to hand the receiver; what it
+                        // has is a hint and a revalidated source, and those go to the resume
+                        // control. Parking only the receiver's shape leaves the sender with a
+                        // journal row it can prove and no way to offer it.
+                        if row.as_ref().map(|r| r.direction.as_str()) == Some("sent") {
+                            let parked = row.as_ref().and_then(|r| restore::parked_send(r, *offset));
+                            let parked_note = if parked.is_some() { "yes" } else { "no" };
+                            if let Some(record) = parked {
+                                app.state::<AppState>().park_send(
+                                    record.stream_id,
+                                    ParkedSend {
+                                        device_id: record.peer_id.clone(),
+                                        path: record.source_ref.clone(),
+                                        name: record.name.clone(),
+                                        size: record.size,
+                                        offset: record.hint,
+                                        generation: record.generation,
+                                    },
+                                );
+                            }
+                            eprintln!(
+                                "udb-restore ts={} ev=resumable_send stream={stream_id} \
+                                 peer={peer_id} hint={offset} parked={parked_note}",
+                                wall_ms()
+                            );
+                            continue;
+                        }
                         // The proof goes to the receiver, which is the only thing that can
                         // answer a resume offer. Logging an offset and parking nothing leaves
                         // this device refusing the peer's honest resume as an unknown transfer.
-                        let parked = database
-                            .get_transfer(*stream_id, peer_id)
-                            .ok()
-                            .flatten()
+                        let parked = row
                             .as_ref()
-                            .and_then(|row| restore::parkable(row, *offset, prefix_sha256));
+                            .and_then(|r| restore::parkable(r, *offset, prefix_sha256));
                         let parked_note = if parked.is_some() { "yes" } else { "no" };
                         if let Some(record) = parked {
                             app.state::<AppState>().park_receive(*stream_id, record);
@@ -1705,6 +1796,7 @@ pub fn run() {
             control_transfer,
             transfer_status,
             resume_paused_send,
+            resumable_send,
             transfer_history,
             forget_device,
             revoke_device,

@@ -383,14 +383,25 @@ class RecoveryTest {
     }
 
     @Test
-    fun aSourceThatStillMatchesIsOfferedAtTheOffsetThisSideProved() {
+    fun aSourceThatStillMatchesIsOfferedAtTheHintThisSideLeft() {
         val root = dir("source-ok")
         val payload = ByteArray(64) { 2 }
         val rows = Rows()
-        rows.put(receivedRow(20, root, "clip.mkv", payload, 32L).copy(direction = "sent", partPath = ""))
+        // The row a killed sender really leaves: its write-position hint in `received`, no
+        // staged file, and nothing at all claimed as durable.
+        rows.put(
+            receivedRow(20, root, "clip.mkv", payload, 0L)
+                .copy(direction = "sent", partPath = "", received = 32L, prefixSha256 = "")
+        )
 
-        resumable(Recovery.run(rows.store(), 5000L, reachable).outcomes[0], 20L, 32L,
-            sha(payload.copyOf(32)), false)
+        // The offer is the hint, and it carries no prefix proof - a sender has no disk to have
+        // re-hashed. The receiver's own answer is what a resumed send will start from.
+        resumable(Recovery.run(rows.store(), 5000L, reachable).outcomes[0], 20L, 32L, "", false)
+        assertEquals(
+            "offering a hint is not recording it as durability",
+            0L,
+            rows.row(20L).durableOffset,
+        )
     }
 
     @Test

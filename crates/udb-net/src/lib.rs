@@ -43,8 +43,9 @@ pub use tls::{
     peer_leaf, server_config, server_name, PeerCertCapture, TlsIdentity, TLS_SERVER_NAME,
 };
 pub use transfer::{
-    receive_announced_file, receive_announced_file_with, receive_file, sanitize_transfer_name,
-    send_file, send_transfer, sha256_hex, staged_path, unique_path, CREDIT_GRANT_CHUNKS, CHECKPOINT_BYTES,
+    hash_file, receive_announced_file, receive_announced_file_with, receive_file,
+    sanitize_transfer_name, send_file, send_transfer, sha256_hex, staged_path, unique_path,
+    CREDIT_GRANT_CHUNKS, CHECKPOINT_BYTES,
     CheckpointCommit, CheckpointProposal, CompletionProof, DEFAULT_CHUNK_SIZE,
     DEFAULT_ACCEPT_TIMEOUT,
     DEFAULT_IDLE_TIMEOUT, DEFAULT_PAUSE_HOLD, DEFAULT_PAUSE_WAIT, DEFAULT_RESULT_TIMEOUT,

@@ -445,8 +445,13 @@ fn a_sent_transfer_is_a_row_that_names_the_file_it_promised() {
         "a sender stages nothing, and a row that claimed a partial would give a sweep one"
     );
     assert_eq!(
-        16, row.durable_offset,
-        "the offset this side framed is recorded as a claim, not as a position to write at"
+        16, row.received,
+        "the offset this side framed is kept as its own write-position hint"
+    );
+    assert_eq!(
+        0, row.durable_offset,
+        "and is never recorded as durability: only the receiver's checkpoints and its final \
+         verdict prove bytes, and a sender stages neither"
     );
     assert_eq!(
         udb_core::store::STATUS_RECEIVING, row.status,
@@ -508,7 +513,8 @@ fn a_resumed_send_is_offered_only_after_the_source_is_re_read_from_disk() {
     let world = World::new("sent-revalidate");
     let path = source(&world.dir, "still-the-same.bin", &sending_payload());
     let journal = Journal::new(world.store.clone());
-    journal.sending(&sent(501, &path, 16)).unwrap();
+    journal.sending(&sent(501, &path, 0)).unwrap();
+    journal.stage(501, "peer-a", TransferStage::Interrupted, 16, 1, Some("the session went away"));
 
     let store = world.store.lock().unwrap();
     let report = udb_net::restore::run(&store, 5_000, &PathSources::new()).unwrap();
@@ -550,11 +556,11 @@ fn a_resumed_send_is_offered_only_after_the_source_is_re_read_from_disk() {
 
 #[test]
 fn a_completed_send_records_the_whole_file_as_proved_rather_than_where_it_began() {
-    // A sender stages nothing, so no checkpoint seam ever advances its durable offset: the
-    // number in the row is the one written when the attempt began. That is honest while the
-    // transfer is in flight - it is this side's own write position, and recovery offers it as
-    // a claim the receiver re-proves - but a *finished* send whose row still says "16 of 64
-    // bytes proved" is a lie in the other direction: the peer hashed every byte and agreed.
+    // A sender stages nothing, so nothing this side writes is a promise: `received` holds its
+    // own write position as a hint, and `durable_offset` stays at zero through the whole
+    // attempt - bytes this device framed are bytes nobody vouched for yet. A *finished* send
+    // is the one different answer: the peer hashed every byte and agreed, and that verdict is
+    // receiver-proven durability, which is exactly what the row then records.
     let world = World::new("sent-complete");
     let path = source(&world.dir, "delivered.bin", &sending_payload());
     let journal = Journal::new(world.store.clone());
@@ -564,10 +570,10 @@ fn a_completed_send_records_the_whole_file_as_proved_rather_than_where_it_began(
     assert!(journal.stage(601, "peer-a", TransferStage::Streaming, 40, 0, None));
     let mid = world.row(601);
     assert_eq!(
-        16, mid.durable_offset,
+        0, mid.durable_offset,
         "bytes this side wrote are not bytes anybody vouched for"
     );
-    assert_eq!(40, mid.received, "while the write position does move");
+    assert_eq!(40, mid.received, "while the write-position hint does move");
 
     // The peer verified every byte: history says so, and names the digest of exactly those.
     assert!(journal.stage(601, "peer-a", TransferStage::Done, 64, 0, None));
@@ -583,10 +589,10 @@ fn a_completed_send_records_the_whole_file_as_proved_rather_than_where_it_began(
         "and the digest it records is of exactly that prefix"
     );
 
-    // A send that ended any other way keeps the understated number: nothing was vouched for,
-    // so nothing may be claimed.
+    // A send that ended any other way keeps nothing proved: a hint is not a receipt.
     journal.sending(&sent(602, &path, 16)).unwrap();
     assert!(journal.stage(602, "peer-a", TransferStage::Failed, 24, 0, Some("peer went away")));
     let failed = world.row(602);
-    assert_eq!(16, failed.durable_offset, "a failed send proves nothing");
+    assert_eq!(0, failed.durable_offset, "a failed send proves nothing");
+    assert_eq!(24, failed.received, "while the hint says how far this side got");
 }
