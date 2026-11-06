@@ -1315,6 +1315,7 @@ class UdbRuntime(private val context: Context) {
         var epoch = 0L
         var stage = "awaiting accept"
         var recordedSendStage: String? = null
+        var recordedSendHint = 0L
         // (wall ms, bytes) samples kept only long enough to measure a rolling rate.
         val pace = ArrayDeque<Pair<Long, Long>>()
         val outcome = TransferSender.send(
@@ -1345,11 +1346,17 @@ class UdbRuntime(private val context: Context) {
             resumeFrom = resumeFrom,
             onStage = { shown, proved ->
                 stage = shown
-                if (shown != recordedSendStage) {
+                if (shown != recordedSendStage || proved >= recordedSendHint + CHECKPOINT_BYTES) {
                     recordedSendStage = shown
+                    recordedSendHint = proved
                     // The sender's own row, on the same rule as the receiver's: state changes
                     // are written, progress ticks are not. `proven` is framed bytes - a claim
                     // toward the peer - and the peer's own resume offset stays the authority.
+                    // The one exception is the cadence above: a `sent` row's hint is the only
+                    // thing a restarted sender can offer, and a stage change alone wrote it at
+                    // the first `transferring` call - before any byte had moved - so #66's
+                    // Test 4 found a phone that had framed 12 MiB holding a hint of zero,
+                    // which is not parkable and so had no stream to re-announce.
                     journal.stage(streamId, deviceId, shown, proved, epoch, null)
                 }
                 if (shown == "transferring" || shown == "resuming") {

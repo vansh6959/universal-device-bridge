@@ -460,6 +460,7 @@ async fn send_file_to_device(
     // needs to separate hashing from streaming from verification, and a log line per
     // chunk would measure the logging instead of the transfer.
     let mut last_stage = "";
+    let mut last_hint = 0u64;
     let mut first_byte = false;
     let mut last_emit: Option<std::time::Instant> = None;
     let mut progress = |p: &udb_net::TransferProgress| {
@@ -467,8 +468,17 @@ async fn send_file_to_device(
         let stage = stage_name(p.stage);
         let elapsed = started.elapsed();
         let sent = p.bytes_sent;
-        if stage != last_stage {
+        let changed = stage != last_stage;
+        // The journal is not the log. A `sent` row's `received` is the only thing a
+        // restarted sender can offer, and writing it on a stage change alone froze it at
+        // the first chunk of a 100 MiB send - 65,536 in #66's Test 3, against 12 MiB
+        // actually framed - and at zero on Android, whose first stage is announced before
+        // any byte has moved. A zero hint is not parkable, so a restarted sender had no
+        // stream to re-announce and the bytes the receiver had proved were unreachable.
+        // The hint now moves on the cadence the receiver promises on.
+        if changed || sent >= last_hint + udb_net::CHECKPOINT_BYTES {
             last_stage = stage;
+            last_hint = sent;
             send_journal.stage(
                 stream_id,
                 &send_peer,
@@ -477,6 +487,8 @@ async fn send_file_to_device(
                 status.generation,
                 status.message.as_deref(),
             );
+        }
+        if changed {
             eprintln!(
                 "udb-transfer ts={} peer={device_id} stream={stream_id} ev=stage stage={stage} \
                  bytes={sent} epoch={} ms={}",
