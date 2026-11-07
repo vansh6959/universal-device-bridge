@@ -857,6 +857,7 @@ class UdbRuntime(private val context: Context) {
             connection.heartbeatLoop { live[connection.deviceId] !== connection }
         }
         tasks.start("transferPump") { transferPump(connection) }
+        tasks.start("clipboardPump") { clipboardPump(connection) }
     }
 
     /**
@@ -868,6 +869,55 @@ class UdbRuntime(private val context: Context) {
         while (connection.state == DeviceState.CONNECTED) {
             val envelope = connection.takeTransferOffer(500) ?: continue
             handleTransferOffer(connection, envelope)
+        }
+    }
+
+    /**
+     * The per-session consumer of `clipboard_set`. It exists in the same commit as
+     * the queue it reads, because a reader with no consumer is the exact defect
+     * `41ecddb` fixed for transfer offers: nothing is dropped, nothing is logged,
+     * and the peer waits for an answer this device will never send.
+     *
+     * It runs on the IO pool, never the UI thread, and reads only what the session's
+     * single reader already put on the bounded hand-off queue.
+     */
+    private fun clipboardPump(connection: SessionConnection) {
+        while (connection.state == DeviceState.CONNECTED) {
+            val envelope = connection.takeClipboardItem(500) ?: continue
+            handleClipboardItem(connection, envelope)
+        }
+    }
+
+    /**
+     * Decide what a received clipboard payload may be logged and emitted as, and
+     * say so. The shape check and the bound live in [classifyClipReceive] so a
+     * refusal echoes nothing the peer wrote.
+     *
+     * Applying the item to the OS clipboard — running it through
+     * [ClipboardState.acceptRemote] with a real [ClipboardBridge] — is Plan B's
+     * wiring task, deliberately not here: this plan touches no clipboard API, and a
+     * no-op bridge that pretended to apply would be mock functionality. What is live
+     * now is delivery, counting and safe logging; the rules' application follows the
+     * real bridge.
+     */
+    private fun handleClipboardItem(connection: SessionConnection, envelope: Protocol.Envelope) {
+        val now = System.currentTimeMillis()
+        val p = Protocol.clipboardSpecFrom(envelope)
+        if (p == null) {
+            SessionLog.line(
+                "udb-clip ts=$now sid=${connection.sessionId} peer=${connection.deviceId} " +
+                    "ev=refused reason=malformed",
+            )
+            return
+        }
+        when (val c = classifyClipReceive(now, connection.sessionId, connection.deviceId, p)) {
+            is ClipReceive.Refused -> SessionLog.line(c.line)
+            is ClipReceive.Publish -> {
+                SessionLog.line(
+                    clipLogLine(now, connection.sessionId, connection.deviceId, "received", c.rev, c.bytes, c.sha256),
+                )
+                publish()
+            }
         }
     }
 

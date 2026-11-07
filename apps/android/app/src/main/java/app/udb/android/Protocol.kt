@@ -296,6 +296,23 @@ object Protocol {
         return Envelope(PROTOCOL_VERSION, TYPE_CLIPBOARD_SET, id, ts, payload)
     }
 
+    /**
+     * Parse a received `clipboard_set` into the rules' input, or null when the
+     * payload is not one. Required fields missing or of the wrong type yield null
+     * rather than a default, so a malformed frame is refused by the caller instead
+     * of being silently treated as an empty or zero-revision item.
+     */
+    fun clipboardSpecFrom(envelope: Envelope): ClipboardSpec? {
+        val m = (envelope.payload as? JsonValue.Obj)?.members ?: return null
+        val rev = (m["rev"] as? JsonValue.Num)?.literal?.toLongOrNull() ?: return null
+        val kind = (m["kind"] as? JsonValue.Str)?.value ?: return null
+        val text = (m["text"] as? JsonValue.Str)?.value ?: return null
+        val sha = (m["sha256"] as? JsonValue.Str)?.value ?: return null
+        val bytes = (m["bytes"] as? JsonValue.Num)?.literal?.toLongOrNull() ?: return null
+        val sensitive = (m["sensitive"] as? JsonValue.Bool)?.value ?: false
+        return ClipboardSpec(rev, kind, text, sha, bytes, sensitive)
+    }
+
     /** Public JSON entry points used by the JVM parity tests to read shared vectors. */
     fun parseJson(text: String): JsonValue = Json.parse(text)
 
