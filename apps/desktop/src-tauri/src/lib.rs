@@ -1216,11 +1216,11 @@ struct PeerDto {
     protocol_version: u16,
 }
 
-fn map_event(e: RuntimeEvent) -> UiEvent {
+fn map_event(e: RuntimeEvent) -> Option<UiEvent> {
     match e {
-        RuntimeEvent::DeviceChanged(view) => UiEvent::Device { view },
-        RuntimeEvent::DeviceRemoved { device_id } => UiEvent::Removed { device_id },
-        RuntimeEvent::PairingRequested { peer } => UiEvent::PairingRequest {
+        RuntimeEvent::DeviceChanged(view) => Some(UiEvent::Device { view }),
+        RuntimeEvent::DeviceRemoved { device_id } => Some(UiEvent::Removed { device_id }),
+        RuntimeEvent::PairingRequested { peer } => Some(UiEvent::PairingRequest {
             peer: PeerDto {
                 device_id: peer.device_id,
                 name: peer.name,
@@ -1231,22 +1231,24 @@ fn map_event(e: RuntimeEvent) -> UiEvent {
                 capabilities: peer.capabilities,
                 protocol_version: peer.protocol_version,
             },
-        },
-        RuntimeEvent::AuthFailure { device_id, code } => UiEvent::AuthFailure { device_id, code },
+        }),
+        RuntimeEvent::AuthFailure { device_id, code } => {
+            Some(UiEvent::AuthFailure { device_id, code })
+        }
         RuntimeEvent::PairingFailed {
             session_id,
             device_id,
             phase,
             message_type,
             code,
-        } => UiEvent::PairingFailure {
+        } => Some(UiEvent::PairingFailure {
             session_id,
             phase,
             message_type,
             category: udb_net::runtime::pairing_failure::category(&code),
             device_id,
             code,
-        },
+        }),
         RuntimeEvent::TransferOffered {
             device_id,
             stream_id,
@@ -1255,7 +1257,7 @@ fn map_event(e: RuntimeEvent) -> UiEvent {
             chunk_size,
             file_sha256,
             resume_from,
-        } => UiEvent::TransferOffer {
+        } => Some(UiEvent::TransferOffer {
             device_id,
             stream_id,
             name,
@@ -1263,10 +1265,15 @@ fn map_event(e: RuntimeEvent) -> UiEvent {
             chunk_size,
             file_sha256,
             resume_from,
-        },
+        }),
         RuntimeEvent::TransferCancelled { device_id, stream_id } => {
-            UiEvent::TransferCancelled { device_id, stream_id }
+            Some(UiEvent::TransferCancelled { device_id, stream_id })
         }
+        // M6 declares this event before any screen is allowed to show it, and the
+        // screen is Plan B's work. There is nothing honest to emit yet: a row would
+        // need a `rev` to render, and the digest is not the point. So this side
+        // listens, and says nothing, until Plan B adds the `UiEvent` that fits.
+        RuntimeEvent::ClipboardReceived { .. } => None,
     }
 }
 
@@ -1446,7 +1453,7 @@ async fn start_runtime(app: tauri::AppHandle, state: tauri::State<'_, AppState>)
         platform: udb_proto::messages::Platform::Windows,
         keypair: Arc::new(keypair),
         ca_cert_der,
-        capabilities: vec!["pairing".into(), "files".into()],
+        capabilities: vec!["pairing".into(), "clipboard".into(), "files".into()],
         store,
     };
     let host = detect_primary_ipv4()
@@ -1498,7 +1505,11 @@ async fn start_runtime(app: tauri::AppHandle, state: tauri::State<'_, AppState>)
                     st.forget_offer(device_id, stream_id);
                 }
             }
-            let _ = handle.emit("udb-event", map_event(ev));
+            // An event this screen has nothing to say about is not emitted at all:
+            // the renderer has no handler that expects a payload it cannot show.
+            if let Some(ui) = map_event(ev) {
+                let _ = handle.emit("udb-event", ui);
+            }
         }
     });
 

@@ -47,10 +47,11 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use udb_core::pairing::{PairingRegistry, PairingSession, PAIRING_SECRET_BYTES};
 use udb_core::store::{Store, TrustStatus};
 use udb_proto::messages::{
-    PairBeginPayload, Platform, TransferAcceptPayload, TransferBeginPayload,
+    ClipboardSetPayload, PairBeginPayload, Platform, TransferAcceptPayload, TransferBeginPayload,
 };
 use udb_proto::{Chunk, Envelope, Frame, FrameKind, MessageType, ProtoError, PROTOCOL_VERSION};
 
+use crate::clipboard::{clip_log_line, CLIPBOARD_TEXT_MAX};
 use crate::discovery::{
     parse_service, Discovery, DiscoveryEvent, DiscoveryRoster, SERVICE_TYPE, STALE_AFTER_SECS,
 };
@@ -409,6 +410,12 @@ struct ReplySink {
     /// Frames refused because nothing was reading them. A dropped acceptance is
     /// not silently lost: the waiting sender times out and says so.
     dropped: u64,
+    /// Clipboard items that arrived with no application subscriber. Counted
+    /// because an uncounted drop here is indistinguishable, from the peer's side,
+    /// from a device that chose to ignore them. Kept beside `dropped` because this
+    /// is the session's own bookkeeping, even though a clipboard frame never enters
+    /// the queue these two counters describe.
+    unrouted_clip: u64,
 }
 
 #[derive(Default)]
@@ -550,11 +557,21 @@ impl Endpoint {
         rx
     }
 
-    fn emit(&self, e: RuntimeEvent) {
+    /// Publish one event to every listener, and report whether at least one took
+    /// it. A closed receiver is retired on the way, so `false` means this process
+    /// has nobody left to tell - which a caller that is about to drop something on
+    /// the floor needs to know.
+    fn emit(&self, e: RuntimeEvent) -> bool {
         let Ok(mut s) = self.shared.lock() else {
-            return;
+            return false;
         };
-        s.subs.retain(|tx| tx.send(e.clone()).is_ok());
+        let mut delivered = false;
+        s.subs.retain(|tx| {
+            let took = tx.send(e.clone()).is_ok();
+            delivered |= took;
+            took
+        });
+        delivered
     }
 
     fn emit_view_for(&self, device_id: &str) {
@@ -1440,6 +1457,72 @@ impl Endpoint {
         })
     }
 
+    // ---------- clipboard ----------
+
+    /// How many clipboard items this session received with nobody listening.
+    /// The peer is not told when an item is dropped, so this counter is the only
+    /// thing that distinguishes "nobody wanted it" from "it never arrived".
+    pub fn unrouted_clipboard(&self, device_id: &str) -> u64 {
+        self.shared
+            .lock()
+            .ok()
+            .and_then(|s| s.replies.get(device_id).map(|r| r.unrouted_clip))
+            .unwrap_or(0)
+    }
+
+    /// Put one clipboard item on the wire to an already-authenticated peer.
+    ///
+    /// Refused outright when the text is over the sync bound, when the peer is not
+    /// connected, or when it never advertised `clipboard` - all before anything is
+    /// queued, so a caller learns the item did not go rather than waiting for an
+    /// echo that will never come. The bound is measured against the text as well as
+    /// against the payload's own claim, because a claim this side wrote could still
+    /// be wrong about its own body and a frame over `MAX_CONTROL_FRAME` is a
+    /// session-ending framing error, which is not what a too-long clipboard is.
+    ///
+    /// `try_send` and never `await`: this can be called from the task that reads
+    /// the socket, and blocking there stalls heartbeats.
+    pub fn send_clipboard(&self, device_id: &str, p: &ClipboardSetPayload) -> Result<()> {
+        if p.bytes > CLIPBOARD_TEXT_MAX || p.text.len() as u64 > CLIPBOARD_TEXT_MAX {
+            return Err(NetError::Denied("clipboard text is over the sync bound".into()));
+        }
+        if !self.peer_advertises(device_id, "clipboard") {
+            return Err(NetError::Denied("that device does not support clipboard sync".into()));
+        }
+        let tx = {
+            let Ok(s) = self.shared.lock() else {
+                return Err(NetError::State("endpoint lock poisoned".into()));
+            };
+            let a = s
+                .senders
+                .get(device_id)
+                .ok_or_else(|| NetError::Denied("no live session to that device".into()))?;
+            a.tx.clone()
+        };
+        let env = Envelope::new(
+            MessageType::ClipboardSet,
+            format!("clip-{device_id}-{}", p.rev),
+            Self::now_ms(),
+            serde_json::to_value(p).map_err(NetError::Json)?,
+        );
+        tx.try_send(env)
+            .map_err(|_| NetError::Denied("the clipboard queue is full".into()))
+    }
+
+    /// Capability gating, which the protocol has never actually done. Discovery
+    /// strings are presence, not trust (ADR-0008), so this reads what the peer
+    /// said about itself *on its authenticated session*, never an advertisement:
+    /// `list_devices()` takes the capability list from the device record that
+    /// pairing wrote, and falls back to the mDNS roster only where no record
+    /// exists - and a peer with no record has no live session to send to anyway.
+    fn peer_advertises(&self, device_id: &str, capability: &str) -> bool {
+        self.list_devices()
+            .into_iter()
+            .find(|d| d.device_id == device_id)
+            .map(|d| d.capabilities.iter().any(|c| c == capability))
+            .unwrap_or(false)
+    }
+
     // ---------- session bookkeeping ----------
 
     fn register_session(&self, live: LiveSession, endpoint: Option<&str>, direction: &str) {
@@ -1473,6 +1556,7 @@ impl Endpoint {
                 ReplySink {
                     tx: oreply,
                     dropped: 0,
+                    unrouted_clip: 0,
                 },
             );
             s.pending_reply_rx.insert(id.clone(), ireply);
@@ -1693,7 +1777,13 @@ impl Endpoint {
     }
 
     /// Pass a control frame the heartbeat arms did not consume to the caller that
-    /// is waiting on it, and publish the two kinds an application must act on.
+    /// is waiting on it, and publish the kinds an application must act on.
+    ///
+    /// A clipboard item is published and returns: it belongs to no transfer
+    /// conversation, and a frame a transfer did not ask for is what its reader
+    /// calls a corrupt transfer. An offer is likewise published instead of queued,
+    /// while a cancellation is published *and* queued, because the sender waiting on
+    /// that stream still has to see the frame that ended it.
     ///
     /// `try_send`, never `send().await`: this runs on the task that reads the
     /// socket, and parking there would stop the session from answering pings. If
@@ -1705,7 +1795,15 @@ impl Endpoint {
     /// event, so a later receiver still sees the rest of the conversation.
     fn forward_reply(&self, sid: &str, device_id: &str, direction: &str, env: Envelope) {
         let kind = env.kind;
-        if kind == MessageType::TransferBegin {
+        if kind == MessageType::ClipboardSet {
+            // Routed to the application and *not* queued as a reply. A clipboard
+            // item is not part of any transfer conversation, and the transfer's
+            // catch-all reads anything it did not ask for as a corrupt transfer -
+            // which is how a clipboard push would fail a file moving in the other
+            // direction. Same shape as TransferBegin below, for the same reason.
+            self.publish_clipboard(sid, device_id, &env);
+            return;
+        } else if kind == MessageType::TransferBegin {
             // The offer is delivered to the application, once. It is not queued as
             // well: a receiver is handed the announced payload explicitly, and a
             // frame it has already been told about must not come back later looking
@@ -1747,6 +1845,81 @@ impl Endpoint {
                 "udb-session ts={} sid={sid} peer={device_id} dir={direction} ev=reply_dropped_queue_full dropped={dropped}",
                 Self::now_ms()
             );
+        }
+    }
+
+    /// Hand the peer's clipboard claim to the application. The digest in here is
+    /// what the sender says it is; the text is not forwarded at all, so nothing
+    /// this event touches can carry content into a log or a renderer.
+    fn publish_clipboard(&self, sid: &str, device_id: &str, env: &Envelope) {
+        let now = Self::now_ms();
+        let Ok(p) = serde_json::from_value::<ClipboardSetPayload>(env.payload.clone()) else {
+            // `-` for the fields a payload that will not parse cannot supply, in
+            // the same way the session trace marks an event that has not happened.
+            eprintln!(
+                "{}",
+                clip_log_line(now, sid, device_id, "refused", 0, 0, "-", Some("malformed"))
+            );
+            return;
+        };
+        if p.bytes > CLIPBOARD_TEXT_MAX {
+            eprintln!(
+                "{}",
+                clip_log_line(
+                    now,
+                    sid,
+                    device_id,
+                    "refused",
+                    p.rev,
+                    p.bytes,
+                    &p.sha256,
+                    Some("too_large"),
+                )
+            );
+            return;
+        }
+        // Only once something has actually taken it. An event that reached no
+        // listener is a drop, and a drop this side refuses to count is the shape
+        // `41ecddb` removed from the transfer-offer path.
+        let delivered = self.emit(RuntimeEvent::ClipboardReceived {
+            device_id: device_id.to_string(),
+            rev: p.rev,
+            sha256: p.sha256.clone(),
+            bytes: p.bytes,
+            sensitive: p.sensitive,
+        });
+        if delivered {
+            eprintln!(
+                "{}",
+                clip_log_line(now, sid, device_id, "received", p.rev, p.bytes, &p.sha256, None)
+            );
+        } else {
+            self.count_unrouted_clip(device_id);
+            eprintln!(
+                "{}",
+                clip_log_line(
+                    now,
+                    sid,
+                    device_id,
+                    "dropped",
+                    p.rev,
+                    p.bytes,
+                    &p.sha256,
+                    Some("no_subscriber"),
+                )
+            );
+        }
+    }
+
+    /// Record one clipboard item that arrived while nothing in this process was
+    /// listening. The total is read back through [`Endpoint::unrouted_clipboard`];
+    /// the log line says the item went, this says how many have gone.
+    fn count_unrouted_clip(&self, device_id: &str) {
+        let Ok(mut s) = self.shared.lock() else {
+            return;
+        };
+        if let Some(sink) = s.replies.get_mut(device_id) {
+            sink.unrouted_clip += 1;
         }
     }
 
