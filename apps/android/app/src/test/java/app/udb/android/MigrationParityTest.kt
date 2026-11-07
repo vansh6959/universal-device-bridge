@@ -67,7 +67,17 @@ class MigrationParityTest {
             .filter { it.contains("alter table") || it.contains("create table") || it.contains("create index") }
     }
 
-    /** The Rust migration 4 block: from its marker comment to the array's close. */
+    /**
+     * The Rust migration 4 block: from its marker comment to the array's close.
+     *
+     * Unlike [rustMigrationThree], this reader keeps *every* statement in the block rather
+     * than only the ones that look like a table creation. A filter by statement kind discards
+     * whatever it does not recognise, and the one thing this migration must never acquire is
+     * a discarded statement: an `ALTER TABLE settings ADD COLUMN ...` appended here and
+     * filtered away would reach the Rust schema while Kotlin silently lacked it, and the
+     * privacy property the M6 spec says is asserted would be unguarded. The caller pins the
+     * statement count on both sides, so an extra statement fails loudly instead of vanishing.
+     */
     private fun rustMigrationFour(): List<String> {
         val start = rust.indexOf("// 4: the switches that decide")
         assertTrue("the Rust migration 4 marker is missing from store.rs", start >= 0)
@@ -76,8 +86,11 @@ class MigrationParityTest {
             .filterNot { it.trim().startsWith("//") }
             .joinToString("\n")
         return block.split(";")
-            .map { normal(it.replace("\"", "")) }
-            .filter { it.contains("create table") }
+            // Quoting and the array's entry-separating comma are Rust punctuation, not SQL;
+            // normal() has already put that comma at the end of the chunk it belongs to, so
+            // removing it cannot swallow a statement - only the empty tail of the block.
+            .map { normal(it.replace("\"", "")).trimEnd(',') }
+            .filter { it.isNotEmpty() }
     }
 
     @Test
@@ -307,6 +320,22 @@ class MigrationParityTest {
     @Test
     fun bothStacksAreOnMigrationFourAndItIsTheSameStatement() {
         assertEquals("both stacks are on migration 4", 4, TrustSql.MIGRATIONS.size)
+        // One statement each, pinned. rustMigrationFour() no longer filters by statement
+        // kind, so a second Rust statement reaches the comparison below rather than being
+        // dropped - and a column added to the settings table by anything other than the
+        // CREATE TABLE is exactly such a second statement. Naming the count is what turns
+        // "silently unread" into a failure, and it says which side has to grow.
+        assertEquals(
+            "Rust's migration 4 is one statement; a second one here is an unguarded schema " +
+                "change that Kotlin does not make: " + rustMigrationFour(),
+            1,
+            rustMigrationFour().size,
+        )
+        assertEquals(
+            "the Kotlin migration 4 is one statement",
+            1,
+            TrustSql.MIGRATIONS[3].size,
+        )
         assertEquals(
             "the Kotlin migration 4 must be the Rust one, statement for statement",
             rustMigrationFour(),

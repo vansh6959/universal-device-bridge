@@ -247,7 +247,9 @@ fn pairing_audit_keeps_no_secret_material() {
     // The schema itself must have nowhere to put a pairing secret - and, since
     // migration 4, nowhere to put clipboard text either: the settings table holds
     // enum-like switches only, so the terms named here cover that table's content
-    // words the same way the audit terms cover the pairing secret.
+    // words the same way the audit terms cover the pairing secret. `content` is in
+    // this list because the longer terms do not cover the bare word, and a column
+    // spelled `content` is precisely what an unguarded schema change would reach.
     let conn = rusqlite::Connection::open(&path).unwrap();
     let mut stmt = conn
         .prepare("SELECT sql FROM sqlite_master WHERE type='table'")
@@ -265,6 +267,7 @@ fn pairing_audit_keeps_no_secret_material() {
         "private_key",
         "seed",
         "token",
+        "content",
         "text_content",
         "clipboard_content",
         "payload",
@@ -303,5 +306,46 @@ fn settings_roundtrip_and_prefix_scoped_delete() {
         Some("0".to_string()),
         store.setting("clipboard_enabled").unwrap(),
         "revoking one device must not touch the global switch"
+    );
+}
+
+/// The privacy property M6 claims for the settings table is structural, not nominal.
+///
+/// A name ban only catches the names someone thought to forbid - `content` is caught only
+/// once someone writes it down, and a column spelled `body` or `text` slips past every
+/// list. So this reads the table SQLite actually built and asserts it is exactly the three
+/// columns migration 4 was designed with, names and declared types together. Anything that
+/// could hold clipboard text - a fourth column, a renamed one, a retyped one - has to
+/// change this assertion first, and that is the seam the spec's property lives on.
+#[test]
+fn settings_table_holds_exactly_a_key_a_value_and_a_timestamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("udb.sqlite");
+    // One open is the whole migration: what is read back below is the schema that actually
+    // reached the disk, not a copy of the statement text in a source file.
+    drop(Store::open(&path).unwrap());
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let mut stmt = conn.prepare("PRAGMA table_info(settings)").unwrap();
+    let columns = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<(String, String)>>>()
+        .unwrap();
+
+    assert!(
+        !columns.is_empty(),
+        "PRAGMA table_info(settings) read nothing, so the settings table is not the one \
+         migration 4 creates"
+    );
+    assert_eq!(
+        vec![
+            ("key".to_string(), "TEXT".to_string()),
+            ("value".to_string(), "TEXT".to_string()),
+            ("updated_at".to_string(), "INTEGER".to_string()),
+        ],
+        columns,
+        "settings may hold only a key, its enum-like value and the time it was written: \
+         any other column is a place clipboard text could land"
     );
 }
