@@ -360,3 +360,40 @@ M6.0 is the risky one and is deliberately first: it is where R-1 can break a shi
 ## 19. Statement of what this document is
 
 Specification only. No production source file was modified to write it; every file named here was read, not edited. Implementation begins only after approval, and the first implementation act is a failing test, not a bridge.
+
+## 20. As built in Plan A, and what was actually measured
+
+Plan A (Tasks 1–7) is implemented on branch `m6-clipboard-seam-settings-core`. It delivers the
+routed seam, the preference store and the rule set on both platforms — and **no clipboard API is
+called on either platform**, so no user-visible feature ships yet and probe P0 remains unanswered.
+That boundary is deliberate: the Android bridge's shape depends on P0, and the OS write plus the
+local-capture listener plus running `accept_remote` on the live path are Plan B's first hard
+requirement, not silently assumed done here.
+
+Measured gates at the head of Plan A:
+
+| gate | result |
+|---|---|
+| `cargo test --workspace` | 348 passed / 0 failed / 1 pre-existing ignored |
+| `cargo clippy --workspace --all-targets` | 27 warning-lines, the pre-existing set; none from M6 files |
+| desktop crate compile | checked at `da19a63` from a byte-identical scratch copy (the literal `--manifest-path` check fails inside a nested worktree because cargo resolves the main checkout's workspace); `apps/desktop` unchanged since, so the check stands |
+| Android `testDebugUnitTest` | 295 passed / 0 failed (27 suites) on the final run |
+| Android `assembleDebug` | BUILD SUCCESSFUL |
+| Android `lintDebug` | **fails on 4 pre-existing errors** (skipNBytes ×2 at TransferSender.kt:377/804, CoarseFineLocation, ExperimentalGetImage at UdbScreen.kt:464); none in an M6 file. Reported as not-passed, not fixed |
+
+Known unrelated flake, documented not hidden: `DemuxTest > anOverrunDataBufferIsCountedAndTheSessionSurvives`
+throws a ConcurrentModificationException under load and passes in isolation; it predates M6 and was
+A/B'd as unrelated. It did not trigger on the final full run.
+
+Process note, disclosed: subagent dispatch became credit-blocked partway through Task 4. Tasks 1–4
+and their reviews ran subagent-driven; the Task 4 fix completion and Tasks 5–7 were executed inline
+by the controller with the same TDD and mutation-proof discipline, and **no independent subagent
+review was performed for those**. The mutation proofs (flipped tie-break, deleted digest defence,
+peer-id marker, removed readLoop arm, removed routing arm) stand in for the review's deletion
+thought-experiments. A final whole-branch independent review is the remaining seat, if credits allow.
+
+Corrections made to this spec during implementation, each because the code or a reviewer showed the
+prose wrong: §7.3's second loop defence is digest equality, not the revision rule (a stripped-marker
+echo leaves at a *higher* rev); §7.3's apply rule now states the empty-held floor comparison; the
+origin marker written on apply is this device's id, not the peer's; and the payload-key sorting note
+clarifies that serde sorts `Value`, not structs.
