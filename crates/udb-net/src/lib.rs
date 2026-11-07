@@ -1,6 +1,7 @@
 //! UDB networking: authenticated transport, framing session, resumable file
 //! transfer, LAN discovery and the QR/SPAKE2+ pairing state machine.
 
+pub mod clipboard;
 pub mod discovery;
 pub mod endpoint;
 pub mod error;
@@ -15,6 +16,10 @@ pub mod transfer;
 
 pub use journal::{Accepted, Journal};
 
+pub use clipboard::{
+    clip_log_line, ClipboardBridge, ClipboardState, HeldClip, RemoteDecision, CLIPBOARD_KIND_TEXT,
+    CLIPBOARD_TEXT_MAX,
+};
 pub use discovery::{
     Discovery, DiscoveryEvent, DiscoveryRoster, ServiceRecord, SERVICE_TYPE, STALE_AFTER_SECS,
     TXT_CAPS, TXT_DEVICE_ID, TXT_NAME, TXT_PLATFORM, TXT_PORT, TXT_VERSION, parse_service,

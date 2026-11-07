@@ -25,5 +25,58 @@
       "wire": "{\"bytes\":27,\"kind\":\"text\",\"rev\":12,\"sensitive\":true,\"sha256\":\"4450aab929784d71b3b0eaa11e353a04e660250a7d0920cb4804287534ff1f5f\",\"text\":\"line one\\nline two 🙂\\\\done\"}"
     }
   ],
-  "resolution": []
+  "resolution": [
+    {
+      "name": "nothing-held-applies",
+      "me": "aaa",
+      "enabled": true,
+      "from": "bbb",
+      "incoming": { "rev": 1, "text": "theirs" },
+      "want": "applied"
+    },
+    {
+      "name": "newer-rev-wins",
+      "me": "aaa",
+      "enabled": true,
+      "held": { "owner": "aaa", "rev": 2, "text": "mine" },
+      "from": "bbb",
+      "incoming": { "rev": 5, "text": "theirs" },
+      "want": "applied"
+    },
+    {
+      "name": "older-rev-is-stale",
+      "me": "aaa",
+      "enabled": true,
+      "held": { "owner": "aaa", "rev": 9, "text": "mine" },
+      "from": "bbb",
+      "incoming": { "rev": 3, "text": "theirs" },
+      "want": "skipped_stale"
+    },
+    {
+      "name": "tie-goes-to-lower-id",
+      "me": "aaa",
+      "enabled": true,
+      "held": { "owner": "aaa", "rev": 1, "text": "mine" },
+      "from": "bbb",
+      "incoming": { "rev": 1, "text": "theirs" },
+      "want": "skipped_stale"
+    },
+    {
+      "name": "tie-wins-for-lower-id",
+      "me": "bbb",
+      "enabled": true,
+      "held": { "owner": "bbb", "rev": 1, "text": "mine" },
+      "from": "aaa",
+      "incoming": { "rev": 1, "text": "theirs" },
+      "want": "applied"
+    },
+    {
+      "name": "disabled-skips-before-any-rule",
+      "me": "aaa",
+      "enabled": false,
+      "from": "bbb",
+      "incoming": { "rev": 1, "text": "theirs" },
+      "want": "skipped_disabled"
+    }
+  ]
 }

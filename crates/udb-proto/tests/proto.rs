@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use udb_proto::chunk::Chunk;
 use udb_proto::frame::{encode, FrameDecoder, FrameKind};
 use udb_proto::{Envelope, MessageType};
@@ -116,9 +117,26 @@ fn clipboard_set_payload_matches_the_shared_vector() {
     ))
     .expect("protocol/vectors/clipboard.json");
     let doc: serde_json::Value = serde_json::from_str(&vectors).unwrap();
-    for v in doc["payload"].as_array().unwrap() {
+    let payloads = doc["payload"].as_array().expect("`payload` is an array");
+    assert!(!payloads.is_empty(), "the payload vectors are the contract");
+    for v in payloads {
         let p: udb_proto::messages::ClipboardSetPayload =
             serde_json::from_value(v["payload"].clone()).unwrap();
+        // The digest and the count are checked against the text rather than echoed
+        // back from the JSON. Without this a future vector could carry a digest that
+        // matches nothing and still pass, because the wire string would repeat the
+        // same wrong value and both platforms would agree with it.
+        let name = v["name"].as_str().unwrap();
+        assert_eq!(
+            p.text.len() as u64,
+            p.bytes,
+            "payload vector {name} counts chars, not bytes"
+        );
+        assert_eq!(
+            hex::encode(Sha256::digest(p.text.as_bytes())),
+            p.sha256,
+            "payload vector {name} digests something else"
+        );
         assert_eq!(
             serde_json::to_string(&serde_json::to_value(&p).unwrap()).unwrap(),
             v["wire"].as_str().unwrap(),
