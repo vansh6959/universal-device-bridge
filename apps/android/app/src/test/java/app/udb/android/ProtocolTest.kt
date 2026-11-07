@@ -9,12 +9,13 @@ import org.junit.Test
 
 /**
  * Parity tests proving the Kotlin mirror produces the SAME v1 wire bytes as the
- * Rust crates. Framing and pairing vectors are read from the repo-root
- * `protocol/vectors` JSON files via the single-copy Gradle resource mapping
- * declared in app/build.gradle.kts (`resources.srcDir("../../../protocol")`), so
- * the very same files the Rust suite asserts on are on the JVM classpath at
- * `vectors/framing.json` and `vectors/pairing.json` — exactly one authoritative
- * copy, no duplicated literals to drift.
+ * Rust crates. Framing, pairing and clipboard vectors, and the envelope schema,
+ * are read from the repo-root `protocol` tree via the single-copy Gradle resource
+ * mapping declared in app/build.gradle.kts (`resources.srcDir("../../../protocol")`),
+ * so the very same files the Rust suite asserts on are on the JVM classpath at
+ * `vectors/framing.json`, `vectors/pairing.json`, `vectors/clipboard.json` and
+ * `schema/envelope.schema.json` — exactly one authoritative copy, no duplicated
+ * literals to drift.
  *
  * The envelope goldens (PAIR_BEGIN_JSON / IDENTITY_OFFER_JSON below) were
  * produced by a one-off Rust program OUTSIDE this repo that depended only on
@@ -356,6 +357,59 @@ class ProtocolTest {
     @Test
     fun the_session_exporter_context_is_the_shared_constant() {
         assertEquals("udb-session-v1", Tls.SESSION_CB_CONTEXT)
+    }
+
+    // ---------------- clipboard payload + message-type parity (M6) ----------------
+
+    /**
+     * The same vector file Rust reads, off the classpath mapped in
+     * build.gradle.kts. [Protocol.clipboardSet] builds the payload as a
+     * [Protocol.JsonValue.Obj] and [Protocol.writeJson] sorts the keys, so this
+     * compares the bytes that go on the wire against the literal Rust's
+     * `Envelope` produces - the payload field order in the builder is not what is
+     * being asserted here.
+     */
+    @Test
+    fun clipboardSetPayloadMatchesTheSharedVector() {
+        val doc = Protocol.parseJson(resourceText("vectors/clipboard.json")) as Protocol.JsonValue.Obj
+        val vectors = (doc.members["payload"]!! as Protocol.JsonValue.Arr).items
+        assertTrue("expected at least one clipboard payload vector", vectors.isNotEmpty())
+        for (item in vectors) {
+            val v = item as Protocol.JsonValue.Obj
+            val name = (v.members["name"]!! as Protocol.JsonValue.Str).value
+            val p = v.members["payload"]!! as Protocol.JsonValue.Obj
+            val built = Protocol.clipboardSet(
+                id = "x",
+                ts = 0L,
+                rev = (p.members["rev"]!! as Protocol.JsonValue.Num).literal.toLong(),
+                text = (p.members["text"]!! as Protocol.JsonValue.Str).value,
+                sha256 = (p.members["sha256"]!! as Protocol.JsonValue.Str).value,
+                sensitive = (p.members["sensitive"]!! as Protocol.JsonValue.Bool).value,
+            )
+            assertEquals(
+                "payload vector '$name'",
+                (v.members["wire"]!! as Protocol.JsonValue.Str).value,
+                Protocol.writeJson(built.payload),
+            )
+        }
+    }
+
+    /**
+     * Kotlin's KNOWN_TYPES and the schema enum are one list. Before M6 nothing
+     * asserted it: this file checked 13 of 42 types and passed whatever happened.
+     * A type that is declared but handled by neither platform - which is exactly
+     * how `clipboard_set` survived five milestones - now cannot stay that way
+     * silently, because the lists themselves are the thing under test.
+     */
+    @Test
+    fun knownTypesAreExactlyTheSchemaEnum() {
+        val doc = Protocol.parseJson(resourceText("schema/envelope.schema.json")) as Protocol.JsonValue.Obj
+        val typeProp = doc.members["properties"]!! as Protocol.JsonValue.Obj
+        val schemaTypes = ((typeProp.members["type"]!! as Protocol.JsonValue.Obj)
+            .members["enum"]!! as Protocol.JsonValue.Arr).items
+            .map { (it as Protocol.JsonValue.Str).value }
+            .toSet()
+        assertEquals("KNOWN_TYPES must be the schema enum, member for member", schemaTypes, Protocol.KNOWN_TYPES)
     }
 
     private fun assertNullFrame(frame: Protocol.Frame?) {

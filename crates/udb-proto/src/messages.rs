@@ -302,3 +302,26 @@ pub struct DiscoverMetaPayload {
     pub capabilities: Vec<String>,
     pub port: u16,
 }
+
+/// Either endpoint -> peer: this is what my clipboard holds now.
+///
+/// `rev` is a Lamport timestamp, not a sequence number: it is only comparable
+/// against the receiver's own counter through the rule in `udb-net::clipboard`, and
+/// it deliberately does not use wall-clock time, because a PC and a phone that
+/// disagree about the time must not disagree about which copy won.
+///
+/// `sha256` and `bytes` describe `text` so a receiver can decide and can record an
+/// audit line without the content ever leaving the process that verified it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardSetPayload {
+    pub rev: u64,
+    /// `"text"` in M6. Any other value is refused, so a later media milestone does
+    /// not need a schema change.
+    pub kind: String,
+    pub text: String,
+    pub sha256: String,
+    pub bytes: u64,
+    /// The sender's own marking that this is not safe to display or forward.
+    #[serde(default)]
+    pub sensitive: bool,
+}

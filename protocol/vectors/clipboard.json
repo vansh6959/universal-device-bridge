@@ -1,0 +1,29 @@
+{
+  "payload": [
+    {
+      "name": "plain-ascii",
+      "payload": {
+        "rev": 1,
+        "kind": "text",
+        "text": "hello",
+        "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        "bytes": 5,
+        "sensitive": false
+      },
+      "wire": "{\"bytes\":5,\"kind\":\"text\",\"rev\":1,\"sensitive\":false,\"sha256\":\"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824\",\"text\":\"hello\"}"
+    },
+    {
+      "name": "emoji-and-newlines",
+      "payload": {
+        "rev": 12,
+        "kind": "text",
+        "text": "line one\nline two 🙂\\done",
+        "sha256": "4450aab929784d71b3b0eaa11e353a04e660250a7d0920cb4804287534ff1f5f",
+        "bytes": 27,
+        "sensitive": true
+      },
+      "wire": "{\"bytes\":27,\"kind\":\"text\",\"rev\":12,\"sensitive\":true,\"sha256\":\"4450aab929784d71b3b0eaa11e353a04e660250a7d0920cb4804287534ff1f5f\",\"text\":\"line one\\nline two 🙂\\\\done\"}"
+    }
+  ],
+  "resolution": []
+}

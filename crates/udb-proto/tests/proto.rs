@@ -97,3 +97,60 @@ fn shared_framing_vectors_match() {
         assert_eq!(encode(kind, &payload).unwrap(), expected, "{}", v["name"]);
     }
 }
+
+/// The clipboard payload is the first message whose body carries user content, so
+/// its exact bytes are pinned: both platforms must emit the same string.
+///
+/// The pinned order is serde_json's sorted-object-key order, not the struct's
+/// declaration order, and the two are not the same call: `to_string(&payload)`
+/// keeps declaration order, while the envelope's `payload` field is a
+/// `serde_json::Value`, whose object is a `BTreeMap`, so the bytes that actually
+/// reach the peer are sorted. Kotlin's `Json.write` sorts too, so sorted is the
+/// only order both sides can produce; this serializes through `Value`, exactly as
+/// `Envelope::new` does, rather than trusting the struct's field order.
+#[test]
+fn clipboard_set_payload_matches_the_shared_vector() {
+    let vectors = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../protocol/vectors/clipboard.json",
+    ))
+    .expect("protocol/vectors/clipboard.json");
+    let doc: serde_json::Value = serde_json::from_str(&vectors).unwrap();
+    for v in doc["payload"].as_array().unwrap() {
+        let p: udb_proto::messages::ClipboardSetPayload =
+            serde_json::from_value(v["payload"].clone()).unwrap();
+        assert_eq!(
+            serde_json::to_string(&serde_json::to_value(&p).unwrap()).unwrap(),
+            v["wire"].as_str().unwrap(),
+            "payload vector {}",
+            v["name"].as_str().unwrap()
+        );
+    }
+}
+
+/// `MessageType` and `protocol/schema/envelope.schema.json` are one list, not two.
+/// Nothing asserted that before M6, which is how `clipboard_set` came to be
+/// declared on both sides and handled by neither.
+#[test]
+fn message_types_are_exactly_the_schema_enum() {
+    let schema = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../protocol/schema/envelope.schema.json",
+    ))
+    .unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&schema).unwrap();
+    let want: Vec<String> = doc["properties"]["type"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap().to_string())
+        .collect();
+    let mut have: Vec<String> = vec![];
+    for kind in udb_proto::all_message_types() {
+        have.push(serde_json::to_string(&kind).unwrap().trim_matches('"').to_string());
+    }
+    have.sort();
+    let mut want = want;
+    want.sort();
+    assert_eq!(have, want, "the Rust enum and the schema enum must be one list");
+}

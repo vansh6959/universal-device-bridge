@@ -262,6 +262,40 @@ object Protocol {
         }
     }
 
+    /**
+     * `clipboard_set` — the first message whose payload carries user content. The
+     * key order is not declaration order: serde_json sorts object keys by UTF-8
+     * byte once the payload is a `Value` (which is what an envelope carries), and
+     * [Json.write] does the same, so `bytes, kind, rev, sensitive, sha256, text`
+     * is what both peers must see.
+     *
+     * [bytes] is derived from [text] rather than taken as an argument: a sender
+     * that could declare its own length could understate the content it is
+     * pushing. `kind` is `"text"` for M6, exactly as Rust's `ClipboardSetPayload`
+     * documents it.
+     */
+    fun clipboardSet(
+        id: String,
+        ts: Long,
+        rev: Long,
+        text: String,
+        sha256: String,
+        sensitive: Boolean,
+    ): Envelope {
+        val bytes = text.toByteArray(Charsets.UTF_8).size.toLong()
+        val payload = JsonValue.Obj(
+            mapOf(
+                "rev" to JsonValue.of(rev),
+                "kind" to JsonValue.Str("text"),
+                "text" to JsonValue.Str(text),
+                "sha256" to JsonValue.Str(sha256),
+                "bytes" to JsonValue.of(bytes),
+                "sensitive" to JsonValue.Bool(sensitive),
+            ),
+        )
+        return Envelope(PROTOCOL_VERSION, TYPE_CLIPBOARD_SET, id, ts, payload)
+    }
+
     /** Public JSON entry points used by the JVM parity tests to read shared vectors. */
     fun parseJson(text: String): JsonValue = Json.parse(text)
 
