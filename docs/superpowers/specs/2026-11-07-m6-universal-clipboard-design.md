@@ -161,11 +161,11 @@ On receiving a peer's clip: `peer_rev_seen = max(peer_rev_seen, rev)`, and if it
 
 ### 7.3 Applying
 
-An incoming item is applied iff:
+An incoming item is applied iff it passes policy (§10) and, on ordering:
 
-- `kind` is known, `bytes` within bound, `sensitive` false; and
-- its envelope `id` is not in `seen_ids` (duplicate delivery defence); and
-- `rev > held.rev`, **or** (`rev == held.rev` **and** the routed peer id sorts before `held.origin`).
+- this device holds nothing, and `rev` is greater than the highest revision it has **seen** — not merely greater than zero, because a device that was disabled while a peer climbed to 50 must not later accept a redelivered 3; or
+- `rev > held.rev`; or
+- `rev == held.rev` **and** the routed peer id sorts before `held.owner`.
 
 Then `held = {rev, sha, origin: peer}`, `lamport = max(lamport, rev)`, and the local clipboard is written with **this device's own** marker — not the peer's, because recognition is by self-comparison — so §7.2 step 1 fires on the resulting local change.
 
