@@ -167,7 +167,9 @@ An incoming item is applied iff:
 - its envelope `id` is not in `seen_ids` (duplicate delivery defence); and
 - `rev > held.rev`, **or** (`rev == held.rev` **and** the routed peer id sorts before `held.origin`).
 
-Then `held = {rev, sha, origin: peer}`, `lamport = max(lamport, rev)`, and the local clipboard is written with the origin marker so §7.2 step 1 fires. Defence two: even if the origin marker is stripped by some other application, the applied item's `rev` is not greater than what was just sent, so it cannot re-trigger.
+Then `held = {rev, sha, origin: peer}`, `lamport = max(lamport, rev)`, and the local clipboard is written with **this device's own** marker — not the peer's, because recognition is by self-comparison — so §7.2 step 1 fires on the resulting local change.
+
+Defence two is digest equality, not the revision rule. If some other application strips the marker, the echo leaves at a *higher* `rev` — §7.2 step 3 guarantees a local change increments past the shared maximum, so a revision comparison cannot stop it. What stops it is that the receiver already holds those exact bytes: `sha` matches, the item is `SkippedDuplicate`, and nothing is written, so no second echo is generated. The sender's own `last_sent_sha` closes the same hole from the other side. The revision rule's job is ordering between genuinely different contents; it is not a loop defence, and an earlier draft of this section said it was.
 
 ### 7.4 Simultaneous changes, stated exactly
 
