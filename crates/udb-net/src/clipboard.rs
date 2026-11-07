@@ -174,14 +174,27 @@ impl<B: ClipboardBridge> ClipboardState<B> {
         })
     }
 
-    /// A peer's item arrived. Decide, and if it wins, write it and adopt its clock.
+    /// A peer's item arrived. Decide, and if it wins, write it.
     ///
-    /// The rule is last-writer-wins on a Lamport counter with a device-id tie-break,
-    /// evaluated identically on both devices. That guarantees both converge to one
-    /// value and neither re-sends it. It does not guarantee the winner is the copy
-    /// the user wanted, and this design does not claim that.
+    /// The rule is last-writer-wins on a Lamport counter with a device-id
+    /// tie-break, evaluated identically on both devices. That guarantees both
+    /// converge to one value and neither re-sends it. It does not guarantee the
+    /// winner is the copy the user wanted, and this design does not claim that.
+    ///
+    /// The clock is raised on receipt, above every gate including the grant, so it
+    /// is true of every item that reaches this function whatever it then decides: a
+    /// revision this device has seen is a revision it has seen, and no refusal is
+    /// allowed to forget one. Spec §7.2 keeps the two concerns apart — the
+    /// observation happens "on receiving a peer's clip", while §7.3 decides whether
+    /// to apply it.
     pub fn accept_remote(&mut self, from: &str, p: &ClipboardSetPayload) -> RemoteDecision {
-        // The grant is checked first, before any content is looked at: a peer that
+        // The clock advances on what we have seen, not on what we are about to send:
+        // a lost item still raises the floor, so a later send cannot look older
+        // than something the peer already holds. Raising a counter is not consent,
+        // not storage, and not transmission — no content is looked at here, and
+        // every gate below still refuses, for its own reason.
+        self.lamport = self.lamport.max(p.rev);
+        // The grant is checked next, before any content is looked at: a peer that
         // is not synced costs this device nothing, not even a digest.
         if !self.enabled {
             return RemoteDecision::SkippedDisabled;
@@ -204,10 +217,6 @@ impl<B: ClipboardBridge> ClipboardState<B> {
         if p.sensitive {
             return RemoteDecision::SkippedSensitive;
         }
-        // The clock advances on what we have seen, not on what we are about to send:
-        // a lost item still raises the floor, so a later send cannot look older
-        // than something the peer already holds.
-        self.lamport = self.lamport.max(p.rev);
 
         let wins = match self.held.as_ref() {
             None => true,

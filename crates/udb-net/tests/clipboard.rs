@@ -448,6 +448,154 @@ fn a_stale_item_still_moves_the_clock() {
     assert!(first.rev < next.rev);
 }
 
+/// The floor rises on what was *seen*, including what was refused for having the
+/// grant off: raising a counter is not consent, not storage, and not transmission.
+/// Skipping it is not a nicety either — the cycle below is an ordinary thing a user
+/// does, and without it the first copy after enabling looks older than what the peer
+/// already holds, loses, and keeps losing, because a revision is only ever learned
+/// from an item this device accepts. Spec §7.2 states it separately from applying:
+/// "On receiving a peer's clip: `peer_rev_seen = max(peer_rev_seen, rev)`".
+#[test]
+fn a_revision_seen_while_disabled_still_raises_the_floor() {
+    let (bridge, eyes) = fake();
+    let mut me = ClipboardState::new("me", bridge);
+    me.set_enabled(false);
+
+    // The peer really is at rev 50: it copied fifty times while our grant was off.
+    let (peer_bridge, peer_eyes) = fake();
+    let mut peer = ClipboardState::new("peer", peer_bridge);
+    peer.set_enabled(true);
+    let mut theirs = None;
+    for n in 0..50 {
+        peer_eyes.set_text(&format!("theirs {n}"));
+        theirs = peer.note_local_change();
+    }
+    let theirs = theirs.expect("the peer's last copy is sent");
+    assert_eq!(50, theirs.rev, "the premise: the peer sits at rev 50");
+
+    assert_eq!(
+        RemoteDecision::SkippedDisabled,
+        me.accept_remote("peer", &theirs),
+        "and the refusal is still a refusal"
+    );
+    assert_eq!(None, eyes.text(), "a disabled device places nothing");
+
+    // The user turns sync on and copies something of their own.
+    me.set_enabled(true);
+    eyes.set_text("mine");
+    let sent = me
+        .note_local_change()
+        .expect("an enabled device sends a real copy");
+    let outcome = peer.accept_remote("me", &sent);
+
+    assert!(
+        sent.rev > 50,
+        "rev {} must clear the 50 seen while disabled — the peer answered {outcome:?} \
+         and kept its own copy, so the pair never converges after an enable",
+        sent.rev
+    );
+    assert_eq!(
+        RemoteDecision::Applied { rev: sent.rev },
+        outcome,
+        "the peer that holds rev 50 takes the newer item"
+    );
+    assert_eq!(
+        Some("mine"),
+        peer_eyes.text().as_deref(),
+        "and the pair is converged, not merely agreed"
+    );
+}
+
+/// Moving the clock advance above the gates must not change one answer: every
+/// refusal still refuses, for its own reason, whatever revision it arrives at, and
+/// nothing about it is placed or written or remembered. Then the floor each refusal
+/// leaves behind is checked — the next local copy clears every one of them — and the
+/// stale rule is checked to still answer on the resolution rule alone rather than
+/// on the raised counter.
+#[test]
+fn every_refusal_still_refuses_at_a_high_revision_and_still_raises_the_floor() {
+    let (bridge, eyes) = fake();
+    let mut st = ClipboardState::new("me", bridge);
+    st.set_enabled(true);
+
+    let mut unknown_kind = clip(400, "an image");
+    unknown_kind.kind = "image/png".into();
+    let oversized = clip(401, &"y".repeat(CLIPBOARD_TEXT_MAX as usize + 1));
+    let empty = clip(402, "");
+    let mut false_claim = clip(403, "");
+    false_claim.bytes = 12;
+    let mut sensitive = clip(404, "4821");
+    sensitive.sensitive = true;
+
+    let cases: Vec<(&str, ClipboardSetPayload, RemoteDecision)> = vec![
+        ("an unknown kind", unknown_kind, RemoteDecision::RefusedKind),
+        ("oversized text", oversized, RemoteDecision::RefusedTooLarge),
+        ("an empty item", empty, RemoteDecision::RefusedEmpty),
+        (
+            "an empty item under a false claim",
+            false_claim,
+            RemoteDecision::RefusedEmpty,
+        ),
+        (
+            "a sensitive item",
+            sensitive,
+            RemoteDecision::SkippedSensitive,
+        ),
+    ];
+
+    let mut names: Vec<&str> = Vec::new();
+    for (what, p, want) in &cases {
+        let got = st.accept_remote("peer", p);
+        assert_eq!(
+            *want, got,
+            "{what} arriving at rev {} must refuse, and refuse for its own reason",
+            p.rev
+        );
+        names.push(decision_name(&got));
+    }
+    names.sort();
+    names.dedup();
+    assert_eq!(
+        4,
+        names.len(),
+        "five cases must answer in four distinct ways — no refusal collapsed into another"
+    );
+
+    assert_eq!(None, eyes.text(), "no refusal places anything");
+    assert!(
+        eyes.writes().is_empty(),
+        "no refusal asks the bridge for a write"
+    );
+    assert_eq!(
+        None,
+        st.held(),
+        "no refusal is remembered as the current item"
+    );
+
+    eyes.set_text("mine");
+    let sent = st
+        .note_local_change()
+        .expect("a real copy after the refusals is sent");
+    assert!(
+        sent.rev > 404,
+        "rev {} must clear every revision refused above",
+        sent.rev
+    );
+
+    // The raised counter is a floor, not a licence: an item below what we now hold
+    // still loses the resolution rule, and still places nothing.
+    assert_eq!(
+        RemoteDecision::SkippedStale,
+        st.accept_remote("peer", &clip(404, "too late")),
+        "the peer's older item still loses to our own copy"
+    );
+    assert_eq!(
+        Some("mine"),
+        eyes.text().as_deref(),
+        "and a stale item places nothing"
+    );
+}
+
 /// The revision rule cannot see a transport that delivers the same envelope twice,
 /// so the id ring is the third dedupe and the only one keyed on delivery rather than
 /// on content. It is bounded, so a session that lasts a year does not grow a set for
@@ -575,7 +723,9 @@ fn decision_name(d: &RemoteDecision) -> &'static str {
 /// is read twice: the decision it names, and the content that decision claims.
 /// `tie-goes-to-lower-id` and `tie-wins-for-lower-id` are the same incoming revision
 /// seen from opposite sides — that pair is the entire convergence claim, and no
-/// wall-clock value is anywhere in either half of it.
+/// wall-clock value is anywhere in either half of it. A vector may also carry a
+/// `then` step, the sequence the single calls above cannot express; both languages
+/// must walk it, or the sequence rule is prose.
 #[test]
 fn the_resolution_vectors_are_the_rule() {
     let raw = std::fs::read_to_string(concat!(
@@ -617,10 +767,8 @@ fn the_resolution_vectors_are_the_rule() {
 
         let incoming = &v["incoming"];
         let text = incoming["text"].as_str().unwrap();
-        let got = st.accept_remote(
-            v["from"].as_str().unwrap(),
-            &clip(incoming["rev"].as_u64().unwrap(), text),
-        );
+        let rev = incoming["rev"].as_u64().unwrap();
+        let got = st.accept_remote(v["from"].as_str().unwrap(), &clip(rev, text));
         let want = v["want"].as_str().unwrap();
         assert_eq!(want, decision_name(&got), "vector {name}");
         if want == "applied" {
@@ -631,5 +779,31 @@ fn the_resolution_vectors_are_the_rule() {
             eyes.text(),
             "vector {name} does not hold what it decided"
         );
+
+        // An optional fourth step, which is the only way a vector can pin a rule
+        // about *sequence*: what a device sends afterwards has to clear the revision
+        // it saw on the way in, even for an item it refused. `rev` is deliberately
+        // taken from the incoming item rather than written into the vector, so an
+        // implementation cannot pass by lowering the number it is compared against.
+        if let Some(then) = v.get("then") {
+            st.set_enabled(then["enable"].as_bool().unwrap());
+            let copied = then["copy"].as_str().unwrap();
+            eyes.set_text(copied);
+            let sent = st
+                .note_local_change()
+                .unwrap_or_else(|| panic!("vector {name}: the copy after `then` is sent"));
+            assert_eq!(copied, sent.text, "vector {name} sends other text");
+            assert_eq!("text", sent.kind, "vector {name} sends another kind");
+            assert!(
+                sent.rev > rev,
+                "vector {name}: rev {} must clear the {rev} seen on the way in",
+                sent.rev
+            );
+            assert_eq!(
+                Some(copied),
+                eyes.text().as_deref(),
+                "vector {name}: the copy that was sent is still the local item"
+            );
+        }
     }
 }

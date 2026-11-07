@@ -77,6 +77,15 @@
       "from": "bbb",
       "incoming": { "rev": 1, "text": "theirs" },
       "want": "skipped_disabled"
+    },
+    {
+      "name": "floor-rises-on-a-refused-receipt",
+      "me": "aaa",
+      "enabled": false,
+      "from": "bbb",
+      "incoming": { "rev": 50, "text": "theirs" },
+      "want": "skipped_disabled",
+      "then": { "enable": true, "copy": "mine" }
     }
   ]
 }
