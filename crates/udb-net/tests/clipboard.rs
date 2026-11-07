@@ -427,6 +427,27 @@ fn the_wire_path_refuses_by_line_and_publishes_by_fields() {
     );
 }
 
+/// A peer that understates its count must not slip an oversized body past the wire
+/// gate. The claim is a peer's assertion; the text is what would actually be handed
+/// on, so both are measured. Kotlin already measures both — this pins Rust to the
+/// same decision so the two cannot publish different things for one frame.
+#[test]
+fn an_under_declared_oversized_body_is_refused_by_the_wire_gate() {
+    let body = "x".repeat(70_000);
+    let lying = ClipboardSetPayload {
+        bytes: 5,
+        ..clip(11, &body)
+    };
+    match classify_clip_receive(11, "sess-1", "peer-1", &lying) {
+        ClipReceive::Refused { line } => {
+            assert!(line.contains("reason=too_large"), "{line}");
+        }
+        ClipReceive::Publish { .. } => {
+            panic!("a 70 KB body claiming five bytes must not be published")
+        }
+    }
+}
+
 /// Applying the peer's item must not send it straight back. This is the failure
 /// that would make two always-on devices echo one clipboard forever, and it is the
 /// reason the origin marker is a method on the bridge rather than a field of the
@@ -1292,4 +1313,60 @@ fn the_resolution_vectors_are_the_rule() {
         every_decision, decisions_seen,
         "the resolution vectors must produce every decision the rule has"
     );
+}
+
+/// The wire gate, pinned from the same file the Kotlin harness reads. `classify` is
+/// what the live receive path runs before anything is logged or emitted, so a
+/// divergence here is a divergence in what the two platforms publish for one frame.
+/// The under-declared oversized body is the case the independent review found: Rust
+/// once measured only the claim, Kotlin measured the body too.
+#[test]
+fn the_classification_vectors_are_the_wire_gate() {
+    let doc: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../protocol/vectors/clipboard.json",
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let rows = doc
+        .get("classification")
+        .and_then(|v| v.as_array())
+        .expect("the vector file must carry a classification section");
+    assert!(!rows.is_empty(), "classification must not be empty");
+    for row in rows {
+        let name = req_str(row, "name", "classification");
+        assert_only_keys(row, &["name", "payload", "want"], &name);
+        let payload = row.get("payload").expect("payload required");
+        assert_only_keys(
+            payload,
+            &["rev", "kind", "text", "sha256", "bytes", "sensitive"],
+            &format!("{name}.payload"),
+        );
+        let p: ClipboardSetPayload = serde_json::from_value(payload.clone())
+            .unwrap_or_else(|e| panic!("{name}: payload is not a ClipboardSetPayload: {e}"));
+        let want = req_str(row, "want", &name);
+        let got = match classify_clip_receive(0, "sess", "peer", &p) {
+            ClipReceive::Publish { rev, sha256, bytes, sensitive } => {
+                assert_eq!(p.rev, rev, "{name} publishes another revision");
+                assert_eq!(p.sha256, sha256, "{name} publishes another digest");
+                assert_eq!(p.bytes, bytes, "{name} publishes another count");
+                assert_eq!(p.sensitive, sensitive, "{name} publishes another marking");
+                "publish".to_string()
+            }
+            ClipReceive::Refused { line } => {
+                assert!(!line.contains('\n'), "{name}: one payload, one line");
+                if line.contains("reason=bad_digest") {
+                    assert!(line.contains("sha=-"), "{name}: a bad digest is not echoed");
+                    "refused_bad_digest".to_string()
+                } else if line.contains("reason=too_large") {
+                    "refused_too_large".to_string()
+                } else {
+                    panic!("{name}: unrecognised refusal line: {line}");
+                }
+            }
+        };
+        assert_eq!(want, got, "{name}");
+    }
 }

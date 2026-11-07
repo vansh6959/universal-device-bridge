@@ -110,7 +110,11 @@ pub fn classify_clip_receive(
             ),
         };
     }
-    if p.bytes > CLIPBOARD_TEXT_MAX {
+    // Both the claim and the body are measured: `bytes` so a receiver can refuse
+    // without holding what it would rather not, the text because the text is what
+    // would actually be handed on. A peer that understates its count must not slip
+    // an oversized body through. Kotlin measures both; the two must agree.
+    if p.bytes > CLIPBOARD_TEXT_MAX || p.text.len() as u64 > CLIPBOARD_TEXT_MAX {
         return ClipReceive::Refused {
             line: clip_log_line(
                 now_ms,

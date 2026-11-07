@@ -289,4 +289,57 @@ class ClipboardStateTest {
         val every = RemoteDecision.values().map { it.wireName() }.toSet()
         assertEquals("the vectors must produce every decision", every, seen)
     }
+
+    /** The wire gate, from the same file the Rust harness reads. `classify` runs on
+     * the live receive path before anything is logged or emitted, so the two must
+     * publish the same thing for one frame — including the under-declared oversized
+     * body the independent review found Rust once publishing. */
+    @Test
+    fun theClassificationVectorsAreTheWireGate() {
+        val text = object {}.javaClass.getResourceAsStream("/vectors/clipboard.json")!!
+            .readBytes().toString(Charsets.UTF_8)
+        val doc = obj(Protocol.parseJson(text))
+        val rows = (doc["classification"] as Protocol.JsonValue.Arr).items
+        assertTrue("classification must not be empty", rows.isNotEmpty())
+        for (row in rows) {
+            val v = obj(row)
+            val name = str(v["name"])
+            assertKeys(name, v, setOf("name", "payload", "want"))
+            val pm = obj(v["payload"]!!)
+            assertKeys(
+                "$name.payload", pm,
+                setOf("rev", "kind", "text", "sha256", "bytes", "sensitive"),
+            )
+            val p = ClipboardSpec(
+                rev = num(pm["rev"]),
+                kind = str(pm["kind"]),
+                text = str(pm["text"]),
+                sha256 = str(pm["sha256"]),
+                bytes = num(pm["bytes"]),
+                sensitive = bool(pm["sensitive"]),
+            )
+            val want = str(v["want"])
+            val got = when (val c = classifyClipReceive(0, "sess", "peer", p)) {
+                is ClipReceive.Publish -> {
+                    assertEquals("$name publishes another revision", p.rev, c.rev)
+                    assertEquals("$name publishes another digest", p.sha256, c.sha256)
+                    assertEquals("$name publishes another count", p.bytes, c.bytes)
+                    assertEquals("$name publishes another marking", p.sensitive, c.sensitive)
+                    "publish"
+                }
+                is ClipReceive.Refused -> {
+                    assertTrue("$name: one payload, one line", !c.line.contains('\n'))
+                    when {
+                        c.line.contains("reason=bad_digest") -> {
+                            assertTrue("$name: a bad digest is not echoed", c.line.contains("sha=-"))
+                            "refused_bad_digest"
+                        }
+                        c.line.contains("reason=too_large") -> "refused_too_large"
+                        else -> error("$name: unrecognised refusal line: ${c.line}")
+                    }
+                }
+            }
+            assertEquals(name, want, got)
+        }
+    }
 }
