@@ -16,7 +16,7 @@
 - File-transfer behaviour is unchanged. `transfer.rs:2862-2867`'s catch-all is **not** loosened; clipboard frames must never reach it, and Task 4 proves that.
 - Pairing, SPAKE2+, TLS pinning and session identity binding are not touched.
 - Message kinds are **JSON strings** (`#[serde(rename_all = "snake_case")]`), not numbers.
-- Payload object keys are sorted by UTF-8 bytes on both sides (Rust `serde_json::Value` is a `BTreeMap`; Kotlin sorts explicitly at `Protocol.kt:447-452`). Struct field declaration order does not affect the wire.
+- Payload object keys are sorted by UTF-8 bytes on both sides — but **only once the payload is a `serde_json::Value`**, which is what `Envelope.payload` is. `serde_json::to_string(&some_struct)` emits *declaration order*, not sorted order; the sorting is a property of `Value`'s `BTreeMap`, not of serde. Kotlin sorts unconditionally at `Protocol.kt:447-452`, so the sorted order is the only cross-platform one. Consequence for every golden in this plan: serialize through `serde_json::to_value(p)` then `to_string`, never directly off the struct. Corrected by Task 1's implementer after the original snippet rested on the wrong premise.
 - No new dependency. `windows` v0.62.2 is already resolved in `src-tauri/Cargo.lock:5118`; no clipboard crate is added.
 - Clipboard **text is never** written to disk, never placed in a `RuntimeEvent`, never interpolated into a log line, trace, or error string. Only `sha256`, `bytes`, `rev`, direction and peer id may appear.
 - Text bound: `65_536` UTF-8 bytes. Oversized is refused at the application layer, never framed.
