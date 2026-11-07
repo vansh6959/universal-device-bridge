@@ -29,6 +29,27 @@ pub const CLIPBOARD_TEXT_MAX: u64 = 65_536;
 /// a schema change to do it.
 pub const CLIPBOARD_KIND_TEXT: &str = "text";
 
+/// The largest revision this device lets a peer's claim put into its arithmetic.
+///
+/// `rev` is a peer-supplied JSON number with no range check anywhere on the way in,
+/// and the floor rises on a refused receipt, so one malformed frame is enough to
+/// define this device's clock as `u64::MAX`. The next local copy is then an addition
+/// at the top of the range, which panics in a debug build — every test build, and
+/// the app's own self-test path — and wraps to zero in a release one, collapsing the
+/// floor and re-opening exactly the staleness hole the floor exists to close. A
+/// quarter of `u64` is astronomically more revisions than a clipboard session can
+/// produce (one increment per copy, ever), and it leaves the upper three quarters as
+/// headroom, so no addition here has an overflow to find.
+///
+/// Receiver-side arithmetic only: the payload keeps its `u64` and no sender is told
+/// about the bound, because a claim outside it costs the peer nothing it did not
+/// already have — the item applies, or loses, exactly as it would have. Both sides
+/// clamp identically, so a tie cannot be decided differently at the two ends of a
+/// session: `claimed` is the one revision value this device adopts, remembers,
+/// reports and compares, and `held.rev` never holds a number this device could not
+/// itself have produced.
+const ADOPTED_REV_MAX: u64 = u64::MAX >> 2;
+
 /// How many envelope ids one peer's state remembers. Bounded, because a long-lived
 /// session cannot grow a set without limit.
 const SEEN_IDS_MAX: usize = 32;
@@ -155,8 +176,12 @@ impl<B: ClipboardBridge> ClipboardState<B> {
         }
         // `lamport` already carries the highest revision ever seen, remote items
         // included, so the next send cannot look older than anything either side
-        // holds. See `accept_remote`, which raises the same counter on sight.
-        self.lamport += 1;
+        // holds. See `accept_remote`, which raises the same counter on sight and
+        // bounds what it merges in. Saturating because this is the only addition in
+        // the module and an overflow here is a panic in a debug build and a clock
+        // reset in a release one; `ADOPTED_REV_MAX` keeps that edge unreachable, and
+        // this keeps it harmless even if something later makes it reachable.
+        self.lamport = self.lamport.saturating_add(1);
         let rev = self.lamport;
         self.last_sent_sha = Some(sha.clone());
         self.held = Some(HeldClip {
@@ -187,13 +212,31 @@ impl<B: ClipboardBridge> ClipboardState<B> {
     /// allowed to forget one. Spec §7.2 keeps the two concerns apart — the
     /// observation happens "on receiving a peer's clip", while §7.3 decides whether
     /// to apply it.
+    ///
+    /// Because the floor rises even for an item that is refused, the resolution rule
+    /// reads the floor and not only `held`: a device that has refused everything so
+    /// far holds nothing yet has seen plenty, and an item older than what it has
+    /// seen is stale for it exactly as it is for the peer that applied that item.
+    /// Answering the two differently is a divergence neither side can send away.
     pub fn accept_remote(&mut self, from: &str, p: &ClipboardSetPayload) -> RemoteDecision {
         // The clock advances on what we have seen, not on what we are about to send:
         // a lost item still raises the floor, so a later send cannot look older
         // than something the peer already holds. Raising a counter is not consent,
         // not storage, and not transmission — no content is looked at here, and
         // every gate below still refuses, for its own reason.
-        self.lamport = self.lamport.max(p.rev);
+        //
+        // `seen_before` is that floor as this device knew it *before* this receipt,
+        // which is the number the resolution rule needs when it holds nothing: after
+        // the next line `lamport` no longer distinguishes "never saw anything" from
+        // "saw rev 50 and refused it".
+        let seen_before = self.lamport;
+        // The peer's claim is bounded on the way in, because this is the only place a
+        // number the peer typed enters this device's arithmetic. See
+        // `ADOPTED_REV_MAX`; `claimed` rather than `p.rev` is what the rule below
+        // weighs and what this device adopts, so nothing here ever weighs a bounded
+        // quantity against an unbounded one, and no addition can find an overflow.
+        let claimed = p.rev.min(ADOPTED_REV_MAX);
+        self.lamport = self.lamport.max(claimed);
         // The grant is checked next, before any content is looked at: a peer that
         // is not synced costs this device nothing, not even a digest.
         if !self.enabled {
@@ -210,7 +253,8 @@ impl<B: ClipboardBridge> ClipboardState<B> {
         }
         // The bound is checked against both for the same reason — `bytes` so a
         // receiver can refuse without measuring what it would rather not hold, the
-        // text because the text is what would actually land.
+        // text because the text is what would actually land. Strictly greater: text
+        // of exactly `CLIPBOARD_TEXT_MAX` is within the bound, and the vectors say so.
         if p.bytes > CLIPBOARD_TEXT_MAX || p.text.len() as u64 > CLIPBOARD_TEXT_MAX {
             return RemoteDecision::RefusedTooLarge;
         }
@@ -219,12 +263,19 @@ impl<B: ClipboardBridge> ClipboardState<B> {
         }
 
         let wins = match self.held.as_ref() {
-            None => true,
-            Some(h) if p.rev > h.rev => true,
+            // Holding nothing is not the same as having seen nothing. A device whose
+            // grant was off, or which refused every item so far, has an empty `held`
+            // and a floor it has to respect: answering `true` here would write an
+            // out-of-order rev 3 for this device while its peer, which applied the
+            // rev 50 that arrived first, refused that very item — two clipboards, and
+            // neither one sends again. A genuinely fresh device has a floor of zero,
+            // so its first item at rev 1 still applies.
+            None => claimed > seen_before,
+            Some(h) if claimed > h.rev => true,
             // The same revision seen from the two sides must resolve the same way on
             // both, which is why the comparison is against the *routed* peer id and
             // not against anything a payload claims.
-            Some(h) if p.rev == h.rev => from < h.owner.as_str(),
+            Some(h) if claimed == h.rev => from < h.owner.as_str(),
             Some(_) => false,
         };
         if !wins {
@@ -239,13 +290,15 @@ impl<B: ClipboardBridge> ClipboardState<B> {
             return RemoteDecision::SkippedDuplicate;
         }
         self.bridge.write(&p.text, &self.me);
+        // What this device remembers and reports is the bounded claim, so `held` can
+        // never carry a revision this device could not have produced itself.
         self.held = Some(HeldClip {
-            rev: p.rev,
+            rev: claimed,
             sha256: sha,
             owner: from.to_string(),
         });
         self.last_sent_sha = None;
-        RemoteDecision::Applied { rev: p.rev }
+        RemoteDecision::Applied { rev: claimed }
     }
 
     /// Remember an envelope id; report whether it was already seen. Bounded, so a

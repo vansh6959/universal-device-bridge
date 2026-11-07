@@ -619,6 +619,199 @@ fn an_envelope_id_is_new_only_once() {
     );
 }
 
+/// A floor raised by a *refusal* is a floor, not a note. `held` is only ever set
+/// when something is applied or locally copied, so `(lamport = 50, held = None)` is
+/// the ordinary state of a device that has been disabled or that refused items —
+/// and an item at `rev 3` must not be written to the user's clipboard while the
+/// peer that holds `rev 50` refuses that same content as stale. Spec §7.2 raises the
+/// clock on receipt, so the resolution rule has to read it even when it holds
+/// nothing: the empty arm compares the incoming revision against the floor as it
+/// was *before* this receipt, not against true.
+#[test]
+fn a_revision_refused_on_sight_still_makes_a_later_lower_item_stale() {
+    let (bridge, eyes) = fake();
+    let mut refuser = ClipboardState::new("me", bridge);
+    refuser.set_enabled(true);
+
+    // The peer really is at rev 50. This device sees it and refuses it for a
+    // content reason, so it remembers nothing and holds nothing.
+    let mut sensitive = clip(50, "theirs now");
+    sensitive.sensitive = true;
+    assert_eq!(
+        RemoteDecision::SkippedSensitive,
+        refuser.accept_remote("peer", &sensitive)
+    );
+    assert_eq!(None, refuser.held(), "and the refusal remembered nothing");
+    assert_eq!(None, eyes.text(), "or placed anything");
+
+    let older = clip(3, "theirs then");
+
+    // The same item, seen by a device that *did* apply rev 50, is stale. Those two
+    // devices are the two halves of one session: if they answer the same item
+    // differently they end up holding different clips, and neither sends again.
+    let (holder_bridge, holder_eyes) = fake();
+    let mut holder = ClipboardState::new("me", holder_bridge);
+    holder.set_enabled(true);
+    assert_eq!(
+        RemoteDecision::Applied { rev: 50 },
+        holder.accept_remote("peer", &clip(50, "theirs now"))
+    );
+    assert_eq!(
+        RemoteDecision::SkippedStale,
+        holder.accept_remote("peer", &older),
+        "the device holding rev 50 refuses the older item"
+    );
+
+    assert_eq!(
+        RemoteDecision::SkippedStale,
+        refuser.accept_remote("peer", &older),
+        "so must the device that saw rev 50 and refused it — the floor it left \
+         behind is the same floor"
+    );
+    assert_eq!(None, eyes.text(), "a stale item places nothing");
+    assert!(
+        eyes.writes().is_empty(),
+        "and never reaches the bridge at all"
+    );
+    assert_eq!(None, refuser.held());
+    assert_eq!(
+        Some("theirs now"),
+        holder_eyes.text().as_deref(),
+        "both devices still converge on the clip the peer actually holds"
+    );
+
+    // A genuinely fresh device — a floor of 0, nothing ever seen — is unaffected:
+    // its first item at rev 1 is newer than everything it has seen. This is the
+    // `nothing-held-applies` vector, asserted here so the fix cannot be a blanket
+    // refusal.
+    let (fresh_bridge, fresh_eyes) = fake();
+    let mut fresh = ClipboardState::new("me", fresh_bridge);
+    fresh.set_enabled(true);
+    assert_eq!(
+        RemoteDecision::Applied { rev: 1 },
+        fresh.accept_remote("peer", &clip(1, "theirs"))
+    );
+    assert_eq!(Some("theirs"), fresh_eyes.text().as_deref());
+}
+
+/// The sequence of item 1 stated as the sequence itself, through the *grant* rather
+/// than through a content gate: sync off, a `rev 50` receipt refused on sight, sync
+/// on, and then an out-of-order or redelivered frame at `rev 3`. The floor rose to 50
+/// on the first step while `held` stayed `None`, and the peer that applied rev 50
+/// refuses that same `rev 3` content as stale — so this device has to refuse it too,
+/// or the pair lands on two different clips with neither one sending again.
+#[test]
+fn an_item_refused_only_for_the_grant_still_makes_a_later_lower_item_stale() {
+    let (bridge, eyes) = fake();
+    let mut st = ClipboardState::new("me", bridge);
+
+    st.set_enabled(false);
+    assert_eq!(
+        RemoteDecision::SkippedDisabled,
+        st.accept_remote("peer", &clip(50, "theirs now")),
+        "off means off: nothing is consulted and nothing is applied"
+    );
+    assert_eq!(None, st.held(), "and the refusal remembers nothing");
+    assert_eq!(None, eyes.text());
+
+    st.set_enabled(true);
+    assert_eq!(
+        RemoteDecision::SkippedStale,
+        st.accept_remote("peer", &clip(3, "theirs then")),
+        "the rev 3 that the peer holding rev 50 refuses must not be written to the \
+         user's clipboard here either"
+    );
+    assert_eq!(None, eyes.text(), "a stale item places nothing");
+    assert!(
+        eyes.writes().is_empty(),
+        "and never reaches the bridge at all"
+    );
+    assert_eq!(None, st.held());
+
+    // The floor is a floor, not a wall: a newer item still applies, and a copy of
+    // this device's own still clears everything it has seen.
+    assert_eq!(
+        RemoteDecision::Applied { rev: 60 },
+        st.accept_remote("peer", &clip(60, "theirs next"))
+    );
+    assert_eq!(Some("theirs next"), eyes.text().as_deref());
+    eyes.set_text("mine");
+    let sent = st
+        .note_local_change()
+        .expect("a real copy is still sent after that sequence");
+    assert!(
+        sent.rev > 60,
+        "rev {} must clear the 60 just applied",
+        sent.rev
+    );
+}
+
+/// Item 3: `rev` is a peer-supplied JSON number with no range check, and since the
+/// floor now rises on a refused receipt, one malformed frame is enough to put
+/// `u64::MAX` into this device's clock. The next local copy then adds at the top of
+/// the range, which panics in a debug build (every test build, and the app's own
+/// self-test path) and wraps to 0 in a release one — collapsing the floor and
+/// re-opening exactly the staleness hole the test above closes.
+#[test]
+fn a_peer_claiming_the_whole_u64_range_neither_panics_nor_strands_this_device() {
+    let (bridge, eyes) = fake();
+    let mut st = ClipboardState::new("me", bridge);
+    st.set_enabled(true);
+
+    let adopted = match st.accept_remote("peer", &clip(u64::MAX, "theirs")) {
+        RemoteDecision::Applied { rev } => rev,
+        other => panic!("a valid item still applies, whatever it claims: {other:?}"),
+    };
+
+    // The arithmetic that used to overflow: the copy straight after the wild claim.
+    eyes.set_text("mine");
+    let sent = st
+        .note_local_change()
+        .expect("a local copy after a wild claim is still sent");
+    assert!(
+        sent.rev > adopted,
+        "rev {} must clear the {adopted} adopted above, rather than wrap towards \
+         zero and make this device the oldest thing in the session",
+        sent.rev
+    );
+    assert!(
+        adopted < u64::MAX,
+        "the claimed revision is clamped on the way in, not adopted whole: {adopted}"
+    );
+    assert!(
+        sent.rev < u64::MAX,
+        "and the clock leaves headroom, so the next copy is an ordinary addition"
+    );
+
+    // The refused path is equally harmless: a wild claim carried by an item this
+    // device refuses cannot strand the clock either, because a refusal still raises
+    // a bounded floor.
+    let mut boastful = clip(u64::MAX, "an image");
+    boastful.kind = "image/png".into();
+    assert_eq!(
+        RemoteDecision::RefusedKind,
+        st.accept_remote("peer", &boastful),
+        "and the refusal is still a refusal"
+    );
+    eyes.set_text("mine again");
+    let again = st
+        .note_local_change()
+        .expect("a copy after a refused wild claim is still sent");
+    assert!(
+        again.rev > sent.rev,
+        "the clock keeps rising rather than sticking: {} then {}",
+        sent.rev,
+        again.rev
+    );
+
+    assert_eq!(
+        vec![("theirs".to_string(), "me".to_string())],
+        eyes.writes(),
+        "the wild claim applied once, and the refused one wrote nothing"
+    );
+    assert_eq!(Some("mine again"), eyes.text().as_deref());
+}
+
 /// Defence two, first half: with the marker gone, the revision rule alone still
 /// refuses the same item. `accept_remote` never looks at the marker, so a replay
 /// that defence one would have caught is caught twice over — and the tie-break is
@@ -718,6 +911,135 @@ fn decision_name(d: &RemoteDecision) -> &'static str {
     }
 }
 
+/// The clauses the vector harness reads, at each level of a vector, and nothing
+/// else. Item 4: `if let Some(_)` cannot tell "absent" from "spelled wrongly", so a
+/// clause nobody reads has to fail the run rather than pass it quietly — a rule that
+/// is in the file and not in a harness is exactly a rule that is not tested. Task 5's
+/// Kotlin harness understands this same list, key for key, and nothing more.
+const VECTOR_KEYS: &[&str] = &[
+    "name", "me", "enabled", "held", "from", "incoming", "want", "then",
+];
+const HELD_KEYS: &[&str] = &["owner", "rev", "text"];
+const INCOMING_KEYS: &[&str] = &["rev", "text", "kind", "bytes", "sensitive"];
+const THEN_KEYS: &[&str] = &["enable", "copy"];
+
+/// The text an `incoming` clause carries when it does not say: a clip that no rule in
+/// this file has any reason to refuse, so a vector about `kind`, `bytes` or
+/// `sensitive` states only the one field it is about.
+const DEFAULT_INCOMING_TEXT: &str = "theirs";
+
+/// Fail closed on a clause this harness does not read, rather than skip it.
+fn assert_only_keys(obj: &serde_json::Value, allowed: &[&str], context: &str) {
+    let map = obj
+        .as_object()
+        .unwrap_or_else(|| panic!("{context} must be an object"));
+    for key in map.keys() {
+        assert!(
+            allowed.contains(&key.as_str()),
+            "{context}: `{key}` is a clause the Rust harness does not read, so \
+             nothing in either language would assert it. Keys understood here: \
+             {allowed:?}"
+        );
+    }
+}
+
+/// The readers below exist so that a missing or mistyped clause names the vector it
+/// came from. A bare `unwrap()` on the `Null` that indexing a missing key returns
+/// says only "panicked at the harness line", which is how a contract file ends up
+/// reading as a bug in the test rather than in itself. A clause that is present with
+/// the wrong type is the same class of failure, so it panics too rather than reading
+/// as absent.
+fn req_str(obj: &serde_json::Value, key: &str, context: &str) -> String {
+    let value = obj
+        .get(key)
+        .unwrap_or_else(|| panic!("{context}: `{key}` is required"));
+    value
+        .as_str()
+        .unwrap_or_else(|| panic!("{context}: `{key}` is a string, found {value}"))
+        .to_string()
+}
+
+fn req_u64(obj: &serde_json::Value, key: &str, context: &str) -> u64 {
+    let value = obj
+        .get(key)
+        .unwrap_or_else(|| panic!("{context}: `{key}` is required"));
+    value
+        .as_u64()
+        .unwrap_or_else(|| panic!("{context}: `{key}` is a non-negative integer, found {value}"))
+}
+
+fn req_bool(obj: &serde_json::Value, key: &str, context: &str) -> bool {
+    let value = obj
+        .get(key)
+        .unwrap_or_else(|| panic!("{context}: `{key}` is required"));
+    value
+        .as_bool()
+        .unwrap_or_else(|| panic!("{context}: `{key}` is a bool, found {value}"))
+}
+
+fn opt_str(obj: &serde_json::Value, key: &str, context: &str) -> Option<String> {
+    obj.get(key).map(|value| {
+        value
+            .as_str()
+            .unwrap_or_else(|| panic!("{context}: `{key}` is a string when present, found {value}"))
+            .to_string()
+    })
+}
+
+fn opt_u64(obj: &serde_json::Value, key: &str, context: &str) -> Option<u64> {
+    obj.get(key).map(|value| {
+        value.as_u64().unwrap_or_else(|| {
+            panic!("{context}: `{key}` is a non-negative integer when present, found {value}")
+        })
+    })
+}
+
+fn opt_bool(obj: &serde_json::Value, key: &str, context: &str) -> Option<bool> {
+    obj.get(key).map(|value| {
+        value
+            .as_bool()
+            .unwrap_or_else(|| panic!("{context}: `{key}` is a bool when present, found {value}"))
+    })
+}
+
+/// An `incoming` clause as a payload. `rev` is required; `text`, `kind`, `bytes` and
+/// `sensitive` are overrides applied *instead of* what a well-formed item carries, so
+/// an absent one means today's behaviour exactly — kind `"text"`, a byte count taken
+/// from the text, `sensitive` false, and the text the vector names.
+///
+/// Without them the schema could only ever describe an item that passes every content
+/// gate, which is to say the four gates the vectors exist to pin could not be put in
+/// the contract at all, and `skipped_duplicate` could not be put in it either.
+///
+/// The digest is deliberately not an override. It is what the second defence decides
+/// on, it is computed from the text here exactly as the module computes it from the
+/// text there, and a vector able to state a digest independently of the text it
+/// describes would be describing a payload no sender ever builds — including the one
+/// that hides a deleted digest check.
+fn incoming_item(v: &serde_json::Value, context: &str) -> ClipboardSetPayload {
+    let text = opt_str(v, "text", context).unwrap_or_else(|| DEFAULT_INCOMING_TEXT.to_string());
+    let sha256 = sha256_hex(text.as_bytes());
+    let bytes = opt_u64(v, "bytes", context).unwrap_or(text.len() as u64);
+    ClipboardSetPayload {
+        rev: req_u64(v, "rev", context),
+        kind: opt_str(v, "kind", context).unwrap_or_else(|| "text".to_string()),
+        text,
+        sha256,
+        bytes,
+        sensitive: opt_bool(v, "sensitive", context).unwrap_or(false),
+    }
+}
+
+/// How a failure names a vector: by the `name` it carries when it carries a readable
+/// one, and by its position when it does not, so the first message about a broken
+/// vector is never itself unreadable.
+fn vector_label(v: &serde_json::Value, index: usize) -> String {
+    match v.get("name").and_then(|n| n.as_str()) {
+        Some(name) => format!("vector `{name}`"),
+        None => format!("vector #{index}"),
+    }
+}
+
 /// The rule is written twice, once per platform, exactly as the migrations are.
 /// These vectors are what stop the two engines from disagreeing quietly, so each one
 /// is read twice: the decision it names, and the content that decision claims.
@@ -733,51 +1055,83 @@ fn the_resolution_vectors_are_the_rule() {
         "/../../protocol/vectors/clipboard.json",
     ))
     .expect("protocol/vectors/clipboard.json");
-    let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    let vectors = doc["resolution"]
-        .as_array()
+    let doc: serde_json::Value =
+        serde_json::from_str(&raw).expect("protocol/vectors/clipboard.json is valid JSON");
+    let vectors = doc
+        .get("resolution")
+        .and_then(|v| v.as_array())
         .expect("`resolution` is an array");
     assert!(
         !vectors.is_empty(),
         "the resolution vectors are the contract"
     );
 
-    for v in vectors {
-        let name = v["name"].as_str().unwrap();
+    let mut decisions_seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    for (index, v) in vectors.iter().enumerate() {
+        let context = vector_label(v, index);
+        assert_only_keys(v, VECTOR_KEYS, &context);
+        req_str(v, "name", &context);
+
         let (bridge, eyes) = fake();
-        let mut st = ClipboardState::new(v["me"].as_str().unwrap(), bridge);
-        st.set_enabled(v["enabled"].as_bool().unwrap());
+        let mut st = ClipboardState::new(&req_str(v, "me", &context), bridge);
+        st.set_enabled(req_bool(v, "enabled", &context));
 
         // `held` is reached through the public rules rather than a test-only
         // mutator, so a vector can only assert about a state a device can be in.
         let mut expect: Option<String> = None;
         if let Some(h) = v.get("held") {
-            let text = h["text"].as_str().unwrap();
+            let at = format!("{context} `held`");
+            assert_only_keys(h, HELD_KEYS, &at);
+            let seeded_text = req_str(h, "text", &at);
             let seeded = st.accept_remote(
-                h["owner"].as_str().unwrap(),
-                &clip(h["rev"].as_u64().unwrap(), text),
+                &req_str(h, "owner", &at),
+                &clip(req_u64(h, "rev", &at), &seeded_text),
             );
             assert_eq!(
                 "applied",
                 decision_name(&seeded),
-                "vector {name} cannot reach its own premise"
+                "{context} cannot reach its own premise"
             );
-            expect = Some(text.to_string());
+            expect = Some(seeded_text);
         }
 
-        let incoming = &v["incoming"];
-        let text = incoming["text"].as_str().unwrap();
-        let rev = incoming["rev"].as_u64().unwrap();
-        let got = st.accept_remote(v["from"].as_str().unwrap(), &clip(rev, text));
-        let want = v["want"].as_str().unwrap();
-        assert_eq!(want, decision_name(&got), "vector {name}");
+        let at = format!("{context} `incoming`");
+        let incoming = v
+            .get("incoming")
+            .unwrap_or_else(|| panic!("{context}: `incoming` is required"));
+        assert_only_keys(incoming, INCOMING_KEYS, &at);
+        let item = incoming_item(incoming, &at);
+        let from = req_str(v, "from", &context);
+        let want = req_str(v, "want", &context);
+
+        let writes_before = eyes.writes().len();
+        let got = st.accept_remote(&from, &item);
+        let decided = decision_name(&got);
+        assert_eq!(want, decided, "{context}");
+        decisions_seen.insert(decided.to_string());
+
+        // A decision is worth its name only if the clipboard matches it: `applied`
+        // writes and no other answer may, so a language can neither report a skip
+        // while overwriting the user's clip nor report `applied` while leaving it
+        // alone. This is what makes `skipped_duplicate` the vector it has to be — the
+        // same bytes at a newer revision win on the revision and lose on the digest,
+        // and the only acceptable outcome is that nothing is written. Delete the
+        // digest check and that vector fails on the decision *and* on the write.
+        let wrote = eyes.writes().len() - writes_before;
         if want == "applied" {
-            expect = Some(text.to_string());
+            expect = Some(item.text.clone());
+            assert_eq!(1, wrote, "{context} answers applied but wrote nothing");
+        } else {
+            assert_eq!(
+                0, wrote,
+                "{context} answers {want} yet still wrote to the clipboard"
+            );
         }
         assert_eq!(
             expect,
             eyes.text(),
-            "vector {name} does not hold what it decided"
+            "{context} does not hold what it decided"
         );
 
         // An optional fourth step, which is the only way a vector can pin a rule
@@ -786,24 +1140,51 @@ fn the_resolution_vectors_are_the_rule() {
         // taken from the incoming item rather than written into the vector, so an
         // implementation cannot pass by lowering the number it is compared against.
         if let Some(then) = v.get("then") {
-            st.set_enabled(then["enable"].as_bool().unwrap());
-            let copied = then["copy"].as_str().unwrap();
-            eyes.set_text(copied);
+            let at = format!("{context} `then`");
+            assert_only_keys(then, THEN_KEYS, &at);
+            st.set_enabled(req_bool(then, "enable", &at));
+            let copied = req_str(then, "copy", &at);
+            eyes.set_text(&copied);
             let sent = st
                 .note_local_change()
-                .unwrap_or_else(|| panic!("vector {name}: the copy after `then` is sent"));
-            assert_eq!(copied, sent.text, "vector {name} sends other text");
-            assert_eq!("text", sent.kind, "vector {name} sends another kind");
+                .unwrap_or_else(|| panic!("{at}: the copy after `then` is sent"));
+            assert_eq!(copied, sent.text, "{context} sends other text");
+            assert_eq!("text", sent.kind, "{context} sends another kind");
             assert!(
-                sent.rev > rev,
-                "vector {name}: rev {} must clear the {rev} seen on the way in",
-                sent.rev
+                sent.rev > item.rev,
+                "{context}: rev {} must clear the {} seen on the way in",
+                sent.rev,
+                item.rev
             );
             assert_eq!(
-                Some(copied),
+                Some(copied.as_str()),
                 eyes.text().as_deref(),
-                "vector {name}: the copy that was sent is still the local item"
+                "{context}: the copy that was sent is still the local item"
             );
         }
     }
+
+    // Coverage, the other half of item 2: the vectors have to *produce* the rules, not
+    // merely be readable. Every decision the module can answer comes out of at least
+    // one of them, so a platform that drops a gate fails a vector instead of passing
+    // one — and the gate most worth pinning is the digest equality, the defence that
+    // actually terminates an echo once a third-party application has stripped the
+    // origin marker.
+    let every_decision: std::collections::BTreeSet<String> = [
+        "applied",
+        "refused_empty",
+        "refused_kind",
+        "refused_too_large",
+        "skipped_disabled",
+        "skipped_duplicate",
+        "skipped_sensitive",
+        "skipped_stale",
+    ]
+    .iter()
+    .map(|name| (*name).to_string())
+    .collect();
+    assert_eq!(
+        every_decision, decisions_seen,
+        "the resolution vectors must produce every decision the rule has"
+    );
 }
