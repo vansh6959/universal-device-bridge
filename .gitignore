@@ -33,3 +33,7 @@ Thumbs.db
 *.sqlite-wal
 *.sqlite-shm
 data/
+
+# Agent workspaces (never part of the product)
+.worktrees/
+.superpowers/
