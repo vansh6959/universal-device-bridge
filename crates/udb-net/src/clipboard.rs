@@ -5,6 +5,11 @@
 //! written to disk, never placed in an event, and never interpolated into a log
 //! line — `clip_log_line` is the only formatter and it has no text parameter.
 //!
+//! That is only true of a formatter if every string a peer can put into it is
+//! one the peer has to mean. The digest slot is such a string, so it is shape
+//! checked on the way in — `is_sha256_hex`, applied by `classify_clip_receive`,
+//! which is the only thing the wire path asks before it logs or emits.
+//!
 //! This is the one place the three load-bearing properties can be established,
 //! because the rules are written twice — here and in Kotlin's `ClipboardState.kt`
 //! — and only one of the two platforms can be tested against a real clipboard
@@ -24,6 +29,108 @@ use udb_proto::messages::ClipboardSetPayload;
 /// ends the session. `bytes` in the payload lets a receiver refuse before it has
 /// measured anything it would rather not hold.
 pub const CLIPBOARD_TEXT_MAX: u64 = 65_536;
+
+/// How long a SHA-256 digest is when it is written in hex, which is how it is
+/// written on this wire.
+const SHA256_HEX_LEN: usize = 64;
+
+/// Whether a peer's `sha256` claim has the shape of the thing it claims to be.
+///
+/// This is what makes the module header's promise true for every field of a
+/// clipboard line rather than only for the obvious one. `clip_log_line` has no
+/// text parameter, so `text` cannot reach a log; but `sha` does, and it is a
+/// string the peer types. Without a shape check here, the invariant that content
+/// never appears in a log line is defeatable through the field whose declared
+/// purpose is integrity metadata: a claim containing a newline makes one payload
+/// into two log lines, the second entirely the peer's invention, and the same
+/// string then rides the event a renderer will later draw.
+///
+/// Exactly 64 hex characters, and nothing else. The byte length is what is
+/// measured, so a multi-byte character cannot smuggle itself in beside a
+/// hex-looking remainder.
+///
+/// Deliberately a shape check and not a recomputation: the wire path does not hand
+/// this code the text it would run the digest over, and what Task 4's event
+/// reports is a peer's claim. Verifying the claim against the content belongs with
+/// the core's gates, which is the wiring task's job — this function only makes
+/// sure a claim can be logged and displayed safely whichever way it then decides.
+pub fn is_sha256_hex(claim: &str) -> bool {
+    claim.len() == SHA256_HEX_LEN && claim.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// What the wire path may do with one payload it has already parsed.
+///
+/// The receive-side validation lives here, in a function that turns the peer's
+/// JSON into the finished log line plus an optional event, because the two
+/// properties worth having — a refusal echoes nothing the peer wrote, and a
+/// refusal emits nothing — are only proved against the code that actually
+/// produces them. A test that re-types the format string proves nothing about a
+/// field the format string forgot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipReceive {
+    /// Admissible. `sha256` is the peer's claim *after* the shape check, so it is
+    /// safe both to write into the log and to hand to a renderer.
+    Publish {
+        rev: u64,
+        sha256: String,
+        bytes: u64,
+        sensitive: bool,
+    },
+    /// Refused. `line` is the whole and only thing this payload produces: no
+    /// event, and none of the offending value in it.
+    Refused { line: String },
+}
+
+/// Decide what a parsed clipboard payload may be logged and emitted as.
+///
+/// The digest claim is judged first, above the size bound, because both branches
+/// write a line and only the shape of the digest is unsafe to write: an
+/// over-bound payload whose digest is a real digest still gets the digest in its
+/// refusal, which is what makes the existing `too_large` line readable. A
+/// malformed *payload* cannot reach this function — there is nothing to parse it
+/// into — and its caller marks it `malformed` with the same `-` placeholder used
+/// here.
+pub fn classify_clip_receive(
+    now_ms: u64,
+    sid: &str,
+    peer: &str,
+    p: &ClipboardSetPayload,
+) -> ClipReceive {
+    if !is_sha256_hex(&p.sha256) {
+        return ClipReceive::Refused {
+            line: clip_log_line(
+                now_ms,
+                sid,
+                peer,
+                "refused",
+                p.rev,
+                p.bytes,
+                "-",
+                Some("bad_digest"),
+            ),
+        };
+    }
+    if p.bytes > CLIPBOARD_TEXT_MAX {
+        return ClipReceive::Refused {
+            line: clip_log_line(
+                now_ms,
+                sid,
+                peer,
+                "refused",
+                p.rev,
+                p.bytes,
+                &p.sha256,
+                Some("too_large"),
+            ),
+        };
+    }
+    ClipReceive::Publish {
+        rev: p.rev,
+        sha256: p.sha256.clone(),
+        bytes: p.bytes,
+        sensitive: p.sensitive,
+    }
+}
 
 /// The only kind M6 defines. A later media milestone adds kinds; it must not need
 /// a schema change to do it.
@@ -328,8 +435,10 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// no parameter through which text could be passed, which is the point.
 ///
 /// `reason` is one of the machine names this module's decisions map to — `kind`,
-/// `too_large`, `empty`, `locked` — never a quotation of the content, and never a
-/// string built from it.
+/// `too_large`, `empty`, `locked`, `malformed`, `bad_digest`, `no_subscriber` —
+/// never a quotation of the content, and never a string built from it. The `-`
+/// that a refusal of an unparseable or misshapen payload puts in the `sha` slot
+/// is what keeps this true when the payload itself is the thing that is wrong.
 #[allow(clippy::too_many_arguments)] // one argument per field of the line, none of them text
 pub fn clip_log_line(
     now_ms: u64,

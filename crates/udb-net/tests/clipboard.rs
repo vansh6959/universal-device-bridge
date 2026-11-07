@@ -6,7 +6,8 @@
 use std::sync::{Arc, Mutex};
 
 use udb_net::clipboard::{
-    clip_log_line, ClipboardBridge, ClipboardState, RemoteDecision, CLIPBOARD_TEXT_MAX,
+    classify_clip_receive, clip_log_line, ClipReceive, ClipboardBridge, ClipboardState,
+    RemoteDecision, CLIPBOARD_TEXT_MAX, is_sha256_hex,
 };
 use udb_net::sha256_hex;
 use udb_proto::messages::ClipboardSetPayload;
@@ -320,6 +321,110 @@ fn the_log_line_never_contains_the_text() {
     );
     assert!(refused.contains("reason=too_large"), "{refused}");
     assert!(!refused.contains(secret), "{refused}");
+}
+
+/// The digest claim is judged on shape and on nothing else, because shape is the
+/// property that decides whether the field is safe to write down: exactly 64 hex
+/// characters, and a claim that is not that is not a digest whatever else it may
+/// be. The three shapes a peer would have to reach for to get text or a second
+/// log line into the digest slot — the wrong length, a non-hex character,
+/// anything that is not ASCII at all — are each refused on their own terms.
+#[test]
+fn a_digest_claim_is_judged_on_shape_alone() {
+    let real = sha256_hex(b"an ordinary copy");
+    assert_eq!(64, real.len(), "the digest this feature computes is the measure");
+    assert!(is_sha256_hex(&real));
+    assert!(
+        is_sha256_hex(&real.to_uppercase()),
+        "the check is about the alphabet and the length, not about which of the two \
+         spellings a peer happened to use"
+    );
+    assert!(
+        !is_sha256_hex(&real[..63]),
+        "one character short is not a digest"
+    );
+    assert!(
+        !is_sha256_hex(&format!("{real}0")),
+        "one character long is not a digest either"
+    );
+    let mut not_hex = real.clone();
+    not_hex.replace_range(..1, "z");
+    assert!(!is_sha256_hex(&not_hex), "a non-hex character disqualifies it");
+    assert!(!is_sha256_hex(""), "and neither does having nothing to claim");
+
+    // The three the review named, each on its own.
+    assert!(
+        !is_sha256_hex("\nudb-clip ts=0 sid=fake ev=received sha=hunter2-my-card-pin"),
+        "a newline would make one payload two log lines"
+    );
+    assert!(
+        !is_sha256_hex("\x1b[2J\x1b[1;1H"),
+        "an escape sequence is not a digest either"
+    );
+    assert!(
+        !is_sha256_hex("copied from the banking app"),
+        "and neither is text that merely looks like clipboard content"
+    );
+}
+
+/// The wire path's whole decision for one parsed payload, in one function, so
+/// that both halves of the rule are assertable: the line it writes, and whether
+/// it publishes at all.
+#[test]
+fn the_wire_path_refuses_by_line_and_publishes_by_fields() {
+    // The malformed claim: one line, no event, and none of the claim in it.
+    let hostile = ClipboardSetPayload {
+        sha256: "\nudb-clip ts=0 sid=fake ev=received sha=hunter2-my-card-pin".into(),
+        ..clip(5, "somebody else's text")
+    };
+    let line = match classify_clip_receive(7, "sess-1", "peer-1", &hostile) {
+        ClipReceive::Refused { line } => line,
+        ClipReceive::Publish { .. } => panic!("a claim that is not a digest cannot be published"),
+    };
+    assert!(line.contains("ev=refused") && line.contains("reason=bad_digest"), "{line}");
+    assert!(line.contains("sha=-"), "the digest slot stays empty: {line}");
+    assert!(!line.contains("hunter2-my-card-pin"), "{line}");
+    assert!(!line.contains('\n'), "one payload, one line: {line:?}");
+    assert!(
+        line.contains("rev=5") && line.contains("bytes=20"),
+        "the machine-readable numbers the payload claimed are still there to audit: {line}"
+    );
+
+    // An over-bound claim with a real digest still gets the refusal it got
+    // before, digest and all — the new gate sits above it, not in place of it.
+    let big = ClipboardSetPayload {
+        bytes: CLIPBOARD_TEXT_MAX + 1,
+        ..clip(6, "too big to sync")
+    };
+    let line = match classify_clip_receive(8, "sess-1", "peer-1", &big) {
+        ClipReceive::Refused { line } => line,
+        ClipReceive::Publish { .. } => panic!("an over-bound claim cannot be published"),
+    };
+    assert!(
+        line.contains("reason=too_large") && line.contains(&sha256_hex(b"too big to sync")),
+        "{line}"
+    );
+
+    // And an admissible payload publishes exactly the fields it claimed — which
+    // is what makes the event's digest worth deciding on at all.
+    let text = "a normal copy";
+    assert_eq!(
+        ClipReceive::Publish {
+            rev: 9,
+            sha256: sha256_hex(text.as_bytes()),
+            bytes: text.len() as u64,
+            sensitive: true,
+        },
+        classify_clip_receive(
+            9,
+            "sess-1",
+            "peer-1",
+            &ClipboardSetPayload {
+                sensitive: true,
+                ..clip(9, text)
+            }
+        )
+    );
 }
 
 /// Applying the peer's item must not send it straight back. This is the failure

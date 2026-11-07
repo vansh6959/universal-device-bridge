@@ -51,7 +51,7 @@ use udb_proto::messages::{
 };
 use udb_proto::{Chunk, Envelope, Frame, FrameKind, MessageType, ProtoError, PROTOCOL_VERSION};
 
-use crate::clipboard::{clip_log_line, CLIPBOARD_TEXT_MAX};
+use crate::clipboard::{classify_clip_receive, clip_log_line, ClipReceive, CLIPBOARD_TEXT_MAX};
 use crate::discovery::{
     parse_service, Discovery, DiscoveryEvent, DiscoveryRoster, SERVICE_TYPE, STALE_AFTER_SECS,
 };
@@ -1849,8 +1849,12 @@ impl Endpoint {
     }
 
     /// Hand the peer's clipboard claim to the application. The digest in here is
-    /// what the sender says it is; the text is not forwarded at all, so nothing
-    /// this event touches can carry content into a log or a renderer.
+    /// what the sender says it is, but only once it has been checked to look like
+    /// one: it is the single field of this line a peer can type into, and a claim
+    /// with a newline in it would otherwise make one payload two log lines and one
+    /// event a renderer has no reason to distrust. The text is not forwarded at
+    /// all, so nothing else this event touches can carry content into a log or a
+    /// renderer.
     fn publish_clipboard(&self, sid: &str, device_id: &str, env: &Envelope) {
         let now = Self::now_ms();
         let Ok(p) = serde_json::from_value::<ClipboardSetPayload>(env.payload.clone()) else {
@@ -1862,52 +1866,53 @@ impl Endpoint {
             );
             return;
         };
-        if p.bytes > CLIPBOARD_TEXT_MAX {
-            eprintln!(
-                "{}",
-                clip_log_line(
-                    now,
-                    sid,
-                    device_id,
-                    "refused",
-                    p.rev,
-                    p.bytes,
-                    &p.sha256,
-                    Some("too_large"),
-                )
-            );
-            return;
-        }
-        // Only once something has actually taken it. An event that reached no
-        // listener is a drop, and a drop this side refuses to count is the shape
-        // `41ecddb` removed from the transfer-offer path.
-        let delivered = self.emit(RuntimeEvent::ClipboardReceived {
-            device_id: device_id.to_string(),
-            rev: p.rev,
-            sha256: p.sha256.clone(),
-            bytes: p.bytes,
-            sensitive: p.sensitive,
-        });
-        if delivered {
-            eprintln!(
-                "{}",
-                clip_log_line(now, sid, device_id, "received", p.rev, p.bytes, &p.sha256, None)
-            );
-        } else {
-            self.count_unrouted_clip(device_id);
-            eprintln!(
-                "{}",
-                clip_log_line(
-                    now,
-                    sid,
-                    device_id,
-                    "dropped",
-                    p.rev,
-                    p.bytes,
-                    &p.sha256,
-                    Some("no_subscriber"),
-                )
-            );
+        // Every gate that has to be passed before a peer's claim is written or
+        // published, in one place, so the answer to "can this reach a log?" is a
+        // function rather than a reading comprehension exercise.
+        match classify_clip_receive(now, sid, device_id, &p) {
+            ClipReceive::Refused { line } => {
+                // The refusal is the whole output: no echo of what the payload got
+                // wrong, and no event for the application to act on.
+                eprintln!("{line}");
+            }
+            ClipReceive::Publish {
+                rev,
+                sha256,
+                bytes,
+                sensitive,
+            } => {
+                // Only once something has actually taken it. An event that reached no
+                // listener is a drop, and a drop this side refuses to count is the
+                // shape `41ecddb` removed from the transfer-offer path.
+                let delivered = self.emit(RuntimeEvent::ClipboardReceived {
+                    device_id: device_id.to_string(),
+                    rev,
+                    sha256: sha256.clone(),
+                    bytes,
+                    sensitive,
+                });
+                if delivered {
+                    eprintln!(
+                        "{}",
+                        clip_log_line(now, sid, device_id, "received", rev, bytes, &sha256, None)
+                    );
+                } else {
+                    self.count_unrouted_clip(device_id);
+                    eprintln!(
+                        "{}",
+                        clip_log_line(
+                            now,
+                            sid,
+                            device_id,
+                            "dropped",
+                            rev,
+                            bytes,
+                            &sha256,
+                            Some("no_subscriber"),
+                        )
+                    );
+                }
+            }
         }
     }
 

@@ -2183,13 +2183,107 @@ async fn an_unrouted_clipboard_item_is_counted_not_silent() {
     );
 }
 
+/// Finding A — the digest field is not somewhere a peer can write.
+///
+/// `clip_log_line` has no text parameter, and that is how the milestone's
+/// invariant — content never appears in a log line — is enforced. But the
+/// invariant is only as strong as the fields it covers, and `sha256` is a field
+/// the peer types: it reaches the formatter, and it reaches the event the UI
+/// will later render. So a claim that is not a digest — a newline and a second
+/// forged line, an escape sequence, or text that simply looks like clipboard
+/// content — defeats the rule through the one field whose declared purpose is
+/// integrity metadata. A SHA-256 hex digest is exactly 64 hex characters, and
+/// anything else is refused before it is logged or emitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_digest_claim_that_is_not_a_digest_is_refused_and_never_echoed() {
+    let (desktop, mut peer) = paired_raw_peer("desk-clip-badsha", "phone-clip-badsha").await;
+    let device_id = live_device(&desktop);
+    let mut rec = Recorder::new(&desktop.ep.clone());
+
+    let injected = "\nudb-clip ts=0 sid=fake peer=fake ev=received sha=hunter2-my-card-pin";
+    let hostile = udb_proto::messages::ClipboardSetPayload {
+        sha256: injected.to_string(),
+        ..clip_payload("text that belongs to somebody else")
+    };
+    peer.send_envelope(&clipboard_set_frame(&hostile))
+        .await
+        .expect("send");
+
+    let seen = rec.wait_within(Duration::from_millis(600)).await;
+    assert!(
+        !seen
+            .iter()
+            .any(|e| matches!(e, RuntimeEvent::ClipboardReceived { .. })),
+        "a payload whose digest claim is not a digest must produce no event at all: {seen:?}"
+    );
+
+    // And nothing of it reached a log line either. Asserted against the code that
+    // writes the line rather than against a copy of its format string: this is the
+    // half that would silently stop being true the moment a fourth field joined the
+    // line, if the expectation were written out here instead.
+    let udb_net::clipboard::ClipReceive::Refused { line } =
+        udb_net::clipboard::classify_clip_receive(1, "sess-fa", &device_id, &hostile)
+    else {
+        panic!("a payload whose digest claim is prose must be refused, not published");
+    };
+    assert!(
+        !line.contains(injected) && !line.contains("hunter2-my-card-pin"),
+        "the refusal must not echo the offending value: {line}"
+    );
+    assert!(
+        !line.contains('\n'),
+        "one payload must never become two log lines: {line:?}"
+    );
+    assert!(
+        line.contains("ev=refused") && line.contains("reason=bad_digest") && line.contains("sha=-"),
+        "the refusal says which gate fired and keeps the digest slot empty: {line}"
+    );
+
+    // The gate is about the shape of the claim, not about the feature: a real
+    // digest on the next item still publishes, on the session this one just
+    // refused to disturb.
+    let text = "copied after the refusal";
+    let honest = udb_proto::messages::ClipboardSetPayload {
+        rev: 2,
+        ..clip_payload(text)
+    };
+    peer.send_envelope(&clipboard_set_frame(&honest))
+        .await
+        .expect("send honest");
+    let got = rec.wait_for(|e| has_clipboard(e, 2)).await;
+    assert!(
+        has_clipboard(&got, 2),
+        "a well-formed claim after a bad one is still a claim: {got:?}"
+    );
+    let (_, rev, sha, bytes, _) = clipboard_from(&got);
+    assert_eq!(2, rev);
+    assert_eq!(
+        sha256_hex(text.as_bytes()),
+        sha,
+        "the event carries the peer's claim, which is a digest because that is the \
+         only shape that was let through"
+    );
+    assert_eq!(text.len() as u64, bytes);
+    assert_eq!(
+        Some(DeviceState::Connected),
+        desktop.state_of(&device_id),
+        "a refusal must not cost the session either"
+    );
+}
+
 /// T-05 — sending to a peer that is not connected fails loudly, and does not queue.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sending_a_clipboard_to_an_absent_peer_is_refused() {
     let desktop = Node::started("desk-clip-absent", Platform::Windows, "127.0.0.1").await;
     let p = clip_payload("hi");
     let absent = desktop.ep.send_clipboard("no-such-device", &p).unwrap_err();
-    assert!(absent.to_string().contains("clipboard"), "{absent}");
+    // A device with no record fails the capability gate first, and that is the
+    // honest reason to report here. The session-lookup refusal is a different
+    // branch, covered by a_capable_peer_whose_session_dropped_is_refused_for_the_session.
+    assert!(
+        absent.to_string().contains("does not support clipboard sync"),
+        "{absent}"
+    );
 
     // The bound is refused before the peer is even looked up, so a caller is told
     // "too big" rather than "not connected" for an item that would never have been
@@ -2218,6 +2312,51 @@ async fn sending_a_clipboard_to_an_absent_peer_is_refused() {
         .send_clipboard("no-such-device", &lied)
         .expect_err("a claim that disagrees with its own body must be refused");
     assert!(err.to_string().contains("bound"), "{err}");
+}
+
+/// The refusal the absent-peer test above cannot reach: a peer that IS paired and
+/// DOES advertise clipboard, whose session has since dropped. The capability gate
+/// passes for it, so this is the only test that exercises the session lookup —
+/// and it must say "no live session", not "does not support clipboard sync".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_capable_peer_whose_session_dropped_is_refused_for_the_session() {
+    let caps = ["pairing", "clipboard", "files"];
+    let desktop =
+        Node::started_with("desk-clip-drop", Platform::Windows, "127.0.0.1", &caps).await;
+    let phone =
+        Node::started_with("phone-clip-drop", Platform::Android, "127.0.0.1", &caps).await;
+    let offer = desktop.ep.start_pairing_offer(120).expect("offer");
+    let d = desktop.ep.clone();
+    let approver = tokio::spawn(async move { approve_when_pending(&d).await });
+    let _peer = raw_pair_and_keep_socket(&phone, &offer).await;
+    approver.await.unwrap();
+    assert!(
+        wait_until(
+            || desktop.state_of(&phone.device_id) == Some(DeviceState::Connected),
+            15,
+        )
+        .await,
+        "the session must be live before it can drop"
+    );
+
+    desktop.ep.disconnect(&phone.device_id);
+    assert!(
+        wait_until(
+            || desktop.state_of(&phone.device_id) != Some(DeviceState::Connected),
+            15,
+        )
+        .await,
+        "the session must actually be gone, not merely marked"
+    );
+
+    let err = desktop
+        .ep
+        .send_clipboard(&phone.device_id, &clip_payload("after the drop"))
+        .expect_err("a dropped session must not accept a clipboard item");
+    assert!(
+        err.to_string().contains("no live session"),
+        "the refusal must name the session, not the capability: {err}"
+    );
 }
 
 /// T-11 — `clipboard_get` has been declared since the protocol was written and is
