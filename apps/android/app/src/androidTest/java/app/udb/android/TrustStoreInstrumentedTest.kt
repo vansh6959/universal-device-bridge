@@ -84,7 +84,7 @@ class TrustStoreInstrumentedTest {
 
         val store = TrustStore.open(context, fileName)
         try {
-            assertEquals("migration 3 ran on open", 3L, store.schemaVersion)
+            assertEquals("the newest migration ran on open", 4L, store.schemaVersion)
             val device = store.getDevice("peer-a")
             assertNotNull("a migration must never lose a paired device", device)
             assertEquals("Pixel", device!!.name)

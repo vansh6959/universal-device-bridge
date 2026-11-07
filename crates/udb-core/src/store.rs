@@ -253,6 +253,17 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX IF NOT EXISTS checkpoints_by_offset
         ON transfer_checkpoints(stream_id, peer_id, offset DESC);",
+    // 4: the switches that decide whether a clipboard item may cross a session.
+    //
+    // One row per key, and every value is an enum-like string, never content. The
+    // per-device key carries the device id, so revoking a device can delete exactly
+    // its grant and leave the global switch alone. A test asserts no column in this
+    // schema could hold clipboard text, in the same spirit as the pairing-audit rule.
+    "CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL DEFAULT 0
+    );",
 ];
 
 const DEVICE_COLUMNS: &str =
@@ -780,6 +791,42 @@ impl Store {
             params![stream_id as i64, peer_id],
         )?;
         Ok(gone)
+    }
+
+    /// Write one preference. `INSERT OR REPLACE` is the whole point: a grant is a
+    /// single current value, and the write must land before the UI shows it, so a
+    /// crash cannot leave a screen claiming sync is on over a database that says off.
+    pub fn set_setting(&self, key: &str, value: &str, now: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO settings (key,value,updated_at) VALUES (?1,?2,?3)",
+            params![key, value, now],
+        )?;
+        Ok(())
+    }
+
+    /// The current value of one preference, or `None` when nothing was ever decided.
+    /// Only a missing key is `None`: a real storage error is still returned as one,
+    /// because "off" and "could not ask" are different answers.
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        match self.conn.query_row(
+            "SELECT value FROM settings WHERE key=?1",
+            params![key],
+            |r| r.get::<_, String>(0),
+        ) {
+            Ok(value) => Ok(Some(value)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Drop every key under a prefix - used when a device is revoked or forgotten,
+    /// so a grant cannot outlive the trust it was given to. The global switch, whose
+    /// key shares no prefix with `clipboard_sync:`, is untouched by construction.
+    pub fn delete_settings_under(&self, prefix: &str) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM settings WHERE key LIKE ?1 || '%'",
+            params![prefix],
+        )?)
     }
 
     /// Record that `offset` bytes were synced to the file and committed together. Keeps

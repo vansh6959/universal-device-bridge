@@ -40,11 +40,23 @@ class MigrationParityTest {
         )
     }
 
-    /** The Rust migration 3 block: from its marker comment to the array's closing bracket. */
+    /**
+     * Where a Rust migration's block ends: the next migration's marker comment, or the
+     * array's close when the block is the last entry. Slicing to the array's close
+     * unconditionally would make every earlier migration swallow the entries appended
+     * after it, and the diff would compare migration 3 against migration 3 plus 4.
+     */
+    private fun rustBlockEnd(start: Int): Int {
+        val close = rust.indexOf("];", start)
+        val next = Regex("// \\d+:").find(rust, start + 5)
+        return if (next != null && next.range.first < close) next.range.first else close
+    }
+
+    /** The Rust migration 3 block: from its marker comment to the next migration's. */
     private fun rustMigrationThree(): List<String> {
         val start = rust.indexOf("// 3: what recovery needs")
         assertTrue("the Rust migration 3 marker is missing from store.rs", start >= 0)
-        val end = rust.indexOf("];", start)
+        val end = rustBlockEnd(start)
         // Rust writes this migration as one string literal with the commentary interleaved;
         // the comments are stripped first, then the literal is split into its statements.
         val block = rust.substring(start, end).lines()
@@ -55,9 +67,22 @@ class MigrationParityTest {
             .filter { it.contains("alter table") || it.contains("create table") || it.contains("create index") }
     }
 
+    /** The Rust migration 4 block: from its marker comment to the array's close. */
+    private fun rustMigrationFour(): List<String> {
+        val start = rust.indexOf("// 4: the switches that decide")
+        assertTrue("the Rust migration 4 marker is missing from store.rs", start >= 0)
+        val end = rustBlockEnd(start)
+        val block = rust.substring(start, end).lines()
+            .filterNot { it.trim().startsWith("//") }
+            .joinToString("\n")
+        return block.split(";")
+            .map { normal(it.replace("\"", "")) }
+            .filter { it.contains("create table") }
+    }
+
     @Test
     fun theThirdMigrationAddsExactlyTheColumnsRecoveryNeeds() {
-        assertEquals("both stacks are on migration 3", 3, TrustSql.MIGRATIONS.size)
+        assertTrue("both stacks are at least on migration 3", TrustSql.MIGRATIONS.size >= 3)
         val expected = rustMigrationThree()
         val actual = TrustSql.MIGRATIONS[2].map { normal(it) }
         // The table and the index are created in both; the ALTERs must be the same list.
@@ -277,5 +302,50 @@ class MigrationParityTest {
         for (forbidden in listOf("private_key", "password", "token", "pin_sha256", "ca_cert", "secret")) {
             assertFalse("the transfers schema mentions $forbidden", schema.contains(forbidden))
         }
+    }
+
+    @Test
+    fun bothStacksAreOnMigrationFourAndItIsTheSameStatement() {
+        assertEquals("both stacks are on migration 4", 4, TrustSql.MIGRATIONS.size)
+        assertEquals(
+            "the Kotlin migration 4 must be the Rust one, statement for statement",
+            rustMigrationFour(),
+            TrustSql.MIGRATIONS[3].map { normal(it) },
+        )
+    }
+
+    @Test
+    fun theSettingsTableCannotHoldClipboardText() {
+        val cols = TrustSql.MIGRATIONS[3].joinToString(" ").lowercase()
+        for (banned in listOf("content", "payload", "text_body", "secret")) {
+            assertFalse("a column named $banned could hold clipboard content", cols.contains(banned))
+        }
+        assertTrue("the table is keyed by name and value", cols.contains("key text primary key"))
+    }
+
+    /**
+     * The settings DAO is new public surface on both stacks, and the three guarantees
+     * the M6 rules stand on - replace-not-append, one-key read, and a delete scoped by
+     * prefix - are statements. They get the same equality treatment as the rest of the
+     * SQL in this file, so neither platform can quietly widen or narrow what a
+     * preference write can touch.
+     */
+    @Test
+    fun theSettingsDaoRunsTheSameStatementsOnBothStacks() {
+        assertEquals(
+            "both stacks replace the one current value of a key",
+            fold(rustStatementIn("set_setting", "INSERT OR REPLACE INTO settings")),
+            fold(TrustSql.UPSERT_SETTING),
+        )
+        assertEquals(
+            "both stacks read a setting by its key alone",
+            fold(rustStatementIn("setting", "SELECT value FROM settings")),
+            fold(TrustSql.SELECT_SETTING),
+        )
+        assertEquals(
+            "and both delete every key under exactly the prefix they were given",
+            fold(rustStatementIn("delete_settings_under", "DELETE FROM settings")),
+            fold(TrustSql.DELETE_SETTINGS_UNDER),
+        )
     }
 }
