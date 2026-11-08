@@ -2271,6 +2271,57 @@ async fn a_digest_claim_that_is_not_a_digest_is_refused_and_never_echoed() {
     );
 }
 
+/// A payload whose revision or bytes exceeds the signed 64-bit range (or has wrong
+/// field types) is refused as malformed by `parse_clipboard_receive` on both platforms
+/// and emits no runtime event, keeping parity with Kotlin's parser.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_malformed_clipboard_payload_is_refused_and_emits_no_event() {
+    let (desktop, mut peer) = paired_raw_peer("desk-clip-malformed", "phone-clip-malformed").await;
+    let device_id = live_device(&desktop);
+    let mut rec = Recorder::new(&desktop.ep.clone());
+
+    // Payload with rev exceeding signed 64-bit max
+    let malformed_env = Envelope::new(
+        MessageType::ClipboardSet,
+        "clip-bad-rev-1".to_string(),
+        0,
+        serde_json::json!({
+            "rev": 9223372036854776000u64,
+            "kind": "text",
+            "text": "hi",
+            "sha256": "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
+            "bytes": 2,
+            "sensitive": false,
+        }),
+    );
+    peer.send_envelope(&malformed_env).await.expect("send bad rev");
+
+    let seen = rec.wait_within(Duration::from_millis(600)).await;
+    assert!(
+        !seen
+            .iter()
+            .any(|e| matches!(e, RuntimeEvent::ClipboardReceived { .. })),
+        "a malformed payload must produce no event at all: {seen:?}"
+    );
+
+    // Well-formed item afterwards succeeds and session survives
+    let text = "valid after malformed";
+    let honest = udb_proto::messages::ClipboardSetPayload {
+        rev: 1,
+        ..clip_payload(text)
+    };
+    peer.send_envelope(&clipboard_set_frame(&honest))
+        .await
+        .expect("send honest");
+    let got = rec.wait_for(|e| has_clipboard(e, 1)).await;
+    assert!(has_clipboard(&got, 1));
+    assert_eq!(
+        Some(DeviceState::Connected),
+        desktop.state_of(&device_id),
+        "refusing a malformed payload must preserve the session"
+    );
+}
+
 /// T-05 — sending to a peer that is not connected fails loudly, and does not queue.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sending_a_clipboard_to_an_absent_peer_is_refused() {

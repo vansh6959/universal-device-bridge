@@ -278,5 +278,181 @@
       },
       "want": "refused_bad_digest"
     }
+  ],
+  "parse": [
+    {
+      "name": "ok-normal",
+      "payload": {
+        "rev": 1,
+        "kind": "text",
+        "text": "hi",
+        "sha256": "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
+        "bytes": 2,
+        "sensitive": false
+      },
+      "want": "ok"
+    },
+    {
+      "name": "ok-sensitive-absent-defaults-false",
+      "payload": {
+        "rev": 1,
+        "kind": "text",
+        "text": "hi",
+        "sha256": "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
+        "bytes": 2
+      },
+      "want": "ok"
+    },
+    {
+      "name": "ok-sensitive-true",
+      "payload": {
+        "rev": 1,
+        "kind": "text",
+        "text": "hi",
+        "sha256": "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
+        "bytes": 2,
+        "sensitive": true
+      },
+      "want": "ok"
+    },
+    {
+      "name": "malformed-negative-bytes",
+      "payload": {
+        "rev": 1,
+        "kind": "text",
+        "text": "hi",
+        "sha256": "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
+        "bytes": -5,
+        "sensitive": false
+      },
+      "want": "malformed"
+    },
+    {
+      "name": "malformed-negative-rev",
+      "payload": {
+        "rev": -1,
+        "kind": "text",
+        "text": "hi",
+        "sha256": "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
+        "bytes": 2,
+        "sensitive": false
+      },
+      "want": "malformed"
+    },
+    {
+      "name": "malformed-rev-above-signed-64",
+      "payload": {
+        "rev": 9223372036854776000,
+        "kind": "text",
+        "text": "hi",
+        "sha256": "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
+        "bytes": 2,
+        "sensitive": false
+      },
+      "want": "malformed"
+    },
+    {
+      "name": "malformed-bytes-above-signed-64",
+      "payload": {
+        "rev": 1,
+        "kind": "text",
+        "text": "hi",
+        "sha256": "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
+        "bytes": 9223372036854776000,
+        "sensitive": false
+      },
+      "want": "malformed"
+    },
+    {
+      "name": "malformed-sensitive-string",
+      "payload": {
+        "rev": 1,
+        "kind": "text",
+        "text": "hi",
+        "sha256": "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
+        "bytes": 2,
+        "sensitive": "yes"
+      },
+      "want": "malformed"
+    },
+    {
+      "name": "malformed-sensitive-number",
+      "payload": {
+        "rev": 1,
+        "kind": "text",
+        "text": "hi",
+        "sha256": "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
+        "bytes": 2,
+        "sensitive": 1
+      },
+      "want": "malformed"
+    },
+    {
+      "name": "malformed-bytes-not-a-number",
+      "payload": {
+        "rev": 1,
+        "kind": "text",
+        "text": "hi",
+        "sha256": "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
+        "bytes": "two",
+        "sensitive": false
+      },
+      "want": "malformed"
+    },
+    {
+      "name": "malformed-missing-text",
+      "payload": {
+        "rev": 1,
+        "kind": "text",
+        "sha256": "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
+        "bytes": 2,
+        "sensitive": false
+      },
+      "want": "malformed"
+    },
+    {
+      "name": "malformed-missing-rev",
+      "payload": {
+        "kind": "text",
+        "text": "hi",
+        "sha256": "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
+        "bytes": 2,
+        "sensitive": false
+      },
+      "want": "malformed"
+    },
+    {
+      "name": "malformed-missing-bytes",
+      "payload": {
+        "rev": 1,
+        "kind": "text",
+        "text": "hi",
+        "sha256": "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
+        "sensitive": false
+      },
+      "want": "malformed"
+    },
+    {
+      "name": "malformed-missing-kind",
+      "payload": {
+        "rev": 1,
+        "text": "hi",
+        "sha256": "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
+        "bytes": 2,
+        "sensitive": false
+      },
+      "want": "malformed"
+    },
+    {
+      "name": "malformed-missing-sha256",
+      "payload": {
+        "rev": 1,
+        "kind": "text",
+        "text": "hi",
+        "bytes": 2,
+        "sensitive": false
+      },
+      "want": "malformed"
+    }
   ]
 }

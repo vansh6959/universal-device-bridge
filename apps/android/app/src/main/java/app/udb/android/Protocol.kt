@@ -304,12 +304,25 @@ object Protocol {
      */
     fun clipboardSpecFrom(envelope: Envelope): ClipboardSpec? {
         val m = (envelope.payload as? JsonValue.Obj)?.members ?: return null
+        // serde reads rev/bytes as u64: a negative literal fails deserialization, and
+        // so must we. A literal above the signed 64-bit range cannot be represented
+        // here; both platforms refuse it as malformed rather than one applying what
+        // the other calls broken. The core's ADOPTED_REV_MAX clamp remains as
+        // defence-in-depth for revisions constructed in-process.
         val rev = (m["rev"] as? JsonValue.Num)?.literal?.toLongOrNull() ?: return null
+        if (rev < 0) return null
         val kind = (m["kind"] as? JsonValue.Str)?.value ?: return null
         val text = (m["text"] as? JsonValue.Str)?.value ?: return null
         val sha = (m["sha256"] as? JsonValue.Str)?.value ?: return null
         val bytes = (m["bytes"] as? JsonValue.Num)?.literal?.toLongOrNull() ?: return null
-        val sensitive = (m["sensitive"] as? JsonValue.Bool)?.value ?: false
+        if (bytes < 0) return null
+        // serde's #[serde(default)] applies only when the key is absent; a present
+        // key of the wrong type is a deserialization error, not a silent false.
+        val sensitive = when (val s = m["sensitive"]) {
+            null -> false
+            is JsonValue.Bool -> s.value
+            else -> return null
+        }
         return ClipboardSpec(rev, kind, text, sha, bytes, sensitive)
     }
 

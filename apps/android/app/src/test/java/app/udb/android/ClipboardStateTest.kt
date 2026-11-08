@@ -342,4 +342,42 @@ class ClipboardStateTest {
             assertEquals(name, want, got)
         }
     }
+
+    /** Parser parity, from the same file the Rust harness reads. serde rejects a
+     * negative count, a wrong-typed `sensitive` and a missing required field; the
+     * Kotlin parser must refuse exactly the same frames rather than coercing them
+     * into valid clipboard updates. Both also refuse a revision or count above the
+     * signed 64-bit range, so neither platform applies what the other calls malformed. */
+    @Test
+    fun theParseVectorsAreSerdeStrictness() {
+        val text = object {}.javaClass.getResourceAsStream("/vectors/clipboard.json")!!
+            .readBytes().toString(Charsets.UTF_8)
+        val doc = obj(Protocol.parseJson(text))
+        val rows = (doc["parse"] as Protocol.JsonValue.Arr).items
+        assertTrue("parse must not be empty", rows.isNotEmpty())
+        for (row in rows) {
+            val v = obj(row)
+            val name = str(v["name"])
+            assertKeys(name, v, setOf("name", "payload", "want"))
+            val envelope = Protocol.Envelope(
+                Protocol.PROTOCOL_VERSION,
+                Protocol.TYPE_CLIPBOARD_SET,
+                name,
+                0,
+                v["payload"]!!,
+            )
+            val parsed = Protocol.clipboardSpecFrom(envelope)
+            val want = str(v["want"])
+            if (want == "malformed") {
+                assertNull("$name must be refused, not coerced", parsed)
+            } else {
+                assertNotNull("$name must parse", parsed)
+                val pm = obj(v["payload"]!!)
+                assertEquals("$name revision", num(pm["rev"]), parsed!!.rev)
+                assertEquals("$name count", num(pm["bytes"]), parsed.bytes)
+                val sens = pm["sensitive"] as? Protocol.JsonValue.Bool
+                assertEquals("$name marking", sens?.value ?: false, parsed.sensitive)
+            }
+        }
+    }
 }

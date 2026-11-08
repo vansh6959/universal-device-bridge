@@ -136,6 +136,22 @@ pub fn classify_clip_receive(
     }
 }
 
+/// Parse one received payload with the same strictness on both platforms.
+///
+/// serde already rejects a negative `rev`/`bytes` (they are `u64`), a wrong-typed
+/// `sensitive`, and a missing required field. What it does not reject is a literal
+/// above the signed 64-bit range, which the Kotlin side cannot represent; both
+/// platforms therefore refuse that range as malformed rather than one applying
+/// what the other calls broken. The core's `ADOPTED_REV_MAX` clamp stays as
+/// defence-in-depth for revisions constructed in-process.
+pub fn parse_clipboard_receive(value: &serde_json::Value) -> Option<ClipboardSetPayload> {
+    let p: ClipboardSetPayload = serde_json::from_value(value.clone()).ok()?;
+    if p.rev > i64::MAX as u64 || p.bytes > i64::MAX as u64 {
+        return None;
+    }
+    Some(p)
+}
+
 /// The only kind M6 defines. A later media milestone adds kinds; it must not need
 /// a schema change to do it.
 pub const CLIPBOARD_KIND_TEXT: &str = "text";

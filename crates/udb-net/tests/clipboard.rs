@@ -6,8 +6,8 @@
 use std::sync::{Arc, Mutex};
 
 use udb_net::clipboard::{
-    classify_clip_receive, clip_log_line, ClipReceive, ClipboardBridge, ClipboardState,
-    RemoteDecision, CLIPBOARD_TEXT_MAX, is_sha256_hex,
+    classify_clip_receive, clip_log_line, parse_clipboard_receive, ClipReceive, ClipboardBridge,
+    ClipboardState, RemoteDecision, CLIPBOARD_TEXT_MAX, is_sha256_hex,
 };
 use udb_net::sha256_hex;
 use udb_proto::messages::ClipboardSetPayload;
@@ -1368,5 +1368,52 @@ fn the_classification_vectors_are_the_wire_gate() {
             }
         };
         assert_eq!(want, got, "{name}");
+    }
+}
+
+/// Parser parity, from the same file the Kotlin harness reads. serde rejects a
+/// negative count, a wrong-typed `sensitive` and a missing required field; the
+/// Kotlin parser must refuse exactly the same frames rather than coercing them
+/// into valid clipboard updates. Both also refuse a revision or count above the
+/// signed 64-bit range, so neither platform applies what the other calls malformed.
+#[test]
+fn the_parse_vectors_are_serde_strictness() {
+    let doc: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../protocol/vectors/clipboard.json",
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let rows = doc
+        .get("parse")
+        .and_then(|v| v.as_array())
+        .expect("the vector file must carry a parse section");
+    assert!(!rows.is_empty(), "parse must not be empty");
+    for row in rows {
+        let name = req_str(row, "name", "parse");
+        assert_only_keys(row, &["name", "payload", "want"], &name);
+        let payload = row.get("payload").expect("payload required");
+        let want = req_str(row, "want", &name);
+        let parsed = parse_clipboard_receive(payload);
+        if want == "malformed" {
+            assert!(
+                parsed.is_none(),
+                "{name} must be refused, not coerced into {parsed:?}"
+            );
+        } else {
+            let p = parsed.unwrap_or_else(|| panic!("{name} must parse"));
+            let pm = payload.as_object().expect("payload must be an object");
+            let expected_rev = pm.get("rev").and_then(|v| v.as_u64()).expect("rev");
+            let expected_bytes = pm.get("bytes").and_then(|v| v.as_u64()).expect("bytes");
+            let expected_sensitive = pm
+                .get("sensitive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            assert_eq!(expected_rev, p.rev, "{name} revision");
+            assert_eq!(expected_bytes, p.bytes, "{name} count");
+            assert_eq!(expected_sensitive, p.sensitive, "{name} marking");
+        }
     }
 }

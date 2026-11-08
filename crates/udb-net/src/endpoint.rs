@@ -51,7 +51,9 @@ use udb_proto::messages::{
 };
 use udb_proto::{Chunk, Envelope, Frame, FrameKind, MessageType, ProtoError, PROTOCOL_VERSION};
 
-use crate::clipboard::{classify_clip_receive, clip_log_line, ClipReceive, CLIPBOARD_TEXT_MAX};
+use crate::clipboard::{
+    classify_clip_receive, clip_log_line, parse_clipboard_receive, ClipReceive, CLIPBOARD_TEXT_MAX,
+};
 use crate::discovery::{
     parse_service, Discovery, DiscoveryEvent, DiscoveryRoster, SERVICE_TYPE, STALE_AFTER_SECS,
 };
@@ -1857,7 +1859,7 @@ impl Endpoint {
     /// renderer.
     fn publish_clipboard(&self, sid: &str, device_id: &str, env: &Envelope) {
         let now = Self::now_ms();
-        let Ok(p) = serde_json::from_value::<ClipboardSetPayload>(env.payload.clone()) else {
+        let Some(p) = parse_clipboard_receive(&env.payload) else {
             // `-` for the fields a payload that will not parse cannot supply, in
             // the same way the session trace marks an event that has not happened.
             eprintln!(
