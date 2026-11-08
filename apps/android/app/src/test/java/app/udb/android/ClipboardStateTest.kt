@@ -216,7 +216,14 @@ class ClipboardStateTest {
         (v as Protocol.JsonValue.Obj).members
 
     private fun str(v: Protocol.JsonValue?): String = (v as Protocol.JsonValue.Str).value
-    private fun num(v: Protocol.JsonValue?): Long = (v as Protocol.JsonValue.Num).literal.toLong()
+    private fun num(v: Protocol.JsonValue?): Long {
+        val n = (v as? Protocol.JsonValue.Num)?.literal?.toLongOrNull()
+            ?: error("expected non-negative integer within signed 64-bit range, found: $v")
+        if (n < 0) {
+            error("expected non-negative integer within signed 64-bit range, found negative: $n")
+        }
+        return n
+    }
     private fun bool(v: Protocol.JsonValue?): Boolean = (v as Protocol.JsonValue.Bool).value
 
     private val vectorKeys = setOf("name", "me", "enabled", "held", "from", "incoming", "want", "then")
@@ -379,5 +386,26 @@ class ClipboardStateTest {
                 assertEquals("$name marking", sens?.value ?: false, parsed.sensitive)
             }
         }
+    }
+
+    /** Parity test: the vector numeric parser rejects negative numbers and values
+     * above signed 64-bit max (Long.MAX_VALUE), matching Rust's `req_u64` boundary rules. */
+    @Test
+    fun vectorReaderNumericParityRejectsOutOfRangeAndNegative() {
+        assertEquals(0L, num(Protocol.JsonValue.Num("0")))
+        assertEquals(1L, num(Protocol.JsonValue.Num("1")))
+        assertEquals(Long.MAX_VALUE, num(Protocol.JsonValue.Num(Long.MAX_VALUE.toString())))
+
+        val neg = runCatching { num(Protocol.JsonValue.Num("-1")) }
+        assertTrue("negative numbers must be rejected", neg.isFailure)
+
+        val above = runCatching { num(Protocol.JsonValue.Num("9223372036854775808")) }
+        assertTrue("values above Long.MAX_VALUE must be rejected", above.isFailure)
+
+        val u64max = runCatching { num(Protocol.JsonValue.Num("18446744073709551615")) }
+        assertTrue("u64::MAX must be rejected", u64max.isFailure)
+
+        val notNum = runCatching { num(Protocol.JsonValue.Str("10")) }
+        assertTrue("string must be rejected", notNum.isFailure)
     }
 }

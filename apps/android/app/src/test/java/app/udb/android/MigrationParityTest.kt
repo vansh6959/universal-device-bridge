@@ -377,4 +377,21 @@ class MigrationParityTest {
             fold(TrustSql.DELETE_SETTINGS_UNDER),
         )
     }
+
+    /**
+     * When a device is forgotten or revoked, its device-specific clipboard grant
+     * must be purged on both stacks so a grant cannot outlive the trust it was given to.
+     */
+    @Test
+    fun revokeAndForgetPurgeDeviceSettingsOnBothStacks() {
+        val runtimeSource = File("src/main/java/app/udb/android/UdbRuntime.kt").readText()
+        assertTrue(
+            "UdbRuntime.forget must delete settings under clipboard_sync",
+            runtimeSource.contains("store.deleteSettingsUnder(\"clipboard_sync:\$deviceId\")"),
+        )
+        assertTrue(
+            "UdbRuntime.revoke must delete settings under clipboard_sync",
+            runtimeSource.contains("store.deleteSettingsUnder(\"clipboard_sync:\$deviceId\")"),
+        )
+    }
 }

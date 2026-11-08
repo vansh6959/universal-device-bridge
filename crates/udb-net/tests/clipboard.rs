@@ -1022,19 +1022,9 @@ fn a_stripped_marker_echoes_once_and_dies_at_the_peer() {
 }
 
 /// The snake-case name the shared vectors use for a decision. A `match` with no
-/// wildcard on purpose: a decision added to the enum without a name here fails to
-/// compile instead of passing a vector by accident.
+/// A decision variant's wire string name, derived directly from `RemoteDecision::wire_name`.
 fn decision_name(d: &RemoteDecision) -> &'static str {
-    match d {
-        RemoteDecision::Applied { .. } => "applied",
-        RemoteDecision::SkippedDuplicate => "skipped_duplicate",
-        RemoteDecision::SkippedDisabled => "skipped_disabled",
-        RemoteDecision::SkippedStale => "skipped_stale",
-        RemoteDecision::SkippedSensitive => "skipped_sensitive",
-        RemoteDecision::RefusedKind => "refused_kind",
-        RemoteDecision::RefusedTooLarge => "refused_too_large",
-        RemoteDecision::RefusedEmpty => "refused_empty",
-    }
+    d.wire_name()
 }
 
 /// The clauses the vector harness reads, at each level of a vector, and nothing
@@ -1089,9 +1079,13 @@ fn req_u64(obj: &serde_json::Value, key: &str, context: &str) -> u64 {
     let value = obj
         .get(key)
         .unwrap_or_else(|| panic!("{context}: `{key}` is required"));
-    value
+    let n = value
         .as_u64()
-        .unwrap_or_else(|| panic!("{context}: `{key}` is a non-negative integer, found {value}"))
+        .unwrap_or_else(|| panic!("{context}: `{key}` is a non-negative integer within signed 64-bit range, found {value}"));
+    if n > i64::MAX as u64 {
+        panic!("{context}: `{key}` must be within signed 64-bit range (<= i64::MAX), found {n}");
+    }
+    n
 }
 
 fn req_bool(obj: &serde_json::Value, key: &str, context: &str) -> bool {
@@ -1114,9 +1108,13 @@ fn opt_str(obj: &serde_json::Value, key: &str, context: &str) -> Option<String> 
 
 fn opt_u64(obj: &serde_json::Value, key: &str, context: &str) -> Option<u64> {
     obj.get(key).map(|value| {
-        value.as_u64().unwrap_or_else(|| {
-            panic!("{context}: `{key}` is a non-negative integer when present, found {value}")
-        })
+        let n = value.as_u64().unwrap_or_else(|| {
+            panic!("{context}: `{key}` is a non-negative integer within signed 64-bit range when present, found {value}")
+        });
+        if n > i64::MAX as u64 {
+            panic!("{context}: `{key}` must be within signed 64-bit range (<= i64::MAX), found {n}");
+        }
+        n
     })
 }
 
@@ -1290,25 +1288,13 @@ fn the_resolution_vectors_are_the_rule() {
         }
     }
 
-    // Coverage, the other half of item 2: the vectors have to *produce* the rules, not
-    // merely be readable. Every decision the module can answer comes out of at least
-    // one of them, so a platform that drops a gate fails a vector instead of passing
-    // one — and the gate most worth pinning is the digest equality, the defence that
-    // actually terminates an echo once a third-party application has stripped the
-    // origin marker.
-    let every_decision: std::collections::BTreeSet<String> = [
-        "applied",
-        "refused_empty",
-        "refused_kind",
-        "refused_too_large",
-        "skipped_disabled",
-        "skipped_duplicate",
-        "skipped_sensitive",
-        "skipped_stale",
-    ]
-    .iter()
-    .map(|name| (*name).to_string())
-    .collect();
+    // Coverage: the vectors must produce every decision the enum defines.
+    // Derived directly from RemoteDecision::ALL_VARIANTS, matching Kotlin's
+    // `RemoteDecision.values().map { it.wireName() }.toSet()`.
+    let every_decision: std::collections::BTreeSet<String> = RemoteDecision::ALL_VARIANTS
+        .iter()
+        .map(|d| d.wire_name().to_string())
+        .collect();
     assert_eq!(
         every_decision, decisions_seen,
         "the resolution vectors must produce every decision the rule has"
@@ -1416,4 +1402,52 @@ fn the_parse_vectors_are_serde_strictness() {
             assert_eq!(expected_sensitive, p.sensitive, "{name} marking");
         }
     }
+}
+
+/// Verify that `RemoteDecision::ALL_VARIANTS` covers every enum variant exhaustively.
+#[test]
+fn all_variants_covers_every_variant() {
+    assert_eq!(8, RemoteDecision::ALL_VARIANTS.len());
+    for d in RemoteDecision::ALL_VARIANTS {
+        match d {
+            RemoteDecision::Applied { .. } => assert_eq!("applied", d.wire_name()),
+            RemoteDecision::SkippedDuplicate => assert_eq!("skipped_duplicate", d.wire_name()),
+            RemoteDecision::SkippedDisabled => assert_eq!("skipped_disabled", d.wire_name()),
+            RemoteDecision::SkippedStale => assert_eq!("skipped_stale", d.wire_name()),
+            RemoteDecision::SkippedSensitive => assert_eq!("skipped_sensitive", d.wire_name()),
+            RemoteDecision::RefusedKind => assert_eq!("refused_kind", d.wire_name()),
+            RemoteDecision::RefusedTooLarge => assert_eq!("refused_too_large", d.wire_name()),
+            RemoteDecision::RefusedEmpty => assert_eq!("refused_empty", d.wire_name()),
+        }
+    }
+}
+
+/// Parity test: the vector numeric parser rejects negative numbers and values
+/// above signed 64-bit max (i64::MAX), matching Kotlin's `num(v)` boundary rules.
+#[test]
+fn vector_reader_numeric_parity_rejects_out_of_range_and_negative() {
+    let obj = serde_json::json!({
+        "zero": 0,
+        "one": 1,
+        "max": i64::MAX as u64,
+        "negative": -1,
+        "above_i64": 9223372036854775808u64,
+        "u64_max": u64::MAX,
+        "str": "10",
+    });
+    assert_eq!(0, req_u64(&obj, "zero", "test"));
+    assert_eq!(1, req_u64(&obj, "one", "test"));
+    assert_eq!(i64::MAX as u64, req_u64(&obj, "max", "test"));
+
+    let neg = std::panic::catch_unwind(|| req_u64(&obj, "negative", "test"));
+    assert!(neg.is_err(), "negative numbers must be rejected");
+
+    let above = std::panic::catch_unwind(|| req_u64(&obj, "above_i64", "test"));
+    assert!(above.is_err(), "values above i64::MAX must be rejected");
+
+    let u64max = std::panic::catch_unwind(|| req_u64(&obj, "u64_max", "test"));
+    assert!(u64max.is_err(), "u64::MAX must be rejected");
+
+    let not_num = std::panic::catch_unwind(|| req_u64(&obj, "str", "test"));
+    assert!(not_num.is_err(), "string must be rejected");
 }

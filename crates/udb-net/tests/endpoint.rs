@@ -2525,3 +2525,64 @@ async fn peer_next_clipboard(peer: &mut PeerSession) -> Envelope {
         }
     }
 }
+
+/// Revoking or forgetting a device must prune its clipboard grant from the settings table,
+/// while leaving other peers' grants and the global switch untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoking_or_forgetting_a_device_deletes_its_clipboard_grants() {
+    let (desktop, _peer) = paired_raw_peer("desk-grant-clean", "phone-grant-clean").await;
+    let device_id = live_device(&desktop);
+    let other_device = "other-device-test-id";
+
+    // Seed settings: global switch, the peer's grant, and another peer's grant
+    {
+        let store = desktop.store.lock().unwrap();
+        store.set_setting("clipboard_enabled", "1", 1_700_000_000).unwrap();
+        store
+            .set_setting(&format!("clipboard_sync:{device_id}"), "1", 1_700_000_001)
+            .unwrap();
+        store
+            .set_setting(&format!("clipboard_sync:{other_device}"), "1", 1_700_000_002)
+            .unwrap();
+        assert_eq!(Some("1".to_string()), store.setting("clipboard_enabled").unwrap());
+        assert_eq!(Some("1".to_string()), store.setting(&format!("clipboard_sync:{device_id}")).unwrap());
+        assert_eq!(Some("1".to_string()), store.setting(&format!("clipboard_sync:{other_device}")).unwrap());
+    }
+
+    // Revoke the primary device: its grant must disappear, other grants & global switch remain
+    desktop.ep.revoke(&device_id).expect("revoke succeeds");
+    {
+        let store = desktop.store.lock().unwrap();
+        assert_eq!(
+            None,
+            store.setting(&format!("clipboard_sync:{device_id}")).unwrap(),
+            "device grant must be deleted upon revocation"
+        );
+        assert_eq!(
+            Some("1".to_string()),
+            store.setting(&format!("clipboard_sync:{other_device}")).unwrap(),
+            "unrelated peer grant must remain"
+        );
+        assert_eq!(
+            Some("1".to_string()),
+            store.setting("clipboard_enabled").unwrap(),
+            "global switch must remain"
+        );
+    }
+
+    // Forget the other device: its grant must disappear, global switch remains
+    desktop.ep.forget(other_device).expect("forget succeeds");
+    {
+        let store = desktop.store.lock().unwrap();
+        assert_eq!(
+            None,
+            store.setting(&format!("clipboard_sync:{other_device}")).unwrap(),
+            "device grant must be deleted upon forget"
+        );
+        assert_eq!(
+            Some("1".to_string()),
+            store.setting("clipboard_enabled").unwrap(),
+            "global switch must remain"
+        );
+    }
+}

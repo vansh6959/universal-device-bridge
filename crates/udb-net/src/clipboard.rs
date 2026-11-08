@@ -238,6 +238,35 @@ pub enum RemoteDecision {
     RefusedEmpty,
 }
 
+impl RemoteDecision {
+    /// The wire string name for each decision variant.
+    pub fn wire_name(&self) -> &'static str {
+        match self {
+            RemoteDecision::Applied { .. } => "applied",
+            RemoteDecision::SkippedDuplicate => "skipped_duplicate",
+            RemoteDecision::SkippedDisabled => "skipped_disabled",
+            RemoteDecision::SkippedStale => "skipped_stale",
+            RemoteDecision::SkippedSensitive => "skipped_sensitive",
+            RemoteDecision::RefusedKind => "refused_kind",
+            RemoteDecision::RefusedTooLarge => "refused_too_large",
+            RemoteDecision::RefusedEmpty => "refused_empty",
+        }
+    }
+
+    /// Every variant of `RemoteDecision` as an exemplar, used to derive coverage
+    /// directly from the enum itself rather than maintaining a separate list.
+    pub const ALL_VARIANTS: &'static [RemoteDecision] = &[
+        RemoteDecision::Applied { rev: 0 },
+        RemoteDecision::SkippedDuplicate,
+        RemoteDecision::SkippedDisabled,
+        RemoteDecision::SkippedStale,
+        RemoteDecision::SkippedSensitive,
+        RemoteDecision::RefusedKind,
+        RemoteDecision::RefusedTooLarge,
+        RemoteDecision::RefusedEmpty,
+    ];
+}
+
 /// The sync state for one peer.
 ///
 /// `lamport` is the shared maximum both devices have ever *seen*, which is what

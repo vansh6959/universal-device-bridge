@@ -1811,6 +1811,7 @@ class UdbRuntime(private val context: Context) {
     fun forget(deviceId: String) {
         live.remove(deviceId)?.close()
         store.removeDevice(deviceId)
+        store.deleteSettingsUnder("clipboard_sync:$deviceId")
         states.remove(deviceId)
         notes.remove(deviceId)
         endpoints.remove(deviceId)
@@ -1822,6 +1823,7 @@ class UdbRuntime(private val context: Context) {
     fun revoke(deviceId: String) {
         live.remove(deviceId)?.close()
         store.revokeDevice(deviceId, System.currentTimeMillis() / 1000L)
+        store.deleteSettingsUnder("clipboard_sync:$deviceId")
         states[deviceId] = DeviceState.UNPAIRED
         notes[deviceId] = "trust revoked"
         publish()

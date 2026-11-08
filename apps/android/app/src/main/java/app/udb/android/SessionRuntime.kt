@@ -655,8 +655,9 @@ class SessionConnection private constructor(
         java.util.concurrent.ArrayBlockingQueue<Protocol.Envelope>(CLIPBOARD_QUEUE_CAPACITY)
 
     /** Clipboard items refused because nothing was reading them. Counted, not lost. */
-    var clipboardDropped: Long = 0L
-        private set
+    private val _clipboardDropped = java.util.concurrent.atomic.AtomicLong(0L)
+    val clipboardDropped: Long
+        get() = _clipboardDropped.get()
 
     /** The consumer's side of [clipboardQueue]. Blocks up to [timeoutMillis]. */
     fun takeClipboardItem(timeoutMillis: Long): Protocol.Envelope? =
@@ -860,11 +861,11 @@ class SessionConnection private constructor(
                     // what the item means; the pump and the rules do.
                     trace.emit("clipboard_set")
                     if (!clipboardQueue.offer(envelope)) {
-                        clipboardDropped += 1
+                        val dropped = _clipboardDropped.incrementAndGet()
                         trace.emit("clipboard_dropped")
                         SessionLog.line(
                             "udb-clip ts=${System.currentTimeMillis()} sid=$sessionId " +
-                                "peer=$deviceId ev=dropped reason=queue_full count=$clipboardDropped",
+                                "peer=$deviceId ev=dropped reason=queue_full count=$dropped",
                         )
                     }
                 }

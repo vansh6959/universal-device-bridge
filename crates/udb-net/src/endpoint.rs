@@ -1289,12 +1289,16 @@ impl Endpoint {
             s.flags.remove(device_id);
             s.pairing.remove(device_id);
         }
-        self.node
-            .store
-            .lock()
-            .map_err(|_| NetError::State("store poisoned".into()))?
-            .remove_device(device_id)
-            .map_err(|e| NetError::State(e.to_string()))?;
+        {
+            let store = self.node
+                .store
+                .lock()
+                .map_err(|_| NetError::State("store poisoned".into()))?;
+            store
+                .remove_device(device_id)
+                .map_err(|e| NetError::State(e.to_string()))?;
+            let _ = store.delete_settings_under(&format!("clipboard_sync:{device_id}"));
+        }
         self.emit(RuntimeEvent::DeviceRemoved {
             device_id: device_id.to_string(),
         });
@@ -1314,12 +1318,16 @@ impl Endpoint {
                 (DeviceState::Unpaired, Some("Revoked".into())),
             );
         }
-        self.node
-            .store
-            .lock()
-            .map_err(|_| NetError::State("store poisoned".into()))?
-            .revoke_device(device_id, chrono_now())
-            .map_err(|e| NetError::State(e.to_string()))?;
+        {
+            let store = self.node
+                .store
+                .lock()
+                .map_err(|_| NetError::State("store poisoned".into()))?;
+            store
+                .revoke_device(device_id, chrono_now())
+                .map_err(|e| NetError::State(e.to_string()))?;
+            let _ = store.delete_settings_under(&format!("clipboard_sync:{device_id}"));
+        }
         self.emit_view_for(device_id);
         Ok(())
     }
