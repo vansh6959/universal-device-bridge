@@ -170,6 +170,16 @@ pub enum RuntimeEvent {
     /// The sender gave up on an offer or an in-flight file, so a pending decision can
     /// be taken off screen rather than left waiting for a file that will not come.
     TransferCancelled { device_id: String, stream_id: u64 },
+    /// A peer's clipboard changed. The content is deliberately absent: the digest
+    /// and the count are enough to show a row, decide a policy, and audit a
+    /// decision, and the text never leaves the process that verified it.
+    ClipboardReceived {
+        device_id: String,
+        rev: u64,
+        sha256: String,
+        bytes: u64,
+        sensitive: bool,
+    },
 }
 
 /// Live session bookkeeping for one peer.

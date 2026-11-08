@@ -11,7 +11,8 @@ pub mod messages;
 pub mod pairing;
 
 pub use chunk::Chunk;
-pub use envelope::{Envelope, MessageType, PROTOCOL_VERSION};
+pub use envelope::{all_message_types, Envelope, MessageType, PROTOCOL_VERSION};
 pub use error::ProtoError;
 pub use frame::{Frame, FrameDecoder, FrameKind, MAX_CONTROL_FRAME, MAX_DATA_FRAME};
+pub use messages::ClipboardSetPayload;
 pub use pairing::{binding_blob, PairRole, Transcript, ID_BIND_DOMAIN, PAIR_DOMAIN};

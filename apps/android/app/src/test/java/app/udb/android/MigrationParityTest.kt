@@ -40,11 +40,23 @@ class MigrationParityTest {
         )
     }
 
-    /** The Rust migration 3 block: from its marker comment to the array's closing bracket. */
+    /**
+     * Where a Rust migration's block ends: the next migration's marker comment, or the
+     * array's close when the block is the last entry. Slicing to the array's close
+     * unconditionally would make every earlier migration swallow the entries appended
+     * after it, and the diff would compare migration 3 against migration 3 plus 4.
+     */
+    private fun rustBlockEnd(start: Int): Int {
+        val close = rust.indexOf("];", start)
+        val next = Regex("// \\d+:").find(rust, start + 5)
+        return if (next != null && next.range.first < close) next.range.first else close
+    }
+
+    /** The Rust migration 3 block: from its marker comment to the next migration's. */
     private fun rustMigrationThree(): List<String> {
         val start = rust.indexOf("// 3: what recovery needs")
         assertTrue("the Rust migration 3 marker is missing from store.rs", start >= 0)
-        val end = rust.indexOf("];", start)
+        val end = rustBlockEnd(start)
         // Rust writes this migration as one string literal with the commentary interleaved;
         // the comments are stripped first, then the literal is split into its statements.
         val block = rust.substring(start, end).lines()
@@ -55,9 +67,35 @@ class MigrationParityTest {
             .filter { it.contains("alter table") || it.contains("create table") || it.contains("create index") }
     }
 
+    /**
+     * The Rust migration 4 block: from its marker comment to the array's close.
+     *
+     * Unlike [rustMigrationThree], this reader keeps *every* statement in the block rather
+     * than only the ones that look like a table creation. A filter by statement kind discards
+     * whatever it does not recognise, and the one thing this migration must never acquire is
+     * a discarded statement: an `ALTER TABLE settings ADD COLUMN ...` appended here and
+     * filtered away would reach the Rust schema while Kotlin silently lacked it, and the
+     * privacy property the M6 spec says is asserted would be unguarded. The caller pins the
+     * statement count on both sides, so an extra statement fails loudly instead of vanishing.
+     */
+    private fun rustMigrationFour(): List<String> {
+        val start = rust.indexOf("// 4: the switches that decide")
+        assertTrue("the Rust migration 4 marker is missing from store.rs", start >= 0)
+        val end = rustBlockEnd(start)
+        val block = rust.substring(start, end).lines()
+            .filterNot { it.trim().startsWith("//") }
+            .joinToString("\n")
+        return block.split(";")
+            // Quoting and the array's entry-separating comma are Rust punctuation, not SQL;
+            // normal() has already put that comma at the end of the chunk it belongs to, so
+            // removing it cannot swallow a statement - only the empty tail of the block.
+            .map { normal(it.replace("\"", "")).trimEnd(',') }
+            .filter { it.isNotEmpty() }
+    }
+
     @Test
     fun theThirdMigrationAddsExactlyTheColumnsRecoveryNeeds() {
-        assertEquals("both stacks are on migration 3", 3, TrustSql.MIGRATIONS.size)
+        assertTrue("both stacks are at least on migration 3", TrustSql.MIGRATIONS.size >= 3)
         val expected = rustMigrationThree()
         val actual = TrustSql.MIGRATIONS[2].map { normal(it) }
         // The table and the index are created in both; the ALTERs must be the same list.
@@ -277,5 +315,83 @@ class MigrationParityTest {
         for (forbidden in listOf("private_key", "password", "token", "pin_sha256", "ca_cert", "secret")) {
             assertFalse("the transfers schema mentions $forbidden", schema.contains(forbidden))
         }
+    }
+
+    @Test
+    fun bothStacksAreOnMigrationFourAndItIsTheSameStatement() {
+        assertEquals("both stacks are on migration 4", 4, TrustSql.MIGRATIONS.size)
+        // One statement each, pinned. rustMigrationFour() no longer filters by statement
+        // kind, so a second Rust statement reaches the comparison below rather than being
+        // dropped - and a column added to the settings table by anything other than the
+        // CREATE TABLE is exactly such a second statement. Naming the count is what turns
+        // "silently unread" into a failure, and it says which side has to grow.
+        assertEquals(
+            "Rust's migration 4 is one statement; a second one here is an unguarded schema " +
+                "change that Kotlin does not make: " + rustMigrationFour(),
+            1,
+            rustMigrationFour().size,
+        )
+        assertEquals(
+            "the Kotlin migration 4 is one statement",
+            1,
+            TrustSql.MIGRATIONS[3].size,
+        )
+        assertEquals(
+            "the Kotlin migration 4 must be the Rust one, statement for statement",
+            rustMigrationFour(),
+            TrustSql.MIGRATIONS[3].map { normal(it) },
+        )
+    }
+
+    @Test
+    fun theSettingsTableCannotHoldClipboardText() {
+        val cols = TrustSql.MIGRATIONS[3].joinToString(" ").lowercase()
+        for (banned in listOf("content", "payload", "text_body", "secret")) {
+            assertFalse("a column named $banned could hold clipboard content", cols.contains(banned))
+        }
+        assertTrue("the table is keyed by name and value", cols.contains("key text primary key"))
+    }
+
+    /**
+     * The settings DAO is new public surface on both stacks, and the three guarantees
+     * the M6 rules stand on - replace-not-append, one-key read, and a delete scoped by
+     * prefix - are statements. They get the same equality treatment as the rest of the
+     * SQL in this file, so neither platform can quietly widen or narrow what a
+     * preference write can touch.
+     */
+    @Test
+    fun theSettingsDaoRunsTheSameStatementsOnBothStacks() {
+        assertEquals(
+            "both stacks replace the one current value of a key",
+            fold(rustStatementIn("set_setting", "INSERT OR REPLACE INTO settings")),
+            fold(TrustSql.UPSERT_SETTING),
+        )
+        assertEquals(
+            "both stacks read a setting by its key alone",
+            fold(rustStatementIn("setting", "SELECT value FROM settings")),
+            fold(TrustSql.SELECT_SETTING),
+        )
+        assertEquals(
+            "and both delete every key under exactly the prefix they were given",
+            fold(rustStatementIn("delete_settings_under", "DELETE FROM settings")),
+            fold(TrustSql.DELETE_SETTINGS_UNDER),
+        )
+    }
+
+    /**
+     * When a device is forgotten or revoked, its device-specific clipboard grant
+     * must be purged on both stacks so a grant cannot outlive the trust it was given to.
+     */
+    @Test
+    fun revokeAndForgetPurgeDeviceSettingsOnBothStacks() {
+        val runtimeSource = File("src/main/java/app/udb/android/UdbRuntime.kt").readText()
+        assertTrue(
+            "UdbRuntime.forget must delete settings under clipboard_sync",
+            runtimeSource.contains("store.deleteSettingsUnder(\"clipboard_sync:\$deviceId\")"),
+        )
+        assertTrue(
+            "UdbRuntime.revoke must delete settings under clipboard_sync",
+            runtimeSource.contains("store.deleteSettingsUnder(\"clipboard_sync:\$deviceId\")"),
+        )
     }
 }

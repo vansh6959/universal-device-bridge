@@ -66,6 +66,7 @@ data class DeviceView(
     val protocolVersion: Int = PairingEngine.PROTOCOL_VERSION,
     /** Coarse reason for CONNECTION_FAILED / UNPAIRED. Never a secret. */
     val note: String? = null,
+    val clipboardEnabled: Boolean = false,
 )
 
 /** Heartbeat cadence, identical to `HEARTBEAT_INTERVAL_MS` / `_TIMEOUT_MS` in Rust. */
@@ -643,11 +644,34 @@ class SessionConnection private constructor(
     fun takeTransferOffer(timeoutMillis: Long): Protocol.Envelope? =
         transferOffers.poll(timeoutMillis, java.util.concurrent.TimeUnit.MILLISECONDS)
 
+    /**
+     * `clipboard_set` frames the reader found, waiting for the application. Bounded
+     * at eight, not one: two copies in quick succession are two items and the second
+     * is the one the user can still act on. Deliberately not a queue of one — that is
+     * the shape `41ecddb` fixed for transfer offers, where a reader with no consumer
+     * looks, from both screens, exactly like a device told to ignore the transfer.
+     * Overflow is counted and logged, never silent.
+     */
+    private val clipboardQueue =
+        java.util.concurrent.ArrayBlockingQueue<Protocol.Envelope>(CLIPBOARD_QUEUE_CAPACITY)
+
+    /** Clipboard items refused because nothing was reading them. Counted, not lost. */
+    private val _clipboardDropped = java.util.concurrent.atomic.AtomicLong(0L)
+    val clipboardDropped: Long
+        get() = _clipboardDropped.get()
+
+    /** The consumer's side of [clipboardQueue]. Blocks up to [timeoutMillis]. */
+    fun takeClipboardItem(timeoutMillis: Long): Protocol.Envelope? =
+        clipboardQueue.poll(timeoutMillis, java.util.concurrent.TimeUnit.MILLISECONDS)
+
     /** True once the sender gave this stream up, so a half-written file is abandoned. */
     fun isTransferCancelled(streamId: Long): Boolean = cancelledStreams.contains(streamId)
 
     /** Put one transfer frame (an acceptance or a result) on the session. */
     fun sendTransferFrame(envelope: Protocol.Envelope) = send(envelope)
+
+    /** Put one clipboard frame (clipboard_set) on the session. */
+    fun sendClipboard(envelope: Protocol.Envelope) = send(envelope)
 
     /**
      * Answers to a transfer this side started: the peer's acceptance, then its
@@ -833,6 +857,22 @@ class SessionConnection private constructor(
                     trace.emit(kind)
                     offerSignal(envelope)
                 }
+                Protocol.TYPE_CLIPBOARD_SET -> {
+                    // Handed to the application and nothing else. It is not part of any
+                    // transfer conversation, and the Rust peer's transfer reader treats
+                    // anything unrecognised mid-file as a corrupt transfer — the same
+                    // rule keeps this side's receiver alive. The reader never decides
+                    // what the item means; the pump and the rules do.
+                    trace.emit("clipboard_set")
+                    if (!clipboardQueue.offer(envelope)) {
+                        val dropped = _clipboardDropped.incrementAndGet()
+                        trace.emit("clipboard_dropped")
+                        SessionLog.line(
+                            "udb-clip ts=${System.currentTimeMillis()} sid=$sessionId " +
+                                "peer=$deviceId ev=dropped reason=queue_full count=$dropped",
+                        )
+                    }
+                }
                 Protocol.TYPE_DISCONNECT -> {
                     trace.emit("disconnect_recv")
                     transition(DeviceState.OFFLINE, "peer disconnected")
@@ -961,6 +1001,10 @@ class SessionConnection private constructor(
 
         /** Chunks buffered for the consumer. Matches Rust's `DATA_QUEUE_DEPTH`. */
         const val MAX_HANDED_DATA = 16
+
+        /** Clipboard items buffered for the application. Eight, not one: see
+         * [clipboardQueue]. Public so a test can overflow it deterministically. */
+        const val CLIPBOARD_QUEUE_CAPACITY = 8
 
         /** The three states a transfer's own screen can wish it into. Mirrors Rust's
          * `TransferIntent`, and is read level-triggered by the transfer task. */

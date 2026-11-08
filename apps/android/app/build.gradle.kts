@@ -101,3 +101,17 @@ dependencies {
 tasks.withType<Test>().configureEach {
     jvmArgs("--add-opens=java.base/java.net=ALL-UNNAMED")
 }
+
+// MigrationParityTest reads Rust's migrations off disk at runtime (it walks up from the
+// working directory to the repo root and reads crates/udb-core/src/store.rs; the module
+// directory is where that walk starts, so the relative path below is the file it gets).
+// Gradle cannot see a read like that, so before this declaration editing store.rs left
+// testDebugUnitTest UP-TO-DATE and printed a BUILD SUCCESSFUL the parity test took no
+// part in — a stale pass on the one guard that keeps the two SQLite schemas together.
+// Declared as an input of the unit test tasks only (the same `Test` selection, and the
+// same module-relative path convention, the two blocks above use), so a Rust edit
+// re-runs the tests that read Rust without touching anything else in the build.
+tasks.withType<Test>().configureEach {
+    inputs.file("../../../crates/udb-core/src/store.rs")
+        .withPropertyName("udbCoreStoreSchema")
+}

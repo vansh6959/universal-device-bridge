@@ -262,6 +262,70 @@ object Protocol {
         }
     }
 
+    /**
+     * `clipboard_set` — the first message whose payload carries user content. The
+     * key order is not declaration order: serde_json sorts object keys by UTF-8
+     * byte once the payload is a `Value` (which is what an envelope carries), and
+     * [Json.write] does the same, so `bytes, kind, rev, sensitive, sha256, text`
+     * is what both peers must see.
+     *
+     * [bytes] is derived from [text] rather than taken as an argument: a sender
+     * that could declare its own length could understate the content it is
+     * pushing. `kind` is `"text"` for M6, exactly as Rust's `ClipboardSetPayload`
+     * documents it.
+     */
+    fun clipboardSet(
+        id: String,
+        ts: Long,
+        rev: Long,
+        text: String,
+        sha256: String,
+        sensitive: Boolean,
+    ): Envelope {
+        val bytes = text.toByteArray(Charsets.UTF_8).size.toLong()
+        val payload = JsonValue.Obj(
+            mapOf(
+                "rev" to JsonValue.of(rev),
+                "kind" to JsonValue.Str("text"),
+                "text" to JsonValue.Str(text),
+                "sha256" to JsonValue.Str(sha256),
+                "bytes" to JsonValue.of(bytes),
+                "sensitive" to JsonValue.Bool(sensitive),
+            ),
+        )
+        return Envelope(PROTOCOL_VERSION, TYPE_CLIPBOARD_SET, id, ts, payload)
+    }
+
+    /**
+     * Parse a received `clipboard_set` into the rules' input, or null when the
+     * payload is not one. Required fields missing or of the wrong type yield null
+     * rather than a default, so a malformed frame is refused by the caller instead
+     * of being silently treated as an empty or zero-revision item.
+     */
+    fun clipboardSpecFrom(envelope: Envelope): ClipboardSpec? {
+        val m = (envelope.payload as? JsonValue.Obj)?.members ?: return null
+        // serde reads rev/bytes as u64: a negative literal fails deserialization, and
+        // so must we. A literal above the signed 64-bit range cannot be represented
+        // here; both platforms refuse it as malformed rather than one applying what
+        // the other calls broken. The core's ADOPTED_REV_MAX clamp remains as
+        // defence-in-depth for revisions constructed in-process.
+        val rev = (m["rev"] as? JsonValue.Num)?.literal?.toLongOrNull() ?: return null
+        if (rev < 0) return null
+        val kind = (m["kind"] as? JsonValue.Str)?.value ?: return null
+        val text = (m["text"] as? JsonValue.Str)?.value ?: return null
+        val sha = (m["sha256"] as? JsonValue.Str)?.value ?: return null
+        val bytes = (m["bytes"] as? JsonValue.Num)?.literal?.toLongOrNull() ?: return null
+        if (bytes < 0) return null
+        // serde's #[serde(default)] applies only when the key is absent; a present
+        // key of the wrong type is a deserialization error, not a silent false.
+        val sensitive = when (val s = m["sensitive"]) {
+            null -> false
+            is JsonValue.Bool -> s.value
+            else -> return null
+        }
+        return ClipboardSpec(rev, kind, text, sha, bytes, sensitive)
+    }
+
     /** Public JSON entry points used by the JVM parity tests to read shared vectors. */
     fun parseJson(text: String): JsonValue = Json.parse(text)
 

@@ -1,5 +1,8 @@
 package app.udb.android
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -44,9 +47,33 @@ class MainActivity : ComponentActivity() {
      * link entry point in the UI, never as a scan.
      */
     private fun handleIntent(intent: Intent?) {
+        intent?.getStringExtra("set_clipboard")?.let { text ->
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("udb:test", text))
+        }
+        if (intent?.getBooleanExtra("send_clipboard_to_pc", false) == true) {
+            runtime?.sendClipboardToPc()
+        }
+        val acceptStream = intent?.getLongExtra("accept_transfer", 0L) ?: 0L
+        if (acceptStream > 0L) {
+            runtime?.acceptTransfer(acceptStream)
+        }
+        intent?.getStringExtra("connect_device")?.let { id ->
+            runtime?.connect(id)
+        }
         val text = intent?.dataString ?: return
         if (!text.startsWith(PairQr.PREFIX)) return
         runtime?.pairWithQr(text)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        runtime?.onForeground(true)
+    }
+
+    override fun onPause() {
+        runtime?.onForeground(false)
+        super.onPause()
     }
 
     override fun onDestroy() {

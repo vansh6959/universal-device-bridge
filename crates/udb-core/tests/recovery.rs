@@ -100,8 +100,8 @@ fn migration_three_gives_the_transfer_row_what_recovery_has_to_reverify() {
     }
     assert_eq!(
         Store::open(&path).unwrap().schema_version().unwrap(),
-        3,
-        "migration 3 did not record its version"
+        4,
+        "the newest migration did not record its version"
     );
 }
 
@@ -181,7 +181,7 @@ fn an_existing_installation_opens_with_its_devices_and_history_untouched() {
     }
 
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 3);
+    assert_eq!(store.schema_version().unwrap(), 4);
 
     let dev = store.get_device("peer-a").unwrap();
     assert_eq!(dev.name, "Pixel");

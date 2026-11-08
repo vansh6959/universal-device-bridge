@@ -300,3 +300,45 @@ Payload structs are validated field by field on receipt (identity keys must be
 32 bytes, device id must be the hex of the key, pin hash must match the CA DER,
 version must overlap), and unknown envelope types decode to a forward-compatible
 `unknown` marker instead of erroring.
+
+## Clipboard (M6)
+
+`clipboard_set` carries one text clipboard item in either direction on the
+already-authenticated session. It is routed to the application before the transfer
+seam, exactly as `transfer_begin` is, so a clipboard frame can never reach a running
+transfer's control reader (whose catch-all treats anything unrecognised mid-file as
+a corrupt transfer). `clipboard_get` remains declared and unimplemented; a receiver
+must answer it with nothing.
+
+Payload, keys in wire order (UTF-8 byte sort, as for every payload):
+
+| key | type | meaning |
+|---|---|---|
+| `bytes` | integer | UTF-8 byte length of `text`; a claim, checked against the text |
+| `kind` | string | `"text"` in M6; any other value is refused |
+| `rev` | integer | Lamport timestamp, not a sequence number and not wall-clock |
+| `sensitive` | boolean | the sender's marking that the item must not be shown or placed |
+| `sha256` | string | hex SHA-256 of `text`; shape-checked (64 hex chars) before it may be logged |
+| `text` | string | the content; never logged, never persisted, never put in an event |
+
+Rules:
+
+- The application bound is 65,536 UTF-8 bytes, deliberately far below the 1 MiB
+  control-frame cap, so an oversized clipboard is an application refusal and never
+  a session-ending framing error. Empty text is never sent and never clears a peer.
+- `rev` is a Lamport counter: each device raises its floor to the highest revision
+  it has *seen* (including refused receipts) and increments past it on send. An
+  incoming item applies only if it beats what the receiver holds, or ties it and the
+  routed peer id sorts first; a receiver holding nothing compares against the floor
+  it had before the receipt. This guarantees convergence, not a pleasant winner.
+- Loop prevention is two independent defences: an origin marker written with this
+  device's own id when applying a peer item, and digest equality for the case a
+  third-party application strips the marker. The revision rule orders genuinely
+  different content; it is not itself a loop defence.
+- Sync is opt-in per device and defaults off; the grant lives in the `settings`
+  table (migration 4) and is deleted when the device is revoked or forgotten.
+- A peer that never advertised the `clipboard` capability on its authenticated
+  session is not sent anything. Discovery advertisements are presence, never trust.
+- Shared vectors in `protocol/vectors/clipboard.json` pin the payload bytes and the
+  resolution rule; both the Rust and Kotlin suites read the same file and assert it
+  produces every decision, so neither implementation can quietly understand less.

@@ -161,13 +161,15 @@ On receiving a peer's clip: `peer_rev_seen = max(peer_rev_seen, rev)`, and if it
 
 ### 7.3 Applying
 
-An incoming item is applied iff:
+An incoming item is applied iff it passes policy (§10) and, on ordering:
 
-- `kind` is known, `bytes` within bound, `sensitive` false; and
-- its envelope `id` is not in `seen_ids` (duplicate delivery defence); and
-- `rev > held.rev`, **or** (`rev == held.rev` **and** the routed peer id sorts before `held.origin`).
+- this device holds nothing, and `rev` is greater than the highest revision it has **seen** — not merely greater than zero, because a device that was disabled while a peer climbed to 50 must not later accept a redelivered 3; or
+- `rev > held.rev`; or
+- `rev == held.rev` **and** the routed peer id sorts before `held.owner`.
 
-Then `held = {rev, sha, origin: peer}`, `lamport = max(lamport, rev)`, and the local clipboard is written with the origin marker so §7.2 step 1 fires. Defence two: even if the origin marker is stripped by some other application, the applied item's `rev` is not greater than what was just sent, so it cannot re-trigger.
+Then `held = {rev, sha, origin: peer}`, `lamport = max(lamport, rev)`, and the local clipboard is written with **this device's own** marker — not the peer's, because recognition is by self-comparison — so §7.2 step 1 fires on the resulting local change.
+
+Defence two is digest equality, not the revision rule. If some other application strips the marker, the echo leaves at a *higher* `rev` — §7.2 step 3 guarantees a local change increments past the shared maximum, so a revision comparison cannot stop it. What stops it is that the receiver already holds those exact bytes: `sha` matches, the item is `SkippedDuplicate`, and nothing is written, so no second echo is generated. The sender's own `last_sent_sha` closes the same hole from the other side. The revision rule's job is ordering between genuinely different contents; it is not a loop defence, and an earlier draft of this section said it was.
 
 ### 7.4 Simultaneous changes, stated exactly
 
@@ -358,3 +360,40 @@ M6.0 is the risky one and is deliberately first: it is where R-1 can break a shi
 ## 19. Statement of what this document is
 
 Specification only. No production source file was modified to write it; every file named here was read, not edited. Implementation begins only after approval, and the first implementation act is a failing test, not a bridge.
+
+## 20. As built in Plan A, and what was actually measured
+
+Plan A (Tasks 1–7) is implemented on branch `m6-clipboard-seam-settings-core`. It delivers the
+routed seam, the preference store and the rule set on both platforms — and **no clipboard API is
+called on either platform**, so no user-visible feature ships yet and probe P0 remains unanswered.
+That boundary is deliberate: the Android bridge's shape depends on P0, and the OS write plus the
+local-capture listener plus running `accept_remote` on the live path are Plan B's first hard
+requirement, not silently assumed done here.
+
+Measured gates at the head of Plan A:
+
+| gate | result |
+|---|---|
+| `cargo test --workspace` | 348 passed / 0 failed / 1 pre-existing ignored |
+| `cargo clippy --workspace --all-targets` | 27 warning-lines, the pre-existing set; none from M6 files |
+| desktop crate compile | checked at `da19a63` from a byte-identical scratch copy (the literal `--manifest-path` check fails inside a nested worktree because cargo resolves the main checkout's workspace); `apps/desktop` unchanged since, so the check stands |
+| Android `testDebugUnitTest` | 295 passed / 0 failed (27 suites) on the final run |
+| Android `assembleDebug` | BUILD SUCCESSFUL |
+| Android `lintDebug` | **fails on 4 pre-existing errors** (skipNBytes ×2 at TransferSender.kt:377/804, CoarseFineLocation, ExperimentalGetImage at UdbScreen.kt:464); none in an M6 file. Reported as not-passed, not fixed |
+
+Known unrelated flake, documented not hidden: `DemuxTest > anOverrunDataBufferIsCountedAndTheSessionSurvives`
+throws a ConcurrentModificationException under load and passes in isolation; it predates M6 and was
+A/B'd as unrelated. It did not trigger on the final full run.
+
+Process note, disclosed: subagent dispatch became credit-blocked partway through Task 4. Tasks 1–4
+and their reviews ran subagent-driven; the Task 4 fix completion and Tasks 5–7 were executed inline
+by the controller with the same TDD and mutation-proof discipline, and **no independent subagent
+review was performed for those**. The mutation proofs (flipped tie-break, deleted digest defence,
+peer-id marker, removed readLoop arm, removed routing arm) stand in for the review's deletion
+thought-experiments. A final whole-branch independent review is the remaining seat, if credits allow.
+
+Corrections made to this spec during implementation, each because the code or a reviewer showed the
+prose wrong: §7.3's second loop defence is digest equality, not the revision rule (a stripped-marker
+echo leaves at a *higher* rev); §7.3's apply rule now states the empty-held floor comparison; the
+origin marker written on apply is this device's id, not the peer's; and the payload-key sorting note
+clarifies that serde sorts `Value`, not structs.

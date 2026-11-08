@@ -231,6 +231,21 @@ object TrustSql {
                 ON transfer_checkpoints(stream_id, peer_id, offset DESC)
             """.trimIndent(),
         ),
+        // 4: the switches that decide whether a clipboard item may cross a session.
+        //
+        // One row per key, and every value is an enum-like string, never content. The
+        // per-device key carries the device id, so revoking a device can delete exactly
+        // its grant and leave the global switch alone. Statement for statement this is
+        // Rust's migration 4 - `MigrationParityTest` fails if the two ever drift.
+        listOf(
+            """
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent(),
+        ),
     )
 
     const val DEVICE_COLUMNS =
@@ -426,6 +441,18 @@ object TrustSql {
             "first_paired_at=CASE WHEN ?='trusted' AND first_paired_at=0 THEN ? ELSE first_paired_at END, " +
             "revoked_at=CASE WHEN ?='revoked' THEN ? ELSE 0 END WHERE id=?"
 
+    // ------------------------------------------------------------------ settings
+    //
+    // Migration 4's preference store. Values are enum-like strings - "0" and "1" - and
+    // no statement here can write content, which is the privacy property
+    // `MigrationParityTest` asserts. `INSERT OR REPLACE` is the whole point: a grant is
+    // one current value per key, never a history of them.
+
+    const val UPSERT_SETTING =
+        "INSERT OR REPLACE INTO settings (key,value,updated_at) VALUES (?,?,?)"
+    const val SELECT_SETTING = "SELECT value FROM settings WHERE key=?"
+    const val DELETE_SETTINGS_UNDER = "DELETE FROM settings WHERE key LIKE ? || '%'"
+
     const val SELECT_SCHEMA_VERSION = "SELECT COALESCE(MAX(version),0) FROM schema_version"
     const val RECORD_SCHEMA_VERSION = "INSERT INTO schema_version(version) VALUES (?)"
 
@@ -531,7 +558,7 @@ object TrustSql {
 
 /**
  * The device trust store: SQLite through `androidx.sqlite`, schema equivalent to
- * Rust's migration 2.
+ * Rust's `MIGRATIONS` statement for statement - `MigrationParityTest` proves it.
  *
  * All SQL lives in [TrustSql] so the two implementations can be diffed by eye - and
  * `MigrationParityTest` reads the Rust file and fails if they ever drift. The statements
@@ -666,6 +693,35 @@ class TrustStore private constructor(private val helper: SupportSQLiteOpenHelper
 
     /** Keep the row for history, drop trust and every credential that would let it reconnect. */
     fun revokeDevice(id: String, now: Long): Boolean = changed(TrustSql.REVOKE_DEVICE, arrayOf(now, id))
+
+    // ------------------------------------------------------------------ settings
+    //
+    // The first preference the product can remember across a restart. Every key is a
+    // switch (`clipboard_enabled`, `clipboard_sync:<device_id>`), never content, and the
+    // statements are Rust's `set_setting`/`setting`/`delete_settings_under` verbatim -
+    // `MigrationParityTest` diffs them.
+
+    /** One preference, replaced not appended. Written before the UI shows it. */
+    fun setSetting(key: String, value: String, now: Long) {
+        helper.writableDatabase.execSQL(TrustSql.UPSERT_SETTING, arrayOf(key, value, now))
+    }
+
+    /** The current value of one preference, or null when nothing was ever decided. */
+    fun setting(key: String): String? =
+        helper.readableDatabase.query(SimpleSQLiteQuery(TrustSql.SELECT_SETTING, arrayOf(key)))
+            .use { if (it.moveToFirst()) it.getString(0) else null }
+
+    /**
+     * Every key under a prefix, dropped because the device it named is gone - a grant
+     * cannot outlive the trust it was given to. The count comes from `SELECT changes()`,
+     * the same read-back [changed] uses, so a caller can prove exactly the device's
+     * grant went and the global switch stayed.
+     */
+    fun deleteSettingsUnder(prefix: String): Int {
+        val db = helper.writableDatabase
+        db.execSQL(TrustSql.DELETE_SETTINGS_UNDER, arrayOf(prefix))
+        return firstLong(db, "SELECT changes()")?.toInt() ?: 0
+    }
 
     /**
      * Persist a finished pairing: the peer row and a non-secret audit row. Refuses to

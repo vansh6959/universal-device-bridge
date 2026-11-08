@@ -58,9 +58,9 @@ fn store_devices_and_transfers() {
 }
 
 #[test]
-fn migration_reaches_version_three() {
+fn migration_reaches_version_four() {
     let store = Store::in_memory().unwrap();
-    assert_eq!(store.schema_version().unwrap(), 3);
+    assert_eq!(store.schema_version().unwrap(), 4);
 }
 
 /// A database written by the Phase 0 schema must open, migrate in place, and
@@ -92,7 +92,7 @@ fn migrates_a_version_one_database_without_losing_rows() {
     }
 
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 3);
+    assert_eq!(store.schema_version().unwrap(), 4);
     let got = store.get_device("legacy").unwrap();
     assert_eq!(got.name, "Old Pixel");
     assert_eq!(got.last_seen, 55);
@@ -103,7 +103,7 @@ fn migrates_a_version_one_database_without_losing_rows() {
     // Reopening must not re-run or double-apply migration 2.
     drop(store);
     let again = Store::open(&path).unwrap();
-    assert_eq!(again.schema_version().unwrap(), 3);
+    assert_eq!(again.schema_version().unwrap(), 4);
     assert_eq!(again.list_devices().unwrap().len(), 1);
 }
 
@@ -244,7 +244,12 @@ fn pairing_audit_keeps_no_secret_material() {
         assert_eq!(rows[0].outcome, "rejected", "newest first");
     }
 
-    // The schema itself must have nowhere to put a pairing secret.
+    // The schema itself must have nowhere to put a pairing secret - and, since
+    // migration 4, nowhere to put clipboard text either: the settings table holds
+    // enum-like switches only, so the terms named here cover that table's content
+    // words the same way the audit terms cover the pairing secret. `content` is in
+    // this list because the longer terms do not cover the bare word, and a column
+    // spelled `content` is precisely what an unguarded schema change would reach.
     let conn = rusqlite::Connection::open(&path).unwrap();
     let mut stmt = conn
         .prepare("SELECT sql FROM sqlite_master WHERE type='table'")
@@ -256,11 +261,91 @@ fn pairing_audit_keeps_no_secret_material() {
         .collect::<Vec<String>>()
         .join("\n")
         .to_lowercase();
-    for forbidden in ["secret", "password", "private_key", "seed", "token"] {
+    for forbidden in [
+        "secret",
+        "password",
+        "private_key",
+        "seed",
+        "token",
+        "content",
+        "text_content",
+        "clipboard_content",
+        "payload",
+    ] {
         assert!(
             !all.contains(forbidden),
             "schema must not contain a {forbidden} column"
         );
     }
     assert!(all.contains("pairing_audit"));
+}
+
+/// Migration 4 exists because the product had no way to remember a preference at
+/// all: no settings table, no key/value store, nothing that survived a restart.
+#[test]
+fn settings_roundtrip_and_prefix_scoped_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("udb.sqlite")).unwrap();
+    assert_eq!(4, store.schema_version().unwrap());
+
+    assert_eq!(None, store.setting("clipboard_enabled").unwrap());
+    store.set_setting("clipboard_enabled", "1", 1_700_000_000).unwrap();
+    assert_eq!(Some("1".to_string()), store.setting("clipboard_enabled").unwrap());
+
+    // A second write replaces rather than appends: a grant is one value per key.
+    store.set_setting("clipboard_enabled", "0", 1_700_000_001).unwrap();
+    assert_eq!(Some("0".to_string()), store.setting("clipboard_enabled").unwrap());
+
+    for id in ["aa", "bb"] {
+        store.set_setting(&format!("clipboard_sync:{id}"), "1", 1_700_000_002).unwrap();
+    }
+    assert_eq!(1, store.delete_settings_under("clipboard_sync:aa").unwrap());
+    assert_eq!(None, store.setting("clipboard_sync:aa").unwrap());
+    assert_eq!(Some("1".to_string()), store.setting("clipboard_sync:bb").unwrap());
+    assert_eq!(
+        Some("0".to_string()),
+        store.setting("clipboard_enabled").unwrap(),
+        "revoking one device must not touch the global switch"
+    );
+}
+
+/// The privacy property M6 claims for the settings table is structural, not nominal.
+///
+/// A name ban only catches the names someone thought to forbid - `content` is caught only
+/// once someone writes it down, and a column spelled `body` or `text` slips past every
+/// list. So this reads the table SQLite actually built and asserts it is exactly the three
+/// columns migration 4 was designed with, names and declared types together. Anything that
+/// could hold clipboard text - a fourth column, a renamed one, a retyped one - has to
+/// change this assertion first, and that is the seam the spec's property lives on.
+#[test]
+fn settings_table_holds_exactly_a_key_a_value_and_a_timestamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("udb.sqlite");
+    // One open is the whole migration: what is read back below is the schema that actually
+    // reached the disk, not a copy of the statement text in a source file.
+    drop(Store::open(&path).unwrap());
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let mut stmt = conn.prepare("PRAGMA table_info(settings)").unwrap();
+    let columns = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<(String, String)>>>()
+        .unwrap();
+
+    assert!(
+        !columns.is_empty(),
+        "PRAGMA table_info(settings) read nothing, so the settings table is not the one \
+         migration 4 creates"
+    );
+    assert_eq!(
+        vec![
+            ("key".to_string(), "TEXT".to_string()),
+            ("value".to_string(), "TEXT".to_string()),
+            ("updated_at".to_string(), "INTEGER".to_string()),
+        ],
+        columns,
+        "settings may hold only a key, its enum-like value and the time it was written: \
+         any other column is a place clipboard text could land"
+    );
 }

@@ -115,3 +115,20 @@ impl Envelope {
         Ok(serde_json::from_slice(&frame.payload)?)
     }
 }
+
+/// Every type this implementation can put on the wire, so a test can compare the
+/// enum against `protocol/schema/envelope.schema.json` instead of trusting a
+/// hand-maintained list. `Unknown` is deliberately absent: it is what a receiver
+/// decodes to, never something a sender emits.
+pub fn all_message_types() -> Vec<MessageType> {
+    use MessageType::*;
+    vec![
+        Hello, HelloOk, Capabilities, DeviceInfo, PairStart, PairCommit, DiscoverMeta, PairBegin,
+        PairChallenge, PairResponse, PairConfirm, PairApprove, PairReject, IdentityOffer,
+        IdentityAuth, SessionOpen, SessionReady, Disconnect, AuthFailure, ClipboardSet,
+        ClipboardGet, NotifyPush, NotifyAction, MediaCommand, MediaState, FsList, FsGet,
+        TransferBegin, TransferAccept, TransferComplete, TransferResult, TransferCredit,
+        TransferResume, TransferPause, TransferPaused, TransferPauseOk, TransferCancel, Ack,
+        Error, Ping, Pong,
+    ]
+}

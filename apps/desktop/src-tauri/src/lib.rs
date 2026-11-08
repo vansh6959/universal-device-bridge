@@ -3,6 +3,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::Emitter;
 use tauri::Manager;
+
+#[cfg(windows)]
+pub mod clipboard;
 use udb_secret_store::ProtectedSecret;
 use udb_core::identity::{Identity, KeyPair};
 use udb_core::store::{DeviceRecord, Store};
@@ -1205,6 +1208,14 @@ enum UiEvent {
     /// The sender gave up on an offer, so a decision nobody made can be taken off
     /// screen instead of waiting for a file that will not come.
     TransferCancelled { device_id: String, stream_id: u64 },
+    /// A peer's clipboard changed. Content is never emitted to UI; only metadata.
+    ClipboardReceived {
+        device_id: String,
+        rev: u64,
+        sha256: String,
+        bytes: u64,
+        sensitive: bool,
+    },
 }
 
 #[derive(Clone, Serialize)]
@@ -1216,11 +1227,11 @@ struct PeerDto {
     protocol_version: u16,
 }
 
-fn map_event(e: RuntimeEvent) -> UiEvent {
+fn map_event(e: RuntimeEvent) -> Option<UiEvent> {
     match e {
-        RuntimeEvent::DeviceChanged(view) => UiEvent::Device { view },
-        RuntimeEvent::DeviceRemoved { device_id } => UiEvent::Removed { device_id },
-        RuntimeEvent::PairingRequested { peer } => UiEvent::PairingRequest {
+        RuntimeEvent::DeviceChanged(view) => Some(UiEvent::Device { view }),
+        RuntimeEvent::DeviceRemoved { device_id } => Some(UiEvent::Removed { device_id }),
+        RuntimeEvent::PairingRequested { peer } => Some(UiEvent::PairingRequest {
             peer: PeerDto {
                 device_id: peer.device_id,
                 name: peer.name,
@@ -1231,22 +1242,24 @@ fn map_event(e: RuntimeEvent) -> UiEvent {
                 capabilities: peer.capabilities,
                 protocol_version: peer.protocol_version,
             },
-        },
-        RuntimeEvent::AuthFailure { device_id, code } => UiEvent::AuthFailure { device_id, code },
+        }),
+        RuntimeEvent::AuthFailure { device_id, code } => {
+            Some(UiEvent::AuthFailure { device_id, code })
+        }
         RuntimeEvent::PairingFailed {
             session_id,
             device_id,
             phase,
             message_type,
             code,
-        } => UiEvent::PairingFailure {
+        } => Some(UiEvent::PairingFailure {
             session_id,
             phase,
             message_type,
             category: udb_net::runtime::pairing_failure::category(&code),
             device_id,
             code,
-        },
+        }),
         RuntimeEvent::TransferOffered {
             device_id,
             stream_id,
@@ -1255,7 +1268,7 @@ fn map_event(e: RuntimeEvent) -> UiEvent {
             chunk_size,
             file_sha256,
             resume_from,
-        } => UiEvent::TransferOffer {
+        } => Some(UiEvent::TransferOffer {
             device_id,
             stream_id,
             name,
@@ -1263,10 +1276,23 @@ fn map_event(e: RuntimeEvent) -> UiEvent {
             chunk_size,
             file_sha256,
             resume_from,
-        },
+        }),
         RuntimeEvent::TransferCancelled { device_id, stream_id } => {
-            UiEvent::TransferCancelled { device_id, stream_id }
+            Some(UiEvent::TransferCancelled { device_id, stream_id })
         }
+        RuntimeEvent::ClipboardReceived {
+            device_id,
+            rev,
+            sha256,
+            bytes,
+            sensitive,
+        } => Some(UiEvent::ClipboardReceived {
+            device_id,
+            rev,
+            sha256,
+            bytes,
+            sensitive,
+        }),
     }
 }
 
@@ -1295,6 +1321,28 @@ struct ParkedSend {
     generation: u64,
 }
 
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct ClipboardActivityItem {
+    pub digest_prefix: String,
+    pub bytes: u64,
+    pub direction: String,
+    pub peer_id: String,
+    pub peer_name: Option<String>,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct ClipboardStateDto {
+    pub paused: bool,
+    pub device_grants: std::collections::HashMap<String, bool>,
+}
+
+#[cfg(windows)]
+struct ClipboardEngine {
+    state: udb_net::ClipboardState<clipboard::WindowsClipboardBridge>,
+    paused: bool,
+}
+
 struct AppState {
     endpoint: Mutex<Option<Arc<Endpoint>>>,
     /// Stream ids handed out this run. Seeded from the clock so an id from a
@@ -1310,6 +1358,11 @@ struct AppState {
     live: Mutex<std::collections::HashMap<u64, LiveTransfer>>,
     parked_sends: Mutex<std::collections::HashMap<u64, ParkedSend>>,
     parked_receives: Mutex<std::collections::HashMap<u64, udb_net::ParkedReceive>>,
+    #[cfg(windows)]
+    clipboard: Mutex<Option<ClipboardEngine>>,
+    #[cfg(windows)]
+    clipboard_listener: Mutex<Option<clipboard::ClipboardListenerHandle>>,
+    clipboard_activity: Mutex<std::collections::VecDeque<ClipboardActivityItem>>,
 }
 
 impl AppState {
@@ -1351,6 +1404,98 @@ impl AppState {
     fn take_parked_receive(&self, stream_id: u64) -> Option<udb_net::ParkedReceive> {
         self.parked_receives.lock().ok().and_then(|mut m| m.remove(&stream_id))
     }
+
+    fn record_clipboard_activity(&self, item: ClipboardActivityItem) {
+        if let Ok(mut q) = self.clipboard_activity.lock() {
+            q.push_front(item);
+            while q.len() > 8 {
+                q.pop_back();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn handle_local_clipboard_change(&self, handle: &tauri::AppHandle) {
+        let ep = match self.endpoint.lock().ok().and_then(|g| g.clone()) {
+            Some(ep) => ep,
+            None => return,
+        };
+        let mut clip_guard = match self.clipboard.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let engine = match clip_guard.as_mut() {
+            Some(e) => e,
+            None => return,
+        };
+        if engine.paused {
+            return;
+        }
+
+        let connected_devices: Vec<DeviceView> = ep
+            .list_devices()
+            .into_iter()
+            .filter(|d| d.state.is_connected() && d.capabilities.iter().any(|c| c == "clipboard"))
+            .collect();
+
+        if connected_devices.is_empty() {
+            return;
+        }
+
+        let store_arc = ep.transfer_store();
+        let store = match store_arc.lock() {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+
+        let enabled_peers: Vec<DeviceView> = connected_devices
+            .into_iter()
+            .filter(|d| {
+                store
+                    .setting(&format!("clipboard_sync:{}", d.device_id))
+                    .ok()
+                    .flatten()
+                    == Some("1".to_string())
+            })
+            .collect();
+
+        if enabled_peers.is_empty() {
+            return;
+        }
+
+        engine.state.set_enabled(true);
+        if let Some(payload) = engine.state.note_local_change() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+
+            for peer in &enabled_peers {
+                if ep.send_clipboard(&peer.device_id, &payload).is_ok() {
+                    self.record_clipboard_activity(ClipboardActivityItem {
+                        digest_prefix: if payload.sha256.len() >= 8 {
+                            payload.sha256[..8].to_string()
+                        } else {
+                            payload.sha256.clone()
+                        },
+                        bytes: payload.bytes,
+                        direction: "sent".to_string(),
+                        peer_id: peer.device_id.clone(),
+                        peer_name: Some(peer.name.clone()),
+                        timestamp_ms: now,
+                    });
+                }
+            }
+            let _ = handle.emit(
+                "udb-event",
+                serde_json::json!({
+                    "kind": "clipboard_sent",
+                    "bytes": payload.bytes,
+                    "sha256": payload.sha256,
+                }),
+            );
+        }
+    }
 }
 
 impl Default for AppState {
@@ -1367,6 +1512,11 @@ impl Default for AppState {
             live: Mutex::new(std::collections::HashMap::new()),
             parked_sends: Mutex::new(std::collections::HashMap::new()),
             parked_receives: Mutex::new(std::collections::HashMap::new()),
+            #[cfg(windows)]
+            clipboard: Mutex::new(None),
+            #[cfg(windows)]
+            clipboard_listener: Mutex::new(None),
+            clipboard_activity: Mutex::new(std::collections::VecDeque::new()),
         }
     }
 }
@@ -1420,6 +1570,49 @@ struct RuntimeInfo {
     firewall_note: Option<String>,
 }
 
+#[cfg(windows)]
+fn handle_incoming_clipboard(handle: &tauri::AppHandle, device_id: &str, sha256: &str, bytes: u64) {
+    let Some(st) = handle.try_state::<AppState>() else { return; };
+    let Ok(ep_guard) = st.endpoint.lock() else { return; };
+    let Some(ep) = ep_guard.as_ref() else { return; };
+    let Some(payload) = ep.take_clipboard(device_id) else { return; };
+    let Ok(mut clip_lock) = st.clipboard.lock() else { return; };
+    let Some(engine) = clip_lock.as_mut() else { return; };
+
+    let store_guard = ep.transfer_store();
+    let is_granted = store_guard.lock().ok().and_then(|s| {
+        s.setting(&format!("clipboard_sync:{device_id}")).ok().flatten()
+    }) == Some("1".to_string());
+    let is_paused = engine.paused;
+    engine.state.set_enabled(is_granted && !is_paused);
+    let decision = engine.state.accept_remote(device_id, &payload);
+    let dir = match decision {
+        udb_net::RemoteDecision::Applied { .. } => "applied",
+        udb_net::RemoteDecision::SkippedDuplicate => "skipped_duplicate",
+        udb_net::RemoteDecision::SkippedDisabled => "skipped_disabled",
+        udb_net::RemoteDecision::SkippedStale => "skipped_stale",
+        udb_net::RemoteDecision::SkippedSensitive => "skipped_sensitive",
+        udb_net::RemoteDecision::RefusedKind => "refused_kind",
+        udb_net::RemoteDecision::RefusedTooLarge => "refused_too_large",
+        udb_net::RemoteDecision::RefusedEmpty => "refused_empty",
+    };
+    st.record_clipboard_activity(ClipboardActivityItem {
+        digest_prefix: if sha256.len() >= 8 {
+            sha256[..8].to_string()
+        } else {
+            sha256.to_string()
+        },
+        bytes,
+        direction: dir.to_string(),
+        peer_id: device_id.to_string(),
+        peer_name: ep.list_devices().iter().find(|d| d.device_id == device_id).map(|d| d.name.clone()),
+        timestamp_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0),
+    });
+}
+
 /// Bring up mDNS advertise + browse, the accept loop and heartbeats, and forward
 /// runtime events to the frontend. Idempotent: a second call reuses the runtime.
 #[tauri::command]
@@ -1446,7 +1639,7 @@ async fn start_runtime(app: tauri::AppHandle, state: tauri::State<'_, AppState>)
         platform: udb_proto::messages::Platform::Windows,
         keypair: Arc::new(keypair),
         ca_cert_der,
-        capabilities: vec!["pairing".into(), "files".into()],
+        capabilities: vec!["pairing".into(), "clipboard".into(), "files".into()],
         store,
     };
     let host = detect_primary_ipv4()
@@ -1498,9 +1691,53 @@ async fn start_runtime(app: tauri::AppHandle, state: tauri::State<'_, AppState>)
                     st.forget_offer(device_id, stream_id);
                 }
             }
-            let _ = handle.emit("udb-event", map_event(ev));
+            if let RuntimeEvent::ClipboardReceived {
+                ref device_id,
+                rev: _,
+                ref sha256,
+                bytes,
+                sensitive: _,
+            } = ev {
+                #[cfg(windows)]
+                handle_incoming_clipboard(&handle, device_id, sha256, bytes);
+            }
+            // An event this screen has nothing to say about is not emitted at all:
+            // the renderer has no handler that expects a payload it cannot show.
+            if let Some(ui) = map_event(ev) {
+                let _ = handle.emit("udb-event", ui);
+            }
         }
     });
+
+    #[cfg(windows)]
+    {
+        let store_lock = endpoint.transfer_store();
+        let paused = store_lock
+            .lock()
+            .ok()
+            .and_then(|s| s.setting("clipboard_paused").ok().flatten())
+            == Some("1".to_string());
+
+        let engine = ClipboardEngine {
+            state: udb_net::ClipboardState::new(&device_id, clipboard::WindowsClipboardBridge),
+            paused,
+        };
+        if let Ok(mut c) = state.clipboard.lock() {
+            *c = Some(engine);
+        }
+
+        let handle_for_listener = app.clone();
+        if let (Ok(listener), Ok(mut l)) = (
+            clipboard::spawn_clipboard_listener(move || {
+                if let Some(st) = handle_for_listener.try_state::<AppState>() {
+                    st.handle_local_clipboard_change(&handle_for_listener);
+                }
+            }),
+            state.clipboard_listener.lock(),
+        ) {
+            *l = Some(listener);
+        }
+    }
 
     let info = RuntimeInfo {
         identity: IdentityInfo {
@@ -1774,6 +2011,126 @@ fn inspect_qr(state: tauri::State<'_, AppState>, text: String) -> Result<String,
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn clipboard_state(state: tauri::State<'_, AppState>) -> Result<ClipboardStateDto, String> {
+    let ep = state.require()?;
+    let store_arc = ep.transfer_store();
+    let store = store_arc.lock().map_err(|_| "store poisoned")?;
+    #[cfg(windows)]
+    let paused = state
+        .clipboard
+        .lock()
+        .ok()
+        .and_then(|c| c.as_ref().map(|e| e.paused))
+        .unwrap_or(false);
+    #[cfg(not(windows))]
+    let paused = false;
+
+    let devices = ep.list_devices();
+    let mut device_grants = std::collections::HashMap::new();
+    for d in devices {
+        let granted = store
+            .setting(&format!("clipboard_sync:{}", d.device_id))
+            .ok()
+            .flatten()
+            == Some("1".to_string());
+        device_grants.insert(d.device_id, granted);
+    }
+    Ok(ClipboardStateDto {
+        paused,
+        device_grants,
+    })
+}
+
+#[tauri::command]
+fn set_clipboard_paused(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    paused: bool,
+) -> Result<(), String> {
+    let ep = state.require()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    {
+        let store_arc = ep.transfer_store();
+        let store = store_arc.lock().map_err(|_| "store poisoned")?;
+        store
+            .set_setting("clipboard_paused", if paused { "1" } else { "0" }, now)
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(windows)]
+    if let Ok(mut c) = state.clipboard.lock()
+        && let Some(engine) = c.as_mut()
+    {
+        engine.paused = paused;
+    }
+    let _ = app.emit(
+        "udb-event",
+        serde_json::json!({
+            "kind": "clipboard_state_changed",
+            "paused": paused,
+        }),
+    );
+    Ok(())
+}
+
+#[tauri::command]
+fn set_clipboard_enabled(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    device_id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    let ep = state.require()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    {
+        let store_arc = ep.transfer_store();
+        let store = store_arc.lock().map_err(|_| "store poisoned")?;
+        store
+            .set_setting(
+                &format!("clipboard_sync:{device_id}"),
+                if enabled { "1" } else { "0" },
+                now,
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    let _ = app.emit(
+        "udb-event",
+        serde_json::json!({
+            "kind": "clipboard_grant_changed",
+            "device_id": device_id,
+            "enabled": enabled,
+        }),
+    );
+    Ok(())
+}
+
+#[tauri::command]
+fn clipboard_activity(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<ClipboardActivityItem>, String> {
+    let q = state
+        .clipboard_activity
+        .lock()
+        .map_err(|_| "activity poisoned")?;
+    Ok(q.iter().cloned().collect())
+}
+
+#[tauri::command]
+fn clear_clipboard_activity(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let mut q = state
+        .clipboard_activity
+        .lock()
+        .map_err(|_| "activity poisoned")?;
+    q.clear();
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1813,7 +2170,12 @@ pub fn run() {
             forget_device,
             revoke_device,
             device_states,
-            inspect_qr
+            inspect_qr,
+            clipboard_state,
+            set_clipboard_paused,
+            set_clipboard_enabled,
+            clipboard_activity,
+            clear_clipboard_activity
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -58,6 +58,19 @@ data class RuntimeSnapshot(
     /** This device's own transfer history, as the journal wrote it and startup recovery
      * decided it. Newest first, bounded: it is a page, not the table. */
     val history: List<HistoryEntry> = emptyList(),
+    val clipboardPaused: Boolean = false,
+    val clipboardForeground: Boolean = true,
+    val hasPendingRemoteClip: Boolean = false,
+    val clipboardActivity: List<ClipboardActivityItem> = emptyList(),
+)
+
+/** Recent clipboard activity row metadata. Text is strictly excluded. */
+data class ClipboardActivityItem(
+    val timestamp: Long,
+    val direction: String,
+    val peerDeviceId: String,
+    val bytes: Long,
+    val sha256Prefix: String,
 )
 
 /**
@@ -282,10 +295,32 @@ class UdbRuntime(private val context: Context) {
 
     val capabilities: List<String> = listOf("pairing", "clipboard", "files")
 
+    private val clipboardBridge = AndroidClipboardBridge(appContext)
+    private val clipboardState = ClipboardState(identity.deviceId, clipboardBridge)
+    @Volatile
+    private var isForeground: Boolean = true
+    private val clipboardActivity = ArrayDeque<ClipboardActivityItem>()
+    @Volatile
+    private var pendingRemoteClip: PendingRemoteClip? = null
+    private val clipChangedListener = android.content.ClipboardManager.OnPrimaryClipChangedListener {
+        io.execute { onLocalClipboardChanged() }
+    }
+
+    private data class PendingRemoteClip(
+        val text: String,
+        val bytes: Long,
+        val sha256: String,
+        val fromDeviceId: String,
+        val timestamp: Long,
+    )
+
     fun start() {
         // Ask for the device material now, on the io pool, so that whatever needs it first does
         // not have to wait for a cold provider build. Nothing here blocks waiting for it.
         material.prepare()
+        if (isForeground) {
+            clipboardBridge.registerListener(clipChangedListener)
+        }
         publish()
         startDiscovery()
         // Reconciling a restart means reading files and hashing documents. It runs once, on
@@ -402,6 +437,7 @@ class UdbRuntime(private val context: Context) {
     }
 
     fun shutdown() {
+        clipboardBridge.unregisterListener(clipChangedListener)
         discovery?.shutdown()
         discovery = null
         live.values.forEach { it.close() }
@@ -857,6 +893,7 @@ class UdbRuntime(private val context: Context) {
             connection.heartbeatLoop { live[connection.deviceId] !== connection }
         }
         tasks.start("transferPump") { transferPump(connection) }
+        tasks.start("clipboardPump") { clipboardPump(connection) }
     }
 
     /**
@@ -869,6 +906,206 @@ class UdbRuntime(private val context: Context) {
             val envelope = connection.takeTransferOffer(500) ?: continue
             handleTransferOffer(connection, envelope)
         }
+    }
+
+    /**
+     * The per-session consumer of `clipboard_set`. It exists in the same commit as
+     * the queue it reads, because a reader with no consumer is the exact defect
+     * `41ecddb` fixed for transfer offers: nothing is dropped, nothing is logged,
+     * and the peer waits for an answer this device will never send.
+     *
+     * It runs on the IO pool, never the UI thread, and reads only what the session's
+     * single reader already put on the bounded hand-off queue.
+     */
+    private fun clipboardPump(connection: SessionConnection) {
+        while (connection.state == DeviceState.CONNECTED) {
+            val envelope = connection.takeClipboardItem(500) ?: continue
+            handleClipboardItem(connection, envelope)
+        }
+    }
+
+    fun onForeground(foreground: Boolean) {
+        isForeground = foreground
+        if (foreground) {
+            clipboardBridge.registerListener(clipChangedListener)
+        } else {
+            clipboardBridge.unregisterListener(clipChangedListener)
+        }
+        publish()
+    }
+
+    fun setClipboardPaused(paused: Boolean) {
+        store.setSetting("clipboard_paused", if (paused) "1" else "0", System.currentTimeMillis())
+        publish()
+    }
+
+    fun setDeviceClipboardEnabled(deviceId: String, enabled: Boolean) {
+        store.setSetting("clipboard_sync:$deviceId", if (enabled) "1" else "0", System.currentTimeMillis())
+        publish()
+    }
+
+    fun sendClipboardToPc() {
+        val connectedPeers = store.listDevices().filter { record ->
+            val state = states[record.id] ?: record.stateOf()
+            state.isConnected &&
+                record.capabilities.contains("clipboard") &&
+                store.setting("clipboard_sync:${record.id}") == "1"
+        }
+        if (connectedPeers.isEmpty()) {
+            setMessage("No connected device with clipboard sync enabled.")
+            return
+        }
+        io.execute { onLocalClipboardChanged() }
+    }
+
+    fun pastePendingRemoteClip() {
+        val pending = pendingRemoteClip ?: return
+        pendingRemoteClip = null
+        clipboardBridge.write(pending.text, identity.deviceId)
+        val shaPrefix = if (pending.sha256.length >= 8) pending.sha256.take(8) else pending.sha256
+        recordClipboardActivity("in", pending.fromDeviceId, pending.bytes, shaPrefix)
+        SessionLog.line(
+            clipLogLine(System.currentTimeMillis(), "-", pending.fromDeviceId, "applied_from_pending", 0, pending.bytes, pending.sha256),
+        )
+        publish()
+    }
+
+    private fun onLocalClipboardChanged() {
+        if (store.setting("clipboard_paused") == "1") return
+        if (clipboardBridge.isSensitive()) {
+            SessionLog.line("udb-clip ts=${System.currentTimeMillis()} ev=skipped reason=sensitive")
+            return
+        }
+        val connectedPeers = store.listDevices().filter { record ->
+            val state = states[record.id] ?: record.stateOf()
+            state.isConnected &&
+                record.capabilities.contains("clipboard") &&
+                store.setting("clipboard_sync:${record.id}") == "1"
+        }
+        if (connectedPeers.isEmpty()) return
+
+        clipboardState.setEnabled(true)
+        val spec = clipboardState.noteLocalChange() ?: return
+        val now = System.currentTimeMillis()
+        val shaPrefix = if (spec.sha256.length >= 8) spec.sha256.take(8) else spec.sha256
+
+        for (peer in connectedPeers) {
+            val connection = live[peer.id] ?: continue
+            val envelope = Protocol.clipboardSet(
+                id = java.util.UUID.randomUUID().toString(),
+                ts = now,
+                rev = spec.rev,
+                text = spec.text,
+                sha256 = spec.sha256,
+                sensitive = spec.sensitive,
+            )
+            connection.sendClipboard(envelope)
+            SessionLog.line(
+                clipLogLine(now, connection.sessionId, peer.id, "sent", spec.rev, spec.bytes, spec.sha256),
+            )
+            recordClipboardActivity("out", peer.id, spec.bytes, shaPrefix, now)
+        }
+        publish()
+    }
+
+    private fun recordClipboardActivity(
+        direction: String,
+        peerDeviceId: String,
+        bytes: Long,
+        sha256Prefix: String,
+        timestamp: Long = System.currentTimeMillis(),
+    ) {
+        synchronized(clipboardActivity) {
+            if (clipboardActivity.size >= 8) {
+                clipboardActivity.removeFirst()
+            }
+            clipboardActivity.addLast(
+                ClipboardActivityItem(
+                    timestamp = timestamp,
+                    direction = direction,
+                    peerDeviceId = peerDeviceId,
+                    bytes = bytes,
+                    sha256Prefix = sha256Prefix,
+                ),
+            )
+        }
+    }
+
+    fun clearClipboardActivity() {
+        synchronized(clipboardActivity) {
+            clipboardActivity.clear()
+        }
+        publish()
+    }
+
+    /**
+     * Decide what a received clipboard payload may be logged and emitted as, and
+     * say so. The shape check and the bound live in [classifyClipReceive] so a
+     * refusal echoes nothing the peer wrote.
+     */
+    private fun handleClipboardItem(connection: SessionConnection, envelope: Protocol.Envelope) {
+        val now = System.currentTimeMillis()
+        val p = Protocol.clipboardSpecFrom(envelope)
+        if (p == null) {
+            SessionLog.line(
+                "udb-clip ts=$now sid=${connection.sessionId} peer=${connection.deviceId} " +
+                    "ev=refused reason=malformed",
+            )
+            return
+        }
+        when (val c = classifyClipReceive(now, connection.sessionId, connection.deviceId, p)) {
+            is ClipReceive.Refused -> {
+                SessionLog.line(c.line)
+                return
+            }
+            is ClipReceive.Publish -> {
+                SessionLog.line(
+                    clipLogLine(now, connection.sessionId, connection.deviceId, "received", c.rev, c.bytes, c.sha256),
+                )
+            }
+        }
+
+        val isPaused = store.setting("clipboard_paused") == "1"
+        val isGranted = store.setting("clipboard_sync:${connection.deviceId}") == "1"
+        val shaPrefix = if (p.sha256.length >= 8) p.sha256.take(8) else p.sha256
+
+        clipboardState.setEnabled(isGranted && !isPaused)
+        if (!isGranted || isPaused) {
+            val decision = clipboardState.acceptRemote(connection.deviceId, p)
+            SessionLog.line(
+                clipLogLine(now, connection.sessionId, connection.deviceId, "skipped", p.rev, p.bytes, p.sha256, decision.wireName()),
+            )
+            publish()
+            return
+        }
+
+        if (isForeground) {
+            val decision = clipboardState.acceptRemote(connection.deviceId, p)
+            if (decision == RemoteDecision.APPLIED) {
+                SessionLog.line(
+                    clipLogLine(now, connection.sessionId, connection.deviceId, "applied", p.rev, p.bytes, p.sha256),
+                )
+                recordClipboardActivity("in", connection.deviceId, p.bytes, shaPrefix, now)
+            } else {
+                SessionLog.line(
+                    clipLogLine(now, connection.sessionId, connection.deviceId, "skipped", p.rev, p.bytes, p.sha256, decision.wireName()),
+                )
+            }
+        } else {
+            // Degraded architecture (§5.2): background write is restricted on Android 10+, hold in memory
+            pendingRemoteClip = PendingRemoteClip(
+                text = p.text,
+                bytes = p.bytes,
+                sha256 = p.sha256,
+                fromDeviceId = connection.deviceId,
+                timestamp = now,
+            )
+            recordClipboardActivity("held", connection.deviceId, p.bytes, shaPrefix, now)
+            SessionLog.line(
+                clipLogLine(now, connection.sessionId, connection.deviceId, "held_background", p.rev, p.bytes, p.sha256),
+            )
+        }
+        publish()
     }
 
     private fun handleTransferOffer(connection: SessionConnection, envelope: Protocol.Envelope) {
@@ -1761,6 +1998,7 @@ class UdbRuntime(private val context: Context) {
     fun forget(deviceId: String) {
         live.remove(deviceId)?.close()
         store.removeDevice(deviceId)
+        store.deleteSettingsUnder("clipboard_sync:$deviceId")
         states.remove(deviceId)
         notes.remove(deviceId)
         endpoints.remove(deviceId)
@@ -1772,6 +2010,7 @@ class UdbRuntime(private val context: Context) {
     fun revoke(deviceId: String) {
         live.remove(deviceId)?.close()
         store.revokeDevice(deviceId, System.currentTimeMillis() / 1000L)
+        store.deleteSettingsUnder("clipboard_sync:$deviceId")
         states[deviceId] = DeviceState.UNPAIRED
         notes[deviceId] = "trust revoked"
         publish()
@@ -1814,6 +2053,7 @@ class UdbRuntime(private val context: Context) {
     }
 
     private fun publish() {
+        val isClipboardPaused = store.setting("clipboard_paused") == "1"
         val paired = store.listDevices().map { record ->
             DeviceView(
                 deviceId = record.id,
@@ -1826,6 +2066,7 @@ class UdbRuntime(private val context: Context) {
                 capabilities = record.capabilities,
                 protocolVersion = record.protocolVersion,
                 note = notes[record.id],
+                clipboardEnabled = store.setting("clipboard_sync:${record.id}") == "1",
             )
         }.sortedWith(compareBy({ it.name.lowercase() }))
 
@@ -1851,6 +2092,10 @@ class UdbRuntime(private val context: Context) {
                 )
             }.sortedBy { it.name },
             history = historyRows,
+            clipboardPaused = isClipboardPaused,
+            clipboardForeground = isForeground,
+            hasPendingRemoteClip = (pendingRemoteClip != null),
+            clipboardActivity = synchronized(clipboardActivity) { clipboardActivity.toList() },
         )
     }
 

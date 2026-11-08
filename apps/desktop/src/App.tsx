@@ -84,7 +84,32 @@ type UiEvent =
       file_sha256: string;
       resume_from: number;
     }
-  | { kind: "transfer_cancelled"; device_id: string; stream_id: number };
+  | { kind: "transfer_cancelled"; device_id: string; stream_id: number }
+  | {
+      kind: "clipboard_received";
+      device_id: string;
+      rev: number;
+      sha256: string;
+      bytes: number;
+      sensitive: boolean;
+    }
+  | { kind: "clipboard_sent"; bytes: number; sha256: string }
+  | { kind: "clipboard_state_changed"; paused: boolean }
+  | { kind: "clipboard_grant_changed"; device_id: string; enabled: boolean };
+
+interface ClipboardActivityItem {
+  digest_prefix: string;
+  bytes: number;
+  direction: string;
+  peer_id: string;
+  peer_name: string | null;
+  timestamp_ms: number;
+}
+
+interface ClipboardStateDto {
+  paused: boolean;
+  device_grants: Record<string, boolean>;
+}
 
 /** An incoming file, exactly as the sender described it. Unverified until it arrives. */
 type IncomingOffer = {
@@ -250,6 +275,52 @@ export default function App() {
   const [historyBusy, setHistoryBusy] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
 
+  const [clipboardPaused, setClipboardPaused] = useState(false);
+  const [clipboardGrants, setClipboardGrants] = useState<Record<string, boolean>>({});
+  const [clipboardActivity, setClipboardActivity] = useState<ClipboardActivityItem[]>([]);
+  const [clipboardBusy, setClipboardBusy] = useState(false);
+
+  const loadClipboardState = useCallback(async () => {
+    try {
+      const state = await invoke<ClipboardStateDto>("clipboard_state");
+      setClipboardPaused(state.paused);
+      setClipboardGrants(state.device_grants);
+      const activity = await invoke<ClipboardActivityItem[]>("clipboard_activity");
+      setClipboardActivity(activity);
+    } catch (_e) {}
+  }, []);
+
+  const toggleClipboardPause = async () => {
+    try {
+      setClipboardBusy(true);
+      const next = !clipboardPaused;
+      await invoke("set_clipboard_paused", { paused: next });
+      setClipboardPaused(next);
+      await loadClipboardState();
+    } finally {
+      setClipboardBusy(false);
+    }
+  };
+
+  const toggleDeviceGrant = async (deviceId: string) => {
+    try {
+      setClipboardBusy(true);
+      const next = !clipboardGrants[deviceId];
+      await invoke("set_clipboard_enabled", { deviceId, enabled: next });
+      setClipboardGrants((prev) => ({ ...prev, [deviceId]: next }));
+      await loadClipboardState();
+    } finally {
+      setClipboardBusy(false);
+    }
+  };
+
+  const clearActivity = async () => {
+    try {
+      await invoke("clear_clipboard_activity");
+      setClipboardActivity([]);
+    } catch (_e) {}
+  };
+
   /** Read this device's own transfer history back. These are the stored numbers, so a row
    * that says `interrupted` at 4 MiB is what recovery proved on disk - not what a progress
    * bar once showed, and never a byte count the peer supplied. */
@@ -283,6 +354,7 @@ export default function App() {
       setRuntime(info);
       setIdentity(info.identity);
       setDevices(await invoke<DeviceView[]>("device_states"));
+      await loadClipboardState();
     } catch (e) {
       setRuntimeError(String(e));
     } finally {
@@ -333,6 +405,14 @@ export default function App() {
           setIncoming((cur) =>
             cur && cur.stream_id === e.stream_id && cur.device_id === e.device_id ? null : cur,
           );
+        else if (
+          e.kind === "clipboard_received" ||
+          e.kind === "clipboard_sent" ||
+          e.kind === "clipboard_state_changed" ||
+          e.kind === "clipboard_grant_changed"
+        ) {
+          loadClipboardState();
+        }
       });
       if (cancelled) {
         unlisten();
@@ -433,6 +513,7 @@ export default function App() {
     try {
       await invoke(command, { deviceId });
       setDevices(await invoke<DeviceView[]>("device_states"));
+      await loadClipboardState();
     } catch (e) {
       setActionError(String(e));
     }
@@ -833,6 +914,117 @@ export default function App() {
             this device {transfer.sha256 || "—"} · device {transfer.peer_sha256 || "—"}
           </div>
         )}
+      </section>
+
+      <section className="card">
+        <div className="row" style={{ alignItems: "center", justifyContent: "space-between" }}>
+          <div className="row" style={{ alignItems: "center", gap: "8px" }}>
+            <span className="label">Clipboard</span>
+            <span className={`chip ${clipboardPaused ? "chip-connection_failed" : "chip-connected"}`}>
+              {clipboardPaused ? "Paused" : "On"}
+            </span>
+          </div>
+          <div className="actions">
+            <button onClick={toggleClipboardPause} disabled={clipboardBusy}>
+              {clipboardPaused ? "Resume" : "Pause"}
+            </button>
+          </div>
+        </div>
+
+        <div className="scroll">
+          {devices
+            .filter((d) => d.paired)
+            .map((dev) => {
+              const supports = dev.capabilities.includes("clipboard");
+              const granted = !!clipboardGrants[dev.device_id];
+              return (
+                <div
+                  className="row"
+                  key={dev.device_id}
+                  style={{ alignItems: "center", justifyContent: "space-between", padding: "6px 0" }}
+                >
+                  <div>
+                    <span className="value">{dev.name}</span>
+                    <span className="muted mono" style={{ marginLeft: "8px" }}>
+                      {dev.platform}
+                    </span>
+                  </div>
+                  <div className="row" style={{ alignItems: "center", gap: "8px" }}>
+                    {!supports ? (
+                      <span className="chip" style={{ opacity: 0.6 }}>
+                        Not supported
+                      </span>
+                    ) : (
+                      <>
+                        <span
+                          className={`chip ${
+                            granted && !clipboardPaused ? "chip-connected" : "chip-connection_failed"
+                          }`}
+                        >
+                          {granted ? (clipboardPaused ? "Paused" : "On") : "Off"}
+                        </span>
+                        <button
+                          onClick={() => toggleDeviceGrant(dev.device_id)}
+                          disabled={clipboardBusy}
+                        >
+                          {granted ? "Stop" : "Sync"}
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+        </div>
+
+        {clipboardActivity.length > 0 && (
+          <>
+            <div className="row" style={{ marginTop: "12px", justifyContent: "space-between" }}>
+              <span className="label" style={{ fontSize: "12px" }}>
+                Recent activity
+              </span>
+              <button
+                className="sub"
+                onClick={clearActivity}
+                style={{ background: "none", border: "none", cursor: "pointer", padding: 0 }}
+              >
+                Clear
+              </button>
+            </div>
+            <div className="scroll" style={{ maxHeight: "160px" }}>
+              {clipboardActivity.map((item, idx) => {
+                const dirArrow = item.direction === "sent" ? "→" : "←";
+                const timeStr = new Date(item.timestamp_ms).toLocaleTimeString([], {
+                  hour: "2-digit",
+                  minute: "2-digit",
+                });
+                return (
+                  <div
+                    className="row mono"
+                    key={idx}
+                    style={{
+                      fontSize: "12px",
+                      fontVariantNumeric: "tabular-nums",
+                      justifyContent: "space-between",
+                      padding: "4px 0",
+                    }}
+                  >
+                    <span>
+                      {item.bytes} B {item.digest_prefix}… {dirArrow} {item.peer_name || item.peer_id.slice(0, 8)}
+                    </span>
+                    <span className="muted">
+                      {item.direction} · {timeStr}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        )}
+
+        <p className="muted" style={{ fontSize: "12px", marginTop: "8px" }}>
+          Android must be open to send its clipboard. Clipboard history is not stored on this device.
+        </p>
       </section>
 
       <section className="card">

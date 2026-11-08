@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use udb_proto::chunk::Chunk;
 use udb_proto::frame::{encode, FrameDecoder, FrameKind};
 use udb_proto::{Envelope, MessageType};
@@ -96,4 +97,78 @@ fn shared_framing_vectors_match() {
         let expected = unhex(v["frame_hex"].as_str().unwrap());
         assert_eq!(encode(kind, &payload).unwrap(), expected, "{}", v["name"]);
     }
+}
+
+/// The clipboard payload is the first message whose body carries user content, so
+/// its exact bytes are pinned: both platforms must emit the same string.
+///
+/// The pinned order is serde_json's sorted-object-key order, not the struct's
+/// declaration order, and the two are not the same call: `to_string(&payload)`
+/// keeps declaration order, while the envelope's `payload` field is a
+/// `serde_json::Value`, whose object is a `BTreeMap`, so the bytes that actually
+/// reach the peer are sorted. Kotlin's `Json.write` sorts too, so sorted is the
+/// only order both sides can produce; this serializes through `Value`, exactly as
+/// `Envelope::new` does, rather than trusting the struct's field order.
+#[test]
+fn clipboard_set_payload_matches_the_shared_vector() {
+    let vectors = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../protocol/vectors/clipboard.json",
+    ))
+    .expect("protocol/vectors/clipboard.json");
+    let doc: serde_json::Value = serde_json::from_str(&vectors).unwrap();
+    let payloads = doc["payload"].as_array().expect("`payload` is an array");
+    assert!(!payloads.is_empty(), "the payload vectors are the contract");
+    for v in payloads {
+        let p: udb_proto::messages::ClipboardSetPayload =
+            serde_json::from_value(v["payload"].clone()).unwrap();
+        // The digest and the count are checked against the text rather than echoed
+        // back from the JSON. Without this a future vector could carry a digest that
+        // matches nothing and still pass, because the wire string would repeat the
+        // same wrong value and both platforms would agree with it.
+        let name = v["name"].as_str().unwrap();
+        assert_eq!(
+            p.text.len() as u64,
+            p.bytes,
+            "payload vector {name} counts chars, not bytes"
+        );
+        assert_eq!(
+            hex::encode(Sha256::digest(p.text.as_bytes())),
+            p.sha256,
+            "payload vector {name} digests something else"
+        );
+        assert_eq!(
+            serde_json::to_string(&serde_json::to_value(&p).unwrap()).unwrap(),
+            v["wire"].as_str().unwrap(),
+            "payload vector {}",
+            v["name"].as_str().unwrap()
+        );
+    }
+}
+
+/// `MessageType` and `protocol/schema/envelope.schema.json` are one list, not two.
+/// Nothing asserted that before M6, which is how `clipboard_set` came to be
+/// declared on both sides and handled by neither.
+#[test]
+fn message_types_are_exactly_the_schema_enum() {
+    let schema = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../protocol/schema/envelope.schema.json",
+    ))
+    .unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&schema).unwrap();
+    let want: Vec<String> = doc["properties"]["type"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap().to_string())
+        .collect();
+    let mut have: Vec<String> = vec![];
+    for kind in udb_proto::all_message_types() {
+        have.push(serde_json::to_string(&kind).unwrap().trim_matches('"').to_string());
+    }
+    have.sort();
+    let mut want = want;
+    want.sort();
+    assert_eq!(have, want, "the Rust enum and the schema enum must be one list");
 }
