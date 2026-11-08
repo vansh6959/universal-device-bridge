@@ -455,6 +455,7 @@ struct Shared {
     /// Explicit non-live states (reconnecting / connection-failed) with a note.
     flags: HashMap<String, (DeviceState, Option<String>)>,
     subs: Vec<mpsc::UnboundedSender<RuntimeEvent>>,
+    incoming_clips: HashMap<String, ClipboardSetPayload>,
     bound: Option<SocketAddr>,
     firewall_note: Option<String>,
     /// Kept alive so the advertisement persists for the endpoint's lifetime.
@@ -1480,6 +1481,16 @@ impl Endpoint {
             .unwrap_or(0)
     }
 
+    /// Take the latest admissible clipboard payload received from `device_id`.
+    ///
+    /// The payload's text never leaves this process, never enters a log line, and
+    /// never rides `RuntimeEvent`. The application-level clipboard engine reads it
+    /// directly from here to hand to the platform's clipboard bridge.
+    pub fn take_clipboard(&self, device_id: &str) -> Option<ClipboardSetPayload> {
+        let mut s = self.shared.lock().ok()?;
+        s.incoming_clips.remove(device_id)
+    }
+
     /// Put one clipboard item on the wire to an already-authenticated peer.
     ///
     /// Refused outright when the text is over the sync bound, when the peer is not
@@ -1891,6 +1902,9 @@ impl Endpoint {
                 bytes,
                 sensitive,
             } => {
+                if let Ok(mut s) = self.shared.lock() {
+                    s.incoming_clips.insert(device_id.to_string(), p);
+                }
                 // Only once something has actually taken it. An event that reached no
                 // listener is a drop, and a drop this side refuses to count is the
                 // shape `41ecddb` removed from the transfer-offer path.
@@ -1907,6 +1921,9 @@ impl Endpoint {
                         clip_log_line(now, sid, device_id, "received", rev, bytes, &sha256, None)
                     );
                 } else {
+                    if let Ok(mut s) = self.shared.lock() {
+                        s.incoming_clips.remove(device_id);
+                    }
                     self.count_unrouted_clip(device_id);
                     eprintln!(
                         "{}",
@@ -2105,6 +2122,7 @@ impl Endpoint {
             s.pending_frame_rx.remove(device_id);
             s.replies.remove(device_id);
             s.pending_reply_rx.remove(device_id);
+            s.incoming_clips.remove(device_id);
         }
     }
 

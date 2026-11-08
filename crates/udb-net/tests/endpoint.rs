@@ -2315,6 +2315,16 @@ async fn a_malformed_clipboard_payload_is_refused_and_emits_no_event() {
         .expect("send honest");
     let got = rec.wait_for(|e| has_clipboard(e, 1)).await;
     assert!(has_clipboard(&got, 1));
+    let taken = desktop
+        .ep
+        .take_clipboard(&device_id)
+        .expect("take_clipboard returns the payload");
+    assert_eq!(taken.text, text);
+    assert_eq!(
+        None,
+        desktop.ep.take_clipboard(&device_id),
+        "second take_clipboard yields None"
+    );
     assert_eq!(
         Some(DeviceState::Connected),
         desktop.state_of(&device_id),

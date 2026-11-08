@@ -843,6 +843,7 @@ dependencies = [
  "udb-net",
  "udb-proto",
  "udb-secret-store",
+ "windows",
  "zeroize",
 ]
 
