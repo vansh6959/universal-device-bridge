@@ -49,6 +49,16 @@ class MainActivity : ComponentActivity() {
         runtime?.pairWithQr(text)
     }
 
+    override fun onResume() {
+        super.onResume()
+        runtime?.onForeground(true)
+    }
+
+    override fun onPause() {
+        runtime?.onForeground(false)
+        super.onPause()
+    }
+
     override fun onDestroy() {
         runtime?.shutdown()
         runtime = null

@@ -66,6 +66,7 @@ data class DeviceView(
     val protocolVersion: Int = PairingEngine.PROTOCOL_VERSION,
     /** Coarse reason for CONNECTION_FAILED / UNPAIRED. Never a secret. */
     val note: String? = null,
+    val clipboardEnabled: Boolean = false,
 )
 
 /** Heartbeat cadence, identical to `HEARTBEAT_INTERVAL_MS` / `_TIMEOUT_MS` in Rust. */
@@ -668,6 +669,9 @@ class SessionConnection private constructor(
 
     /** Put one transfer frame (an acceptance or a result) on the session. */
     fun sendTransferFrame(envelope: Protocol.Envelope) = send(envelope)
+
+    /** Put one clipboard frame (clipboard_set) on the session. */
+    fun sendClipboard(envelope: Protocol.Envelope) = send(envelope)
 
     /**
      * Answers to a transfer this side started: the peer's acceptance, then its

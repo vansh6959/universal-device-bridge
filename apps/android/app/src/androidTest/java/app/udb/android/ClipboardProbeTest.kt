@@ -218,4 +218,44 @@ class ClipboardProbeTest {
             scenario.close()
         }
     }
+
+    /**
+     * P0.5 — AndroidClipboardBridge direct verification:
+     * Validates that AndroidClipboardBridge reads, writes, preserves origin labels,
+     * and correctly suppresses echo loops in ClipboardState when foregrounded.
+     */
+    @Test
+    fun p05_androidClipboardBridgeDirect() {
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        try {
+            waitForWindowFocus(scenario)
+            val bridge = AndroidClipboardBridge(context)
+            val selfId = "test-self-device"
+            val text = "bridge-test-${System.currentTimeMillis()}"
+
+            bridge.write(text, selfId)
+            Thread.sleep(100)
+
+            val read = bridge.read()
+            assertEquals("bridge must read back written text when foregrounded", text, read)
+            assertEquals("bridge origin must match written origin label", selfId, bridge.origin())
+
+            val state = ClipboardState(selfId, bridge).also { it.setEnabled(true) }
+            val echoSpec = state.noteLocalChange()
+            org.junit.Assert.assertNull("local change carrying self origin must be suppressed by loop prevention", echoSpec)
+
+            // Foreign write without self origin
+            Handler(Looper.getMainLooper()).post {
+                clipboard.setPrimaryClip(ClipData.newPlainText("external-app", "external-text-${System.currentTimeMillis()}"))
+            }
+            Thread.sleep(100)
+
+            val foreignSpec = state.noteLocalChange()
+            assertNotNull("foreign change must be detected and emitted as ClipboardSpec", foreignSpec)
+            assertTrue("foreign text must be non-empty", foreignSpec!!.text.startsWith("external-text-"))
+            println("P0.5 RESULT: AndroidClipboardBridge direct verification PASSED")
+        } finally {
+            scenario.close()
+        }
+    }
 }

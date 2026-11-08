@@ -31,6 +31,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -183,6 +184,7 @@ fun UdbScreen(runtime: UdbRuntime) {
                 },
             )
             TransfersSection(runtime, snapshot, grantNote)
+            ClipboardSection(runtime, snapshot)
             HistorySection(snapshot)
             NearbySection(devices = snapshot.nearby, discovering = snapshot.discoveryActive)
             snapshot.message?.let { MessageLine(it) }
@@ -531,6 +533,7 @@ private fun PairedSection(
                 onForget = { runtime.forget(device.deviceId) },
                 onRetry = { runtime.retry(device.deviceId) },
                 onSend = { onSend(device.deviceId) },
+                onToggleClipboard = { runtime.setDeviceClipboardEnabled(device.deviceId, !device.clipboardEnabled) },
             )
         }
     }
@@ -550,6 +553,7 @@ private fun DeviceCard(
     onForget: () -> Unit,
     onRetry: () -> Unit,
     onSend: () -> Unit,
+    onToggleClipboard: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -574,6 +578,25 @@ private fun DeviceCard(
         LabeledValue("Capabilities", if (device.capabilities.isEmpty()) "none advertised" else device.capabilities.joinToString(", "))
         LabeledValue("Protocol", device.protocolVersion.toString())
         device.note?.let { Text(it, color = Palette.Bad, style = MaterialTheme.typography.bodySmall) }
+        if (device.capabilities.contains("clipboard")) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "Clipboard sync",
+                    color = Palette.Muted,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                OutlinedButton(onClick = onToggleClipboard) {
+                    Text(
+                        if (device.clipboardEnabled) "Clipboard: On" else "Clipboard: Off",
+                        color = if (device.clipboardEnabled) Palette.Good else Palette.Muted,
+                    )
+                }
+            }
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 4.dp)) {
             when {
                 device.state.isConnected -> {
@@ -872,6 +895,178 @@ private fun TransfersSection(
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontFamily.Monospace,
                         )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun formatTime(millis: Long): String {
+    if (millis <= 0L) return "-"
+    return java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+        .format(java.util.Date(millis))
+}
+
+/**
+ * Universal clipboard section.
+ *
+ * Implements M6 Spec §12.2:
+ * 1. SectionTitle("Clipboard")
+ * 2. Global Switch: checked = !snapshot.clipboardPaused, toggle pauses/resumes sync.
+ * 3. Status line: "Capturing while UDB is open" in Muted vs
+ *    "UDB is in the background — automatic capture is paused" in Warn.
+ * 4. "Send clipboard to PC" button.
+ * 5. "Paste from Windows" button when hasPendingRemoteClip is true.
+ * 6. Recent activity list (up to 8 items, monospace tabular-nums).
+ * 7. "Clear list" TextButton.
+ */
+@Composable
+private fun ClipboardSection(
+    runtime: UdbRuntime,
+    snapshot: RuntimeSnapshot,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Palette.Field, MaterialTheme.shapes.medium)
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Clipboard", color = Palette.Foreground, style = MaterialTheme.typography.titleSmall)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    if (snapshot.clipboardPaused) "Paused" else "Active",
+                    color = if (snapshot.clipboardPaused) Palette.Warn else Palette.Good,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Switch(
+                    checked = !snapshot.clipboardPaused,
+                    onCheckedChange = { runtime.setClipboardPaused(!it) },
+                )
+            }
+        }
+
+        // Status line: tells the truth about Android 10+ background restriction
+        if (snapshot.clipboardForeground) {
+            Text(
+                "Capturing while UDB is open",
+                color = Palette.Muted,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        } else {
+            Text(
+                "UDB is in the background — automatic capture is paused",
+                color = Palette.Warn,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            val anyConnected = snapshot.paired.any { it.state.isConnected && it.capabilities.contains("clipboard") && it.clipboardEnabled }
+            Button(
+                onClick = { runtime.sendClipboardToPc() },
+                enabled = anyConnected && !snapshot.clipboardPaused,
+            ) {
+                Text("Send clipboard to PC", color = Palette.Background)
+            }
+
+            if (snapshot.hasPendingRemoteClip) {
+                Button(
+                    onClick = { runtime.pastePendingRemoteClip() },
+                ) {
+                    Text("Paste from Windows", color = Palette.Background)
+                }
+            }
+        }
+
+        HorizontalDivider(color = Palette.Line)
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Recent activity", color = Palette.Foreground, style = MaterialTheme.typography.bodySmall)
+            if (snapshot.clipboardActivity.isNotEmpty()) {
+                TextButton(onClick = { runtime.clearClipboardActivity() }) {
+                    Text("Clear list", color = Palette.Muted, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+
+        if (snapshot.clipboardActivity.isEmpty()) {
+            Text(
+                "No recent clipboard activity",
+                color = Palette.Muted,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                snapshot.clipboardActivity.reversed().forEach { act ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                formatTime(act.timestamp),
+                                color = Palette.Muted,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                            val dirColor = when (act.direction) {
+                                "in" -> Palette.Good
+                                "out" -> Palette.Foreground
+                                "held" -> Palette.Warn
+                                else -> Palette.Muted
+                            }
+                            val dirText = when (act.direction) {
+                                "in" -> "↓ IN"
+                                "out" -> "↑ OUT"
+                                "held" -> "⏸ HELD"
+                                else -> act.direction
+                            }
+                            Chip(dirText, dirColor)
+                            Text(
+                                act.peerDeviceId.take(8) + "…",
+                                color = Palette.Muted,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "${act.bytes} B",
+                                color = Palette.Foreground,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                            Text(
+                                act.sha256Prefix,
+                                color = Palette.Muted,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
                     }
                 }
             }
