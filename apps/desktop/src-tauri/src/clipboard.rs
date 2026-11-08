@@ -58,7 +58,7 @@ fn with_clipboard<R, F: FnOnce() -> Option<R>>(f: F) -> Option<R> {
 }
 
 /// Read text from the Windows clipboard as UTF-8 string.
-fn read_clipboard_text() -> Option<String> {
+pub fn read_clipboard_text() -> Option<String> {
     with_clipboard(|| {
         let handle = unsafe { GetClipboardData(CF_UNICODETEXT) }.ok()?;
         if handle.is_invalid() {
@@ -84,7 +84,7 @@ fn read_clipboard_text() -> Option<String> {
 }
 
 /// Read origin marker from the Windows clipboard.
-fn read_clipboard_origin() -> Option<String> {
+pub fn read_clipboard_origin() -> Option<String> {
     let fmt = origin_format_id();
     if fmt == 0 {
         return None;
@@ -118,7 +118,7 @@ fn read_clipboard_origin() -> Option<String> {
 }
 
 /// Write text and origin marker to the Windows clipboard.
-fn write_clipboard(text: &str, origin: &str) {
+pub fn write_clipboard(text: &str, origin: &str) {
     let fmt = origin_format_id();
     with_clipboard(|| {
         let _ = unsafe { EmptyClipboard() };

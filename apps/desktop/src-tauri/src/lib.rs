@@ -5,7 +5,7 @@ use tauri::Emitter;
 use tauri::Manager;
 
 #[cfg(windows)]
-mod clipboard;
+pub mod clipboard;
 use udb_secret_store::ProtectedSecret;
 use udb_core::identity::{Identity, KeyPair};
 use udb_core::store::{DeviceRecord, Store};

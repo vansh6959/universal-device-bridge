@@ -303,7 +303,7 @@ class UdbRuntime(private val context: Context) {
     @Volatile
     private var pendingRemoteClip: PendingRemoteClip? = null
     private val clipChangedListener = android.content.ClipboardManager.OnPrimaryClipChangedListener {
-        onLocalClipboardChanged()
+        io.execute { onLocalClipboardChanged() }
     }
 
     private data class PendingRemoteClip(
@@ -955,7 +955,7 @@ class UdbRuntime(private val context: Context) {
             setMessage("No connected device with clipboard sync enabled.")
             return
         }
-        onLocalClipboardChanged()
+        io.execute { onLocalClipboardChanged() }
     }
 
     fun pastePendingRemoteClip() {
