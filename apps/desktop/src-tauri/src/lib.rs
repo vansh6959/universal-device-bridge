@@ -6,6 +6,7 @@ use tauri::Manager;
 
 #[cfg(windows)]
 pub mod clipboard;
+pub mod notifications;
 use udb_secret_store::ProtectedSecret;
 use udb_core::identity::{Identity, KeyPair};
 use udb_core::store::{DeviceRecord, Store};
@@ -1216,6 +1217,19 @@ enum UiEvent {
         bytes: u64,
         sensitive: bool,
     },
+    NotificationReceived {
+        device_id: String,
+        id: String,
+        key_hash: String,
+        generation: u64,
+        pkg: String,
+        app_name: String,
+    },
+    NotificationDismissed {
+        device_id: String,
+        notification_id: String,
+        key_hash: String,
+    },
 }
 
 #[derive(Clone, Serialize)]
@@ -1293,6 +1307,39 @@ fn map_event(e: RuntimeEvent) -> Option<UiEvent> {
             bytes,
             sensitive,
         }),
+        RuntimeEvent::NotificationReceived {
+            device_id,
+            id,
+            key_hash,
+            generation,
+            pkg,
+            app_name,
+        } => Some(UiEvent::NotificationReceived {
+            device_id,
+            id,
+            key_hash,
+            generation,
+            pkg,
+            app_name,
+        }),
+        RuntimeEvent::NotificationActionReceived {
+            device_id,
+            notification_id,
+            key_hash,
+            generation: _,
+            action_type,
+            action_id: _,
+        } => {
+            if action_type == "dismiss" {
+                Some(UiEvent::NotificationDismissed {
+                    device_id,
+                    notification_id,
+                    key_hash,
+                })
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -1363,6 +1410,7 @@ struct AppState {
     #[cfg(windows)]
     clipboard_listener: Mutex<Option<clipboard::ClipboardListenerHandle>>,
     clipboard_activity: Mutex<std::collections::VecDeque<ClipboardActivityItem>>,
+    notifications: notifications::NotificationStore,
 }
 
 impl AppState {
@@ -1517,6 +1565,7 @@ impl Default for AppState {
             #[cfg(windows)]
             clipboard_listener: Mutex::new(None),
             clipboard_activity: Mutex::new(std::collections::VecDeque::new()),
+            notifications: notifications::NotificationStore::new(),
         }
     }
 }
@@ -1700,6 +1749,39 @@ async fn start_runtime(app: tauri::AppHandle, state: tauri::State<'_, AppState>)
             } = ev {
                 #[cfg(windows)]
                 handle_incoming_clipboard(&handle, device_id, sha256, bytes);
+            }
+            if let RuntimeEvent::NotificationReceived {
+                ref device_id,
+                ..
+            } = ev
+            {
+                if let Some(st) = handle.try_state::<AppState>() {
+                    if let Some(ep) = st.endpoint.lock().ok().and_then(|g| g.clone()) {
+                        if let Some(payload) = ep.pop_notification(device_id) {
+                            let notif = notifications::DesktopNotification::from_payload(device_id, payload);
+                            notifications::show_desktop_toast(&notif.title, &notif.text, &notif.app_name);
+                            st.notifications.add(notif);
+                        }
+                    }
+                }
+            }
+            if let RuntimeEvent::NotificationActionReceived {
+                ref device_id,
+                ref key_hash,
+                ref action_type,
+                ..
+            } = ev
+            {
+                if action_type == "dismiss" {
+                    if let Some(st) = handle.try_state::<AppState>() {
+                        st.notifications.dismiss(device_id, key_hash);
+                    }
+                }
+            }
+            if let RuntimeEvent::DeviceRemoved { ref device_id } = ev {
+                if let Some(st) = handle.try_state::<AppState>() {
+                    st.notifications.clear_device(device_id);
+                }
             }
             // An event this screen has nothing to say about is not emitted at all:
             // the renderer has no handler that expects a payload it cannot show.
@@ -2131,6 +2213,116 @@ fn clear_clipboard_activity(state: tauri::State<'_, AppState>) -> Result<(), Str
     Ok(())
 }
 
+#[tauri::command]
+fn get_active_notifications(state: tauri::State<'_, AppState>) -> Vec<notifications::DesktopNotification> {
+    state.notifications.list_all()
+}
+
+#[tauri::command]
+fn dismiss_notification(
+    state: tauri::State<'_, AppState>,
+    device_id: String,
+    key_hash: String,
+    generation: u64,
+    notification_id: String,
+) -> Result<(), String> {
+    state.notifications.dismiss(&device_id, &key_hash);
+    let ep = state.require()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let payload = udb_proto::messages::NotifyActionPayload {
+        notification_id,
+        key_hash,
+        generation,
+        action_type: "dismiss".into(),
+        action_id: None,
+        reply_text: None,
+        ts: now,
+    };
+    ep.send_notification_action(&device_id, &payload).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn reply_notification(
+    state: tauri::State<'_, AppState>,
+    device_id: String,
+    key_hash: String,
+    generation: u64,
+    notification_id: String,
+    action_id: String,
+    reply_text: String,
+) -> Result<(), String> {
+    let ep = state.require()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let payload = udb_proto::messages::NotifyActionPayload {
+        notification_id,
+        key_hash,
+        generation,
+        action_type: "reply".into(),
+        action_id: Some(action_id),
+        reply_text: Some(reply_text),
+        ts: now,
+    };
+    ep.send_notification_action(&device_id, &payload).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn execute_notification_action(
+    state: tauri::State<'_, AppState>,
+    device_id: String,
+    key_hash: String,
+    generation: u64,
+    notification_id: String,
+    action_id: String,
+) -> Result<(), String> {
+    let ep = state.require()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let payload = udb_proto::messages::NotifyActionPayload {
+        notification_id,
+        key_hash,
+        generation,
+        action_type: "action".into(),
+        action_id: Some(action_id),
+        reply_text: None,
+        ts: now,
+    };
+    ep.send_notification_action(&device_id, &payload).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn mark_notifications_read(state: tauri::State<'_, AppState>) {
+    state.notifications.mark_all_read();
+}
+
+#[tauri::command]
+fn get_notification_sync(state: tauri::State<'_, AppState>, device_id: String) -> Result<bool, String> {
+    let ep = state.require()?;
+    let store_arc = ep.transfer_store();
+    let s = store_arc.lock().map_err(|e| e.to_string())?;
+    Ok(s.setting(&format!("notification_sync:{device_id}")).map_err(|e| e.to_string())? == Some("1".into()))
+}
+
+#[tauri::command]
+fn set_notification_sync(state: tauri::State<'_, AppState>, device_id: String, enabled: bool) -> Result<(), String> {
+    let ep = state.require()?;
+    let store_arc = ep.transfer_store();
+    let s = store_arc.lock().map_err(|e| e.to_string())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    s.set_setting(&format!("notification_sync:{device_id}"), if enabled { "1" } else { "0" }, now).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -2175,7 +2367,14 @@ pub fn run() {
             set_clipboard_paused,
             set_clipboard_enabled,
             clipboard_activity,
-            clear_clipboard_activity
+            clear_clipboard_activity,
+            get_active_notifications,
+            dismiss_notification,
+            reply_notification,
+            execute_notification_action,
+            mark_notifications_read,
+            get_notification_sync,
+            set_notification_sync
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

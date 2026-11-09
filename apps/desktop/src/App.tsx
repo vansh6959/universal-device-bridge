@@ -95,7 +95,48 @@ type UiEvent =
     }
   | { kind: "clipboard_sent"; bytes: number; sha256: string }
   | { kind: "clipboard_state_changed"; paused: boolean }
-  | { kind: "clipboard_grant_changed"; device_id: string; enabled: boolean };
+  | { kind: "clipboard_grant_changed"; device_id: string; enabled: boolean }
+  | {
+      kind: "notification_received";
+      device_id: string;
+      id: string;
+      key_hash: string;
+      generation: number;
+      pkg: string;
+      app_name: string;
+    }
+  | {
+      kind: "notification_dismissed";
+      device_id: string;
+      notification_id: string;
+      key_hash: string;
+    };
+
+interface NotificationActionDto {
+  id: string;
+  title: string;
+  action_type: string;
+  placeholder?: string | null;
+}
+
+interface DesktopNotificationDto {
+  id: string;
+  device_id: string;
+  key_hash: string;
+  generation: number;
+  pkg: string;
+  app_name: string;
+  title: string;
+  text: string;
+  sub_text?: string | null;
+  posted_at: number;
+  category?: string | null;
+  is_clearable: boolean;
+  is_ongoing: boolean;
+  actions: NotificationActionDto[];
+  icon_png_b64?: string | null;
+  unread: boolean;
+}
 
 interface ClipboardActivityItem {
   digest_prefix: string;
@@ -321,6 +362,94 @@ export default function App() {
     } catch (_e) {}
   };
 
+  const [notifications, setNotifications] = useState<DesktopNotificationDto[]>([]);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [replyInputs, setReplyInputs] = useState<Record<string, string>>({});
+  const [notificationSyncGrants, setNotificationSyncGrants] = useState<Record<string, boolean>>({});
+  const [notificationBusy, setNotificationBusy] = useState(false);
+
+  const loadNotifications = useCallback(async () => {
+    try {
+      const notifs = await invoke<DesktopNotificationDto[]>("get_active_notifications");
+      setNotifications(notifs);
+    } catch (_e) {}
+  }, []);
+
+  const loadNotificationSync = useCallback(async (deviceId: string) => {
+    try {
+      const enabled = await invoke<boolean>("get_notification_sync", { deviceId });
+      setNotificationSyncGrants((prev) => ({ ...prev, [deviceId]: enabled }));
+    } catch (_e) {}
+  }, []);
+
+  const handleDismissNotification = async (notif: DesktopNotificationDto) => {
+    try {
+      setNotificationBusy(true);
+      await invoke("dismiss_notification", {
+        deviceId: notif.device_id,
+        keyHash: notif.key_hash,
+        generation: notif.generation,
+        notificationId: notif.id,
+      });
+      await loadNotifications();
+    } finally {
+      setNotificationBusy(false);
+    }
+  };
+
+  const handleReplyNotification = async (notif: DesktopNotificationDto, actionId: string) => {
+    const text = (replyInputs[notif.id] || "").trim();
+    if (!text) return;
+    try {
+      setNotificationBusy(true);
+      await invoke("reply_notification", {
+        deviceId: notif.device_id,
+        keyHash: notif.key_hash,
+        generation: notif.generation,
+        notificationId: notif.id,
+        actionId,
+        replyText: text,
+      });
+      setReplyInputs((prev) => ({ ...prev, [notif.id]: "" }));
+      await loadNotifications();
+    } finally {
+      setNotificationBusy(false);
+    }
+  };
+
+  const handleExecuteAction = async (notif: DesktopNotificationDto, actionId: string) => {
+    try {
+      setNotificationBusy(true);
+      await invoke("execute_notification_action", {
+        deviceId: notif.device_id,
+        keyHash: notif.key_hash,
+        generation: notif.generation,
+        notificationId: notif.id,
+        actionId,
+      });
+      await loadNotifications();
+    } finally {
+      setNotificationBusy(false);
+    }
+  };
+
+  const toggleNotificationDrawer = async () => {
+    const next = !drawerOpen;
+    setDrawerOpen(next);
+    if (next) {
+      await invoke("mark_notifications_read");
+      await loadNotifications();
+    }
+  };
+
+  const toggleNotificationSync = async (deviceId: string) => {
+    try {
+      const next = !notificationSyncGrants[deviceId];
+      await invoke("set_notification_sync", { deviceId, enabled: next });
+      setNotificationSyncGrants((prev) => ({ ...prev, [deviceId]: next }));
+    } catch (_e) {}
+  };
+
   /** Read this device's own transfer history back. These are the stored numbers, so a row
    * that says `interrupted` at 4 MiB is what recovery proved on disk - not what a progress
    * bar once showed, and never a byte count the peer supplied. */
@@ -353,8 +482,14 @@ export default function App() {
       const info = await invoke<RuntimeInfo>("start_runtime");
       setRuntime(info);
       setIdentity(info.identity);
-      setDevices(await invoke<DeviceView[]>("device_states"));
+      const devs = await invoke<DeviceView[]>("device_states");
+      setDevices(devs);
       await loadClipboardState();
+      for (const d of devs) {
+        if (d.paired) {
+          loadNotificationSync(d.device_id);
+        }
+      }
     } catch (e) {
       setRuntimeError(String(e));
     } finally {
@@ -412,6 +547,11 @@ export default function App() {
           e.kind === "clipboard_grant_changed"
         ) {
           loadClipboardState();
+        } else if (
+          e.kind === "notification_received" ||
+          e.kind === "notification_dismissed"
+        ) {
+          loadNotifications();
         }
       });
       if (cancelled) {
@@ -425,6 +565,7 @@ export default function App() {
         /* identity surfaces via runtime info below */
       }
       await start();
+      await loadNotifications();
     })();
     return () => {
       cancelled = true;
@@ -512,8 +653,14 @@ export default function App() {
     setActionError(null);
     try {
       await invoke(command, { deviceId });
-      setDevices(await invoke<DeviceView[]>("device_states"));
+      const devs = await invoke<DeviceView[]>("device_states");
+      setDevices(devs);
       await loadClipboardState();
+      for (const d of devs) {
+        if (d.paired) {
+          loadNotificationSync(d.device_id);
+        }
+      }
     } catch (e) {
       setActionError(String(e));
     }
@@ -711,8 +858,20 @@ export default function App() {
   return (
     <div className="app">
       <header>
-        <h1>Universal Device Bridge</h1>
-        <p>Windows and Android over local Wi-Fi and direct peer links.</p>
+        <div className="header-top">
+          <div>
+            <h1>Universal Device Bridge</h1>
+            <p>Windows and Android over local Wi-Fi and direct peer links.</p>
+          </div>
+          <button className="btn-notif" onClick={toggleNotificationDrawer}>
+            🔔 Notifications
+            {notifications.filter((n) => n.unread).length > 0 && (
+              <span className="badge-unread">
+                {notifications.filter((n) => n.unread).length}
+              </span>
+            )}
+          </button>
+        </div>
       </header>
 
       <section className="card">
@@ -763,6 +922,8 @@ export default function App() {
                 onAct={act}
                 onSend={sendToDevice}
                 sendBusy={transferBusy}
+                notificationSyncEnabled={!!notificationSyncGrants[d.device_id]}
+                onToggleNotificationSync={() => toggleNotificationSync(d.device_id)}
               />
             ))
           )}
@@ -1182,6 +1343,89 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {drawerOpen && (
+        <div className="notif-drawer-overlay" onClick={() => setDrawerOpen(false)}>
+          <div className="notif-drawer" onClick={(e) => e.stopPropagation()}>
+            <div className="notif-drawer-header">
+              <h3>Notifications ({notifications.length})</h3>
+              <button onClick={() => setDrawerOpen(false)}>Close</button>
+            </div>
+            <div className="notif-drawer-body">
+              {notifications.length === 0 ? (
+                <p className="muted" style={{ padding: "20px 0", textAlign: "center" }}>
+                  No active notifications
+                </p>
+              ) : (
+                notifications.map((n) => (
+                  <div key={n.id} className={`notif-card ${n.unread ? "unread" : ""}`}>
+                    <div className="notif-card-meta">
+                      {n.icon_png_b64 ? (
+                        <img
+                          src={`data:image/png;base64,${n.icon_png_b64}`}
+                          alt={n.app_name}
+                          className="notif-icon"
+                        />
+                      ) : (
+                        <span>📱</span>
+                      )}
+                      <span className="notif-app-name">{n.app_name}</span>
+                      {n.sub_text && <span>• {n.sub_text}</span>}
+                      <span className="notif-time">{new Date(n.posted_at).toLocaleTimeString()}</span>
+                    </div>
+                    <div className="notif-title">{n.title}</div>
+                    <div className="notif-text">{n.text}</div>
+                    <div className="notif-actions">
+                      {n.actions.map((act) =>
+                        act.action_type === "reply" ? (
+                          <div key={act.id} className="notif-reply-box">
+                            <input
+                              type="text"
+                              placeholder={act.placeholder || "Type a reply…"}
+                              value={replyInputs[n.id] || ""}
+                              onChange={(e) =>
+                                setReplyInputs({ ...replyInputs, [n.id]: e.target.value })
+                              }
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") handleReplyNotification(n, act.id);
+                              }}
+                            />
+                            <button
+                              className="notif-btn-reply"
+                              onClick={() => handleReplyNotification(n, act.id)}
+                              disabled={notificationBusy}
+                            >
+                              Reply
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            key={act.id}
+                            className="notif-btn-action"
+                            onClick={() => handleExecuteAction(n, act.id)}
+                            disabled={notificationBusy}
+                          >
+                            {act.title}
+                          </button>
+                        ),
+                      )}
+                      {n.is_clearable && (
+                        <button
+                          className="notif-btn-dismiss"
+                          onClick={() => handleDismissNotification(n)}
+                          disabled={notificationBusy}
+                        >
+                          Dismiss
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -1195,11 +1439,15 @@ function DeviceRow({
   onAct,
   onSend,
   sendBusy,
+  notificationSyncEnabled,
+  onToggleNotificationSync,
 }: {
   device: DeviceView;
   onAct: (c: string, id: string) => void;
   onSend: (id: string) => void;
   sendBusy: boolean;
+  notificationSyncEnabled?: boolean;
+  onToggleNotificationSync?: () => void;
 }) {
   const connected = device.state === "connected";
   return (
@@ -1222,6 +1470,17 @@ function DeviceRow({
             </>
           ) : (
             <button onClick={() => onAct("connect_device", device.device_id)}>Connect</button>
+          )}
+          {device.capabilities.includes("notifications") && onToggleNotificationSync && (
+            <button
+              onClick={onToggleNotificationSync}
+              style={{
+                borderColor: notificationSyncEnabled ? "var(--accent)" : "var(--border)",
+                color: notificationSyncEnabled ? "var(--accent)" : "var(--text-muted)",
+              }}
+            >
+              {notificationSyncEnabled ? "Notif: On" : "Notif: Off"}
+            </button>
           )}
           <button onClick={() => onAct("revoke_device", device.device_id)}>Revoke</button>
           <button onClick={() => onAct("forget_device", device.device_id)}>Forget</button>
