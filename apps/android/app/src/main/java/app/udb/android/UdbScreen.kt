@@ -534,6 +534,7 @@ private fun PairedSection(
                 onRetry = { runtime.retry(device.deviceId) },
                 onSend = { onSend(device.deviceId) },
                 onToggleClipboard = { runtime.setDeviceClipboardEnabled(device.deviceId, !device.clipboardEnabled) },
+                onToggleNotification = { runtime.setNotificationSyncEnabled(device.deviceId, !device.notificationSyncEnabled) },
             )
         }
     }
@@ -554,6 +555,7 @@ private fun DeviceCard(
     onRetry: () -> Unit,
     onSend: () -> Unit,
     onToggleClipboard: () -> Unit,
+    onToggleNotification: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -593,6 +595,25 @@ private fun DeviceCard(
                     Text(
                         if (device.clipboardEnabled) "Clipboard: On" else "Clipboard: Off",
                         color = if (device.clipboardEnabled) Palette.Good else Palette.Muted,
+                    )
+                }
+            }
+        }
+        if (device.capabilities.contains("notifications")) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "Notification sync",
+                    color = Palette.Muted,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                OutlinedButton(onClick = onToggleNotification) {
+                    Text(
+                        if (device.notificationSyncEnabled) "Notifications: On" else "Notifications: Off",
+                        color = if (device.notificationSyncEnabled) Palette.Good else Palette.Muted,
                     )
                 }
             }

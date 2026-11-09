@@ -180,7 +180,11 @@ data class SendingProgress(
  *  - nothing here blocks the UI thread. Every socket operation runs on [io].
  */
 class UdbRuntime(private val context: Context) {
-    private val appContext = context.applicationContext
+    val appContext: Context = context.applicationContext
+
+    init {
+        UdbNotificationBridge.registerRuntime(this)
+    }
 
     val identity: IdentityKeyPair = IdentityKeyPair.loadOrCreate(appContext.filesDir)
     val store: TrustStore = TrustStore.open(appContext)
@@ -894,6 +898,7 @@ class UdbRuntime(private val context: Context) {
         }
         tasks.start("transferPump") { transferPump(connection) }
         tasks.start("clipboardPump") { clipboardPump(connection) }
+        tasks.start("notificationActionPump") { notificationActionPump(connection) }
     }
 
     /**
@@ -923,6 +928,46 @@ class UdbRuntime(private val context: Context) {
             handleClipboardItem(connection, envelope)
         }
     }
+
+    private fun notificationActionPump(connection: SessionConnection) {
+        while (connection.state == DeviceState.CONNECTED) {
+            val envelope = connection.takeNotificationAction(500) ?: continue
+            val payload = Protocol.notifyActionFrom(envelope)
+            if (payload != null) {
+                UdbNotificationBridge.handleRemoteAction(connection.deviceId, payload)
+            } else {
+                SessionLog.line("udb-notif ts=${System.currentTimeMillis()} peer=${connection.deviceId} ev=action_dropped reason=malformed")
+            }
+        }
+    }
+
+    fun sendNotificationEnvelopeToPeer(deviceId: String, envelope: Protocol.Envelope) {
+        val connection = live[deviceId] ?: return
+        if (connection.state == DeviceState.CONNECTED) {
+            connection.sendNotificationPush(envelope)
+        }
+    }
+
+    fun isNotificationSyncEnabled(deviceId: String): Boolean =
+        store.setting("notification_sync:$deviceId") == "1"
+
+    fun setNotificationSyncEnabled(deviceId: String, enabled: Boolean) {
+        store.setSetting("notification_sync:$deviceId", if (enabled) "1" else "0", System.currentTimeMillis())
+        publish()
+    }
+
+    fun setAppNotificationFilter(deviceId: String, pkg: String, allowed: Boolean?) {
+        val key = "notif_filter:$deviceId:$pkg"
+        if (allowed == null) {
+            store.deleteSettingsUnder(key)
+        } else {
+            store.setSetting(key, if (allowed) "1" else "0", System.currentTimeMillis())
+        }
+        publish()
+    }
+
+    fun getAppNotificationFilter(deviceId: String, pkg: String): String? =
+        store.setting("notif_filter:$deviceId:$pkg")
 
     fun onForeground(foreground: Boolean) {
         isForeground = foreground
@@ -1999,6 +2044,8 @@ class UdbRuntime(private val context: Context) {
         live.remove(deviceId)?.close()
         store.removeDevice(deviceId)
         store.deleteSettingsUnder("clipboard_sync:$deviceId")
+        store.deleteSettingsUnder("notification_sync:$deviceId")
+        store.deleteSettingsUnder("notif_filter:$deviceId")
         states.remove(deviceId)
         notes.remove(deviceId)
         endpoints.remove(deviceId)
@@ -2011,6 +2058,8 @@ class UdbRuntime(private val context: Context) {
         live.remove(deviceId)?.close()
         store.revokeDevice(deviceId, System.currentTimeMillis() / 1000L)
         store.deleteSettingsUnder("clipboard_sync:$deviceId")
+        store.deleteSettingsUnder("notification_sync:$deviceId")
+        store.deleteSettingsUnder("notif_filter:$deviceId")
         states[deviceId] = DeviceState.UNPAIRED
         notes[deviceId] = "trust revoked"
         publish()
@@ -2067,6 +2116,7 @@ class UdbRuntime(private val context: Context) {
                 protocolVersion = record.protocolVersion,
                 note = notes[record.id],
                 clipboardEnabled = store.setting("clipboard_sync:${record.id}") == "1",
+                notificationSyncEnabled = store.setting("notification_sync:${record.id}") == "1",
             )
         }.sortedWith(compareBy({ it.name.lowercase() }))
 

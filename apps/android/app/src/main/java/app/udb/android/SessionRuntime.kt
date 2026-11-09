@@ -67,6 +67,7 @@ data class DeviceView(
     /** Coarse reason for CONNECTION_FAILED / UNPAIRED. Never a secret. */
     val note: String? = null,
     val clipboardEnabled: Boolean = false,
+    val notificationSyncEnabled: Boolean = false,
 )
 
 /** Heartbeat cadence, identical to `HEARTBEAT_INTERVAL_MS` / `_TIMEOUT_MS` in Rust. */
