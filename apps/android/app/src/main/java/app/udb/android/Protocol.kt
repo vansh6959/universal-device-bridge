@@ -326,6 +326,252 @@ object Protocol {
         return ClipboardSpec(rev, kind, text, sha, bytes, sensitive)
     }
 
+    const val NOTIFY_BODY_TEXT_MAX = 4096
+    const val NOTIFY_RAW_ICON_MAX = 24576
+    const val NOTIFY_BASE64_ICON_MAX = 32768
+    const val NOTIFY_FRAME_MAX = 65536
+    const val NOTIFY_ACTIONS_MAX = 5
+
+    data class NotificationAction(
+        val id: String,
+        val title: String,
+        val actionType: String,
+        val placeholder: String? = null,
+    )
+
+    data class NotifyPushPayload(
+        val id: String,
+        val keyHash: String,
+        val generation: Long,
+        val pkg: String,
+        val appName: String,
+        val title: String,
+        val text: String,
+        val subText: String? = null,
+        val postedAt: Long,
+        val category: String? = null,
+        val isClearable: Boolean = true,
+        val isOngoing: Boolean = false,
+        val actions: List<NotificationAction> = emptyList(),
+        val iconPngB64: String? = null,
+    )
+
+    data class NotifyActionPayload(
+        val notificationId: String,
+        val keyHash: String,
+        val generation: Long,
+        val actionType: String,
+        val actionId: String? = null,
+        val replyText: String? = null,
+        val ts: Long,
+    )
+
+    fun notifyPush(
+        envelopeId: String,
+        ts: Long,
+        payload: NotifyPushPayload,
+    ): Envelope {
+        val members = mutableMapOf<String, JsonValue>(
+            "id" to JsonValue.Str(payload.id),
+            "key_hash" to JsonValue.Str(payload.keyHash),
+            "generation" to JsonValue.of(payload.generation),
+            "pkg" to JsonValue.Str(payload.pkg),
+            "app_name" to JsonValue.Str(payload.appName),
+            "title" to JsonValue.Str(payload.title),
+            "text" to JsonValue.Str(payload.text),
+            "posted_at" to JsonValue.of(payload.postedAt),
+            "is_clearable" to JsonValue.Bool(payload.isClearable),
+            "is_ongoing" to JsonValue.Bool(payload.isOngoing),
+        )
+        if (payload.subText != null) {
+            members["sub_text"] = JsonValue.Str(payload.subText)
+        }
+        if (payload.category != null) {
+            members["category"] = JsonValue.Str(payload.category)
+        }
+        if (payload.actions.isNotEmpty()) {
+            val actList = payload.actions.map { act ->
+                val m = mutableMapOf<String, JsonValue>(
+                    "id" to JsonValue.Str(act.id),
+                    "title" to JsonValue.Str(act.title),
+                    "type" to JsonValue.Str(act.actionType),
+                )
+                if (act.placeholder != null) {
+                    m["placeholder"] = JsonValue.Str(act.placeholder)
+                }
+                JsonValue.Obj(m)
+            }
+            members["actions"] = JsonValue.Arr(actList)
+        }
+        if (payload.iconPngB64 != null) {
+            members["icon_png_b64"] = JsonValue.Str(payload.iconPngB64)
+        }
+        return Envelope(PROTOCOL_VERSION, TYPE_NOTIFY_PUSH, envelopeId, ts, JsonValue.Obj(members))
+    }
+
+    fun notifyAction(
+        envelopeId: String,
+        ts: Long,
+        payload: NotifyActionPayload,
+    ): Envelope {
+        val members = mutableMapOf<String, JsonValue>(
+            "notification_id" to JsonValue.Str(payload.notificationId),
+            "key_hash" to JsonValue.Str(payload.keyHash),
+            "generation" to JsonValue.of(payload.generation),
+            "action_type" to JsonValue.Str(payload.actionType),
+            "ts" to JsonValue.of(payload.ts),
+        )
+        if (payload.actionId != null) {
+            members["action_id"] = JsonValue.Str(payload.actionId)
+        }
+        if (payload.replyText != null) {
+            members["reply_text"] = JsonValue.Str(payload.replyText)
+        }
+        return Envelope(PROTOCOL_VERSION, TYPE_NOTIFY_ACTION, envelopeId, ts, JsonValue.Obj(members))
+    }
+
+    fun notifyPushFrom(envelope: Envelope): NotifyPushPayload? {
+        val m = (envelope.payload as? JsonValue.Obj)?.members ?: return null
+        val id = (m["id"] as? JsonValue.Str)?.value ?: return null
+        if (id.isEmpty() || id.length > 64) return null
+
+        val keyHash = (m["key_hash"] as? JsonValue.Str)?.value ?: return null
+        if (keyHash.length != 16 || !keyHash.all { (it in '0'..'9') || (it in 'a'..'f') || (it in 'A'..'F') }) {
+            return null
+        }
+
+        val generation = (m["generation"] as? JsonValue.Num)?.literal?.toLongOrNull() ?: return null
+        if (generation < 0) return null
+
+        val pkg = (m["pkg"] as? JsonValue.Str)?.value ?: return null
+        if (pkg.isEmpty() || pkg.length > 128) return null
+
+        val appName = (m["app_name"] as? JsonValue.Str)?.value ?: return null
+        if (appName.isEmpty() || appName.length > 128) return null
+
+        val title = (m["title"] as? JsonValue.Str)?.value ?: return null
+        if (title.length > 256) return null
+
+        val text = (m["text"] as? JsonValue.Str)?.value ?: return null
+        if (text.toByteArray(Charsets.UTF_8).size > NOTIFY_BODY_TEXT_MAX) return null
+
+        val subText = when (val st = m["sub_text"]) {
+            null -> null
+            is JsonValue.Str -> if (st.value.length <= 128) st.value else return null
+            else -> return null
+        }
+
+        val postedAt = (m["posted_at"] as? JsonValue.Num)?.literal?.toLongOrNull() ?: return null
+
+        val category = when (val c = m["category"]) {
+            null -> null
+            is JsonValue.Str -> if (c.value.length <= 32) c.value else return null
+            else -> return null
+        }
+
+        val isClearable = when (val c = m["is_clearable"]) {
+            null -> true
+            is JsonValue.Bool -> c.value
+            else -> return null
+        }
+
+        val isOngoing = when (val o = m["is_ongoing"]) {
+            null -> false
+            is JsonValue.Bool -> o.value
+            else -> return null
+        }
+
+        val actions = mutableListOf<NotificationAction>()
+        when (val acts = m["actions"]) {
+            null -> Unit
+            is JsonValue.Arr -> {
+                if (acts.items.size > NOTIFY_ACTIONS_MAX) return null
+                for (item in acts.items) {
+                    val actObj = (item as? JsonValue.Obj)?.members ?: return null
+                    val actId = (actObj["id"] as? JsonValue.Str)?.value ?: return null
+                    if (actId.isEmpty() || actId.length > 64) return null
+                    val actTitle = (actObj["title"] as? JsonValue.Str)?.value ?: return null
+                    if (actTitle.isEmpty() || actTitle.length > 64) return null
+                    val actType = (actObj["type"] as? JsonValue.Str)?.value ?: return null
+                    if (actType != "button" && actType != "reply") return null
+                    val placeholder = when (val p = actObj["placeholder"]) {
+                        null -> null
+                        is JsonValue.Str -> if (p.value.length <= 128) p.value else return null
+                        else -> return null
+                    }
+                    actions.add(NotificationAction(actId, actTitle, actType, placeholder))
+                }
+            }
+            else -> return null
+        }
+
+        val iconPngB64 = when (val ic = m["icon_png_b64"]) {
+            null -> null
+            is JsonValue.Str -> if (ic.value.length <= NOTIFY_BASE64_ICON_MAX) ic.value else return null
+            else -> return null
+        }
+
+        return NotifyPushPayload(
+            id = id,
+            keyHash = keyHash,
+            generation = generation,
+            pkg = pkg,
+            appName = appName,
+            title = title,
+            text = text,
+            subText = subText,
+            postedAt = postedAt,
+            category = category,
+            isClearable = isClearable,
+            isOngoing = isOngoing,
+            actions = actions,
+            iconPngB64 = iconPngB64,
+        )
+    }
+
+    fun notifyActionFrom(envelope: Envelope): NotifyActionPayload? {
+        val m = (envelope.payload as? JsonValue.Obj)?.members ?: return null
+        val notifId = (m["notification_id"] as? JsonValue.Str)?.value ?: return null
+        if (notifId.isEmpty() || notifId.length > 64) return null
+
+        val keyHash = (m["key_hash"] as? JsonValue.Str)?.value ?: return null
+        if (keyHash.length != 16 || !keyHash.all { (it in '0'..'9') || (it in 'a'..'f') || (it in 'A'..'F') }) {
+            return null
+        }
+
+        val generation = (m["generation"] as? JsonValue.Num)?.literal?.toLongOrNull() ?: return null
+        if (generation < 0) return null
+
+        val actionType = (m["action_type"] as? JsonValue.Str)?.value ?: return null
+        val actionId = (m["action_id"] as? JsonValue.Str)?.value
+        val replyText = (m["reply_text"] as? JsonValue.Str)?.value
+        val ts = (m["ts"] as? JsonValue.Num)?.literal?.toLongOrNull() ?: return null
+
+        when (actionType) {
+            "dismiss" -> Unit
+            "action" -> {
+                if (actionId.isNullOrEmpty() || actionId.length > 64) return null
+            }
+            "reply" -> {
+                if (actionId.isNullOrEmpty() || actionId.length > 64) return null
+                if (replyText.isNullOrEmpty() || replyText.toByteArray(Charsets.UTF_8).size > NOTIFY_BODY_TEXT_MAX) {
+                    return null
+                }
+            }
+            else -> return null
+        }
+
+        return NotifyActionPayload(
+            notificationId = notifId,
+            keyHash = keyHash,
+            generation = generation,
+            actionType = actionType,
+            actionId = actionId,
+            replyText = replyText,
+            ts = ts,
+        )
+    }
+
     /** Public JSON entry points used by the JVM parity tests to read shared vectors. */
     fun parseJson(text: String): JsonValue = Json.parse(text)
 

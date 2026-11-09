@@ -172,3 +172,54 @@ fn message_types_are_exactly_the_schema_enum() {
     want.sort();
     assert_eq!(have, want, "the Rust enum and the schema enum must be one list");
 }
+
+#[test]
+fn notification_payloads_match_shared_vectors() {
+    let raw = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../protocol/vectors/notifications.json",
+    ))
+    .expect("protocol/vectors/notifications.json");
+    let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+
+    // 1. push_payload vectors
+    for v in doc["push_payload"].as_array().unwrap() {
+        let name = v["name"].as_str().unwrap();
+        let p: udb_proto::messages::NotifyPushPayload =
+            serde_json::from_value(v["payload"].clone()).unwrap();
+        p.validate().expect(name);
+        assert_eq!(
+            serde_json::to_string(&serde_json::to_value(&p).unwrap()).unwrap(),
+            v["wire"].as_str().unwrap(),
+            "push payload vector '{name}'"
+        );
+    }
+
+    // 2. action_payload vectors
+    for v in doc["action_payload"].as_array().unwrap() {
+        let name = v["name"].as_str().unwrap();
+        let p: udb_proto::messages::NotifyActionPayload =
+            serde_json::from_value(v["payload"].clone()).unwrap();
+        p.validate().expect(name);
+        assert_eq!(
+            serde_json::to_string(&serde_json::to_value(&p).unwrap()).unwrap(),
+            v["wire"].as_str().unwrap(),
+            "action payload vector '{name}'"
+        );
+    }
+
+    // 3. boundary cases
+    for v in doc["boundary_cases"].as_array().unwrap() {
+        let name = v["name"].as_str().unwrap();
+        let want_valid = v["valid"].as_bool().unwrap();
+        if v["type"].as_str().unwrap() == "action" {
+            let res: Result<udb_proto::messages::NotifyActionPayload, _> =
+                serde_json::from_value(v["payload"].clone());
+            let is_valid = match res {
+                Ok(p) => p.validate().is_ok(),
+                Err(_) => false,
+            };
+            assert_eq!(is_valid, want_valid, "boundary case '{name}'");
+        }
+    }
+}

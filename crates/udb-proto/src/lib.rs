@@ -14,5 +14,9 @@ pub use chunk::Chunk;
 pub use envelope::{all_message_types, Envelope, MessageType, PROTOCOL_VERSION};
 pub use error::ProtoError;
 pub use frame::{Frame, FrameDecoder, FrameKind, MAX_CONTROL_FRAME, MAX_DATA_FRAME};
-pub use messages::ClipboardSetPayload;
+pub use messages::{
+    ClipboardSetPayload, NotificationAction, NotifyActionPayload, NotifyPushPayload,
+    NOTIFY_ACTIONS_MAX, NOTIFY_BASE64_ICON_MAX, NOTIFY_BODY_TEXT_MAX, NOTIFY_FRAME_MAX,
+    NOTIFY_RAW_ICON_MAX,
+};
 pub use pairing::{binding_blob, PairRole, Transcript, ID_BIND_DOMAIN, PAIR_DOMAIN};
