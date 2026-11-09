@@ -180,6 +180,27 @@ pub enum RuntimeEvent {
         bytes: u64,
         sensitive: bool,
     },
+    /// A notification was received from a peer. Content (title, body, text) is
+    /// absent to preserve zero plaintext logging/event leakage; the application
+    /// accesses the payload directly from the endpoint's memory queue.
+    NotificationReceived {
+        device_id: String,
+        id: String,
+        key_hash: String,
+        generation: u64,
+        pkg: String,
+        app_name: String,
+    },
+    /// A remote action (dismiss, inline reply, button click) was received from a peer.
+    /// Reply text is absent from the event to enforce privacy invariants.
+    NotificationActionReceived {
+        device_id: String,
+        notification_id: String,
+        key_hash: String,
+        generation: u64,
+        action_type: String,
+        action_id: Option<String>,
+    },
 }
 
 /// Live session bookkeeping for one peer.

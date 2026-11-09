@@ -1639,7 +1639,7 @@ async fn start_runtime(app: tauri::AppHandle, state: tauri::State<'_, AppState>)
         platform: udb_proto::messages::Platform::Windows,
         keypair: Arc::new(keypair),
         ca_cert_der,
-        capabilities: vec!["pairing".into(), "clipboard".into(), "files".into()],
+        capabilities: vec!["pairing".into(), "clipboard".into(), "files".into(), "notifications".into()],
         store,
     };
     let host = detect_primary_ipv4()

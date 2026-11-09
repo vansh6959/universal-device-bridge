@@ -293,7 +293,7 @@ class UdbRuntime(private val context: Context) {
 
     private var discovery: Discovery? = null
 
-    val capabilities: List<String> = listOf("pairing", "clipboard", "files")
+    val capabilities: List<String> = listOf("pairing", "clipboard", "files", "notifications")
 
     private val clipboardBridge = AndroidClipboardBridge(appContext)
     private val clipboardState = ClipboardState(identity.deviceId, clipboardBridge)
