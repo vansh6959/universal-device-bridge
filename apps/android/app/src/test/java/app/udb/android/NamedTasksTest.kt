@@ -1,7 +1,7 @@
 package app.udb.android
 
 import java.util.concurrent.Executors
-import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -60,7 +60,7 @@ class NamedTasksTest {
 
     @Test
     fun aTaskThatFinishesQuietlyReportsNothing() {
-        val finished = SynchronousQueue<String>()
+        val finished = LinkedBlockingQueue<String>()
         val tasks = NamedTasks(pool())
         tasks.start("readLoop") { finished.offer("done") }
         assertEquals("the body did not run", "done", finished.poll(2, TimeUnit.SECONDS))
@@ -71,7 +71,7 @@ class NamedTasksTest {
     @Test
     fun oneTaskDyingDoesNotStopTheNextOneFromRunning() {
         val tasks = NamedTasks(pool())
-        val ran = SynchronousQueue<String>()
+        val ran = LinkedBlockingQueue<String>()
         tasks.start("heartbeatLoop") { throw RuntimeException("gone") }
         awaitLine()
         tasks.start("transferPump") { ran.offer("still here") }
