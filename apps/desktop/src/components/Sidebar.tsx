@@ -80,10 +80,12 @@ export function Sidebar({
       {/* Brand Header */}
       <div className="sidebar-brand">
         <div className="brand-logo">
-          <span className="brand-dot" />
-          <span className="brand-text">UDB</span>
+          <div className="brand-badge">U</div>
+          <div className="brand-info">
+            <span className="brand-text">UDB</span>
+            <span className="brand-caption">Device Bridge</span>
+          </div>
         </div>
-        <div className="brand-caption">Universal Device Bridge</div>
       </div>
 
       {/* Nav List */}

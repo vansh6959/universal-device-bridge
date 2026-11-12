@@ -16,6 +16,7 @@ import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -63,6 +64,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -83,20 +85,21 @@ import java.util.concurrent.Executors
 
 /** Refined dark theme palette matching the desktop UDB styling. */
 object Palette {
-    val Background = Color(0xFF06070A)
-    val Surface = Color(0xFF0E1116)
-    val SurfaceRaised = Color(0xFF151A21)
-    val Field = Color(0xFF151A21)
-    val Foreground = Color(0xFFE8EDE9)
-    val Muted = Color(0xFF8A94A0)
-    val Dim = Color(0xFF5C6470)
+    val Background = Color(0xFF07090E)
+    val Surface = Color(0xFF0E1219)
+    val SurfaceRaised = Color(0xFF141A24)
+    val SurfaceHighlight = Color(0xFF1C2432)
+    val Field = Color(0xFF141A24)
+    val Foreground = Color(0xFFF0F4F2)
+    val Muted = Color(0xFF8D98A7)
+    val Dim = Color(0xFF5C6778)
     val Accent = Color(0xFF7CF5C4)
-    val AccentDim = Color(0xFF2E6B54)
+    val AccentDim = Color(0xFF255D48)
     val Good = Color(0xFF8DF0AD)
     val Bad = Color(0xFFF472B6)
     val Warn = Color(0xFFF5D08F)
-    val Line = Color(0xFF232A33)
-    val BorderLight = Color(0x1FFFFFFF)
+    val Line = Color(0xFF222B38)
+    val BorderLight = Color(0x24FFFFFF)
 }
 
 private fun stateColor(state: DeviceState): Color = when (state) {
@@ -183,33 +186,55 @@ fun UdbScreen(runtime: UdbRuntime) {
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(10.dp)
-                                .clip(CircleShape)
-                                .background(Palette.Accent),
-                        )
-                        Text(
-                            "UDB",
-                            color = Palette.Foreground,
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            "Universal Device Bridge",
-                            color = Palette.Muted,
-                            fontSize = 12.sp,
-                        )
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    Brush.linearGradient(
+                                        listOf(Palette.Accent, Palette.AccentDim),
+                                    ),
+                                )
+                                .border(1.dp, Palette.BorderLight, RoundedCornerShape(10.dp)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                "U",
+                                color = Palette.Background,
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.Black,
+                            )
+                        }
+                        Column {
+                            Text(
+                                "UDB",
+                                color = Palette.Foreground,
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = (-0.5).sp,
+                            )
+                            Text(
+                                "Universal Device Bridge",
+                                color = Palette.Muted,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
                     }
 
                     val connected = snapshot.paired.count { it.state == DeviceState.CONNECTED }
                     Box(
                         modifier = Modifier
-                            .background(Palette.SurfaceRaised, RoundedCornerShape(12.dp))
-                            .border(1.dp, Palette.BorderLight, RoundedCornerShape(12.dp))
-                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Palette.SurfaceRaised)
+                            .border(
+                                1.dp,
+                                if (connected > 0) Palette.Good.copy(alpha = 0.35f) else Palette.BorderLight,
+                                RoundedCornerShape(16.dp),
+                            )
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -217,7 +242,7 @@ fun UdbScreen(runtime: UdbRuntime) {
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(6.dp)
+                                    .size(7.dp)
                                     .clip(CircleShape)
                                     .background(if (connected > 0) Palette.Good else Palette.Dim),
                             )
@@ -231,35 +256,38 @@ fun UdbScreen(runtime: UdbRuntime) {
                     }
                 }
 
-                // Scrollable Navigation Tabs
-                ScrollableTabRow(
-                    selectedTabIndex = selectedTab,
-                    containerColor = Palette.Surface,
-                    contentColor = Palette.Accent,
-                    edgePadding = 12.dp,
-                    indicator = { tabPositions ->
-                        TabRowDefaults.SecondaryIndicator(
-                            Modifier.tabIndicatorOffset(tabPositions[selectedTab]),
-                            color = Palette.Accent,
-                            height = 2.dp,
-                        )
-                    },
-                    divider = {},
+                // Modern Pill Tab Row
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     tabs.forEachIndexed { index, tab ->
                         val isSelected = selectedTab == index
-                        Tab(
-                            selected = isSelected,
-                            onClick = { selectedTab = index },
-                            text = {
-                                Text(
-                                    tab.title,
-                                    fontSize = 13.sp,
-                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                                    color = if (isSelected) Palette.Accent else Palette.Muted,
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(20.dp))
+                                .background(
+                                    if (isSelected) Palette.Accent else Palette.SurfaceRaised,
                                 )
-                            },
-                        )
+                                .border(
+                                    width = 1.dp,
+                                    color = if (isSelected) Palette.Accent else Palette.Line,
+                                    shape = RoundedCornerShape(20.dp),
+                                )
+                                .clickable { selectedTab = index }
+                                .padding(horizontal = 15.dp, vertical = 7.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                tab.title,
+                                fontSize = 13.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (isSelected) Palette.Background else Palette.Muted,
+                            )
+                        }
                     }
                 }
             }
@@ -413,7 +441,7 @@ private fun HomeView(
             MetricPill(
                 title = "Clipboard",
                 value = if (snapshot.clipboardPaused) "Paused" else "Active",
-                sub = if (snapshot.clipboardForeground) "Foreground" else "Background",
+                sub = if (snapshot.clipboardForeground) "In Focus" else "Background",
                 modifier = Modifier.weight(1f),
                 onClick = { onNavigateTab(AndroidTab.CLIPBOARD.ordinal) },
             )
@@ -1072,40 +1100,103 @@ private fun NotificationsView(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(containerColor = Palette.SurfaceRaised),
             shape = RoundedCornerShape(16.dp),
-            border = androidx.compose.foundation.BorderStroke(1.dp, if (hasPermission) Palette.Good else Palette.Warn),
+            border = androidx.compose.foundation.BorderStroke(1.dp, if (hasPermission) Palette.Good.copy(alpha = 0.5f) else Palette.Warn),
         ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Android Notification Bridge", color = Palette.Foreground, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    Row(
+                        modifier = Modifier.weight(1f, fill = false),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("🔔", fontSize = 18.sp)
+                        Text(
+                            "Notif Bridge",
+                            color = Palette.Foreground,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                    }
                     Box(
                         modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
                             .background(
                                 if (hasPermission) Palette.Good.copy(alpha = 0.15f) else Palette.Warn.copy(alpha = 0.15f),
+                            )
+                            .border(
+                                1.dp,
+                                if (hasPermission) Palette.Good.copy(alpha = 0.35f) else Palette.Warn.copy(alpha = 0.35f),
                                 RoundedCornerShape(12.dp),
                             )
-                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
                     ) {
                         Text(
                             if (hasPermission) "Listener Active" else "Permission Required",
                             color = if (hasPermission) Palette.Good else Palette.Warn,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false,
                         )
                     }
                 }
 
                 Text(
                     if (hasPermission)
-                        "UDB is listening for incoming notifications and will forward authorized apps to granted Windows peers."
+                        "UDB is actively listening for incoming notifications and will safely serialize and forward authorized apps to granted Windows peers."
                     else
-                        "Android requires explicit user authorization to read notifications. Grant access to enable forwarding.",
+                        "Android requires explicit user authorization to read notifications. Grant notification access to enable forwarding to Windows.",
                     color = Palette.Muted,
                     fontSize = 13.sp,
                 )
+
+                // Quick Security & Architecture Pills
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Palette.Background)
+                            .border(1.dp, Palette.Line, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            "🛡️ 5 Layers Defense",
+                            color = Palette.Foreground,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Palette.Background)
+                            .border(1.dp, Palette.Line, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            "🔒 Memory-Only",
+                            color = Palette.Good,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
 
                 if (!hasPermission) {
                     Button(
@@ -1116,17 +1207,18 @@ private fun NotificationsView(
                             context.startActivity(intent)
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = Palette.Accent),
-                        shape = RoundedCornerShape(20.dp),
+                        shape = RoundedCornerShape(16.dp),
                         modifier = Modifier.padding(top = 4.dp),
                     ) {
-                        Text("Open Notification Settings", color = Palette.Background, fontWeight = FontWeight.Bold)
+                        Text("Open Android Notification Settings", color = Palette.Background, fontWeight = FontWeight.Bold)
                     }
                 } else {
                     OutlinedButton(
                         onClick = { hasPermission = hasNotificationListenerPermission(context) },
-                        shape = RoundedCornerShape(20.dp),
+                        shape = RoundedCornerShape(16.dp),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Palette.Line),
                     ) {
-                        Text("Recheck Status", color = Palette.Muted, fontSize = 12.sp)
+                        Text("Recheck Listener Status", color = Palette.Muted, fontSize = 12.sp)
                     }
                 }
             }
@@ -1138,10 +1230,12 @@ private fun NotificationsView(
             Text("No paired devices available.", color = Palette.Muted, fontSize = 13.sp)
         } else {
             snapshot.paired.forEach { dev ->
+                val isWindows = dev.platform.contains("Windows", ignoreCase = true)
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = Palette.SurfaceRaised),
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Palette.Line),
                 ) {
                     Row(
                         modifier = Modifier
@@ -1150,9 +1244,24 @@ private fun NotificationsView(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column {
-                            Text(dev.name, color = Palette.Foreground, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                            Text(dev.platform, color = Palette.Muted, fontSize = 12.sp)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Palette.Background)
+                                    .border(1.dp, Palette.BorderLight, RoundedCornerShape(8.dp)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(if (isWindows) "🖥️" else "📱", fontSize = 16.sp)
+                            }
+                            Column {
+                                Text(dev.name, color = Palette.Foreground, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                Text(dev.platform, color = Palette.Muted, fontSize = 11.sp)
+                            }
                         }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -1162,6 +1271,7 @@ private fun NotificationsView(
                                 if (dev.notificationSyncEnabled) "Enabled" else "Disabled",
                                 color = if (dev.notificationSyncEnabled) Palette.Good else Palette.Muted,
                                 fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
                             )
                             Switch(
                                 checked = dev.notificationSyncEnabled,
@@ -1330,9 +1440,9 @@ private fun MetricPill(title: String, value: String, sub: String, modifier: Modi
         border = androidx.compose.foundation.BorderStroke(1.dp, Palette.Line),
     ) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, color = Palette.Muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-            Text(value, color = Palette.Foreground, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-            Text(sub, color = Palette.Accent, fontSize = 11.sp)
+            Text(title, color = Palette.Muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            Text(value, color = Palette.Foreground, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            Text(sub, color = Palette.Accent, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -1513,91 +1623,181 @@ private fun FullDeviceCard(
     onRevoke: () -> Unit,
     onForget: () -> Unit,
 ) {
+    val isWindows = device.platform.contains("Windows", ignoreCase = true)
+    val isConnected = device.state == DeviceState.CONNECTED
+
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = Palette.SurfaceRaised),
         shape = RoundedCornerShape(16.dp),
-        border = androidx.compose.foundation.BorderStroke(1.dp, Palette.Line),
+        border = androidx.compose.foundation.BorderStroke(
+            1.dp,
+            if (isConnected) Palette.Accent.copy(alpha = 0.35f) else Palette.Line,
+        ),
     ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            // Header: Device Name + Platform Icon + State Badge
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column {
-                    Text(device.name, color = Palette.Foreground, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                    Text(device.platform, color = Palette.Muted, fontSize = 12.sp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Palette.Background)
+                            .border(1.dp, Palette.BorderLight, RoundedCornerShape(10.dp)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            if (isWindows) "🖥️" else "📱",
+                            fontSize = 18.sp,
+                        )
+                    }
+                    Column {
+                        Text(device.name, color = Palette.Foreground, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            device.platform,
+                            color = Palette.Muted,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
                 }
                 Box(
                     modifier = Modifier
-                        .background(stateColor(device.state).copy(alpha = 0.15f), RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(stateColor(device.state).copy(alpha = 0.15f))
+                        .border(1.dp, stateColor(device.state).copy(alpha = 0.35f), RoundedCornerShape(12.dp))
                         .padding(horizontal = 10.dp, vertical = 4.dp),
                 ) {
-                    Text(device.state.label, color = stateColor(device.state), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(stateColor(device.state)),
+                        )
+                        Text(
+                            device.state.label,
+                            color = stateColor(device.state),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
                 }
             }
 
-            Text("Device ID: ${device.deviceId}", color = Palette.Muted, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
-            device.endpoint?.let { Text("Endpoint: $it", color = Palette.Muted, fontSize = 11.sp, fontFamily = FontFamily.Monospace) }
+            // Connection Details
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Palette.Background)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    "Device ID: ${device.deviceId}",
+                    color = Palette.Muted,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+                device.endpoint?.let {
+                    Text(
+                        "Endpoint: $it",
+                        color = Palette.Accent,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            }
 
-            // Sync Toggles Row
+            // Sync Capabilities Container
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Palette.Background)
+                    .border(1.dp, Palette.Line, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                OutlinedButton(
-                    onClick = onToggleClipboard,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.weight(1f),
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable { onToggleClipboard() },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        if (device.clipboardEnabled) "Clipboard: On" else "Clipboard: Off",
-                        color = if (device.clipboardEnabled) Palette.Good else Palette.Muted,
-                        fontSize = 11.sp,
-                    )
+                    Text("📋", fontSize = 14.sp)
+                    Column {
+                        Text("Clipboard Sync", color = Palette.Foreground, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            if (device.clipboardEnabled) "Active" else "Disabled",
+                            color = if (device.clipboardEnabled) Palette.Good else Palette.Muted,
+                            fontSize = 11.sp,
+                        )
+                    }
                 }
-                OutlinedButton(
-                    onClick = onToggleNotifications,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.weight(1f),
+                Box(modifier = Modifier.height(28.dp).width(1.dp).background(Palette.Line))
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable { onToggleNotifications() }
+                        .padding(start = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        if (device.notificationSyncEnabled) "Notifs: On" else "Notifs: Off",
-                        color = if (device.notificationSyncEnabled) Palette.Good else Palette.Muted,
-                        fontSize = 11.sp,
-                    )
+                    Text("🔔", fontSize = 14.sp)
+                    Column {
+                        Text("Notif Bridge", color = Palette.Foreground, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            if (device.notificationSyncEnabled) "Granted" else "Revoked",
+                            color = if (device.notificationSyncEnabled) Palette.Good else Palette.Muted,
+                            fontSize = 11.sp,
+                        )
+                    }
                 }
             }
 
-            // Action Buttons Row
+            // Action Buttons
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (device.state == DeviceState.CONNECTED) {
+                if (isConnected) {
                     Button(
                         onClick = onSend,
                         colors = ButtonDefaults.buttonColors(containerColor = Palette.Accent),
-                        shape = RoundedCornerShape(16.dp),
+                        shape = RoundedCornerShape(14.dp),
                     ) {
-                        Text("Send File", color = Palette.Background)
+                        Text("Send File", color = Palette.Background, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                     }
                     OutlinedButton(
                         onClick = onDisconnect,
-                        shape = RoundedCornerShape(16.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Palette.Line),
                     ) {
-                        Text("Disconnect", color = Palette.Foreground)
+                        Text("Disconnect", color = Palette.Foreground, fontSize = 12.sp)
                     }
                 } else {
                     Button(
                         onClick = onConnect,
                         colors = ButtonDefaults.buttonColors(containerColor = Palette.AccentDim),
-                        shape = RoundedCornerShape(16.dp),
+                        shape = RoundedCornerShape(14.dp),
                     ) {
-                        Text("Connect", color = Palette.Foreground)
+                        Text("Connect", color = Palette.Foreground, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
                     }
                 }
 
@@ -1605,13 +1805,15 @@ private fun FullDeviceCard(
 
                 OutlinedButton(
                     onClick = onRevoke,
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Palette.Bad.copy(alpha = 0.4f)),
                 ) {
                     Text("Revoke", color = Palette.Bad, fontSize = 12.sp)
                 }
                 OutlinedButton(
                     onClick = onForget,
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, Palette.Line),
                 ) {
                     Text("Forget", color = Palette.Muted, fontSize = 12.sp)
                 }
