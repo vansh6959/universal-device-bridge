@@ -2596,3 +2596,149 @@ async fn revoking_or_forgetting_a_device_deletes_its_clipboard_grants() {
         );
     }
 }
+
+// ---------- M7: notifications on the same session a transfer is using ----------
+
+fn notify_push_frame(p: &udb_proto::messages::NotifyPushPayload) -> Envelope {
+    Envelope::new(
+        MessageType::NotifyPush,
+        p.id.clone(),
+        p.posted_at,
+        serde_json::to_value(p).unwrap(),
+    )
+}
+
+fn has_notification(events: &[RuntimeEvent], id: &str) -> bool {
+    events.iter().any(|e| {
+        matches!(e, RuntimeEvent::NotificationReceived { id: i, .. } if i == id)
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_notification_push_during_a_transfer_does_not_disturb_the_transfer() {
+    let (desktop, mut peer) = paired_raw_peer("desk-notif-during", "phone-notif-out").await;
+    let device_id = live_device(&desktop);
+    let mut rec = Recorder::new(&desktop.ep.clone());
+
+    let dir = tempfile::tempdir().unwrap();
+    let payload: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let sha = sha256_hex(&payload);
+    let stream_id = 9201u64;
+
+    peer.send_envelope(&begin_frame_from(
+        stream_id,
+        "notif-during.bin",
+        &payload,
+        64 * 1024,
+        &sha,
+    ))
+        .await
+        .expect("begin");
+    let events = rec.wait_for(|e| has_offer(e, None)).await;
+    let begin = offered_from(&events);
+
+    let ep = desktop.ep.clone();
+    let id = device_id.clone();
+    let dest = dir.path().join("notif-during.bin");
+    let receive = tokio::spawn(async move { desktop_receives(ep, id, begin, dest).await });
+
+    // Mid-conversation, while the receiving task holds this session's queue, the peer pushes a notification.
+    let notif = udb_proto::messages::NotifyPushPayload {
+        id: "notif-transfer-1.100.1".into(),
+        key_hash: "1234567890abcdef".into(),
+        generation: 1,
+        pkg: "com.example.chat".into(),
+        app_name: "ChatApp".into(),
+        title: "Bob".into(),
+        text: "Important message while file sends".into(),
+        sub_text: None,
+        posted_at: 100,
+        category: Some("msg".into()),
+        is_clearable: true,
+        is_ongoing: false,
+        actions: Vec::new(),
+        icon_png_b64: None,
+    };
+    peer.send_envelope(&notify_push_frame(&notif))
+        .await
+        .expect("notification push");
+
+    let accepted =
+        peer_stream_after_answer(&mut peer, stream_id, &payload, 64 * 1024, None, None).await;
+    assert!(accepted, "the desktop must have accepted");
+
+    let got = rec.wait_for(|e| has_notification(e, &notif.id)).await;
+    let notif_ev = got
+        .iter()
+        .find(|e| matches!(e, RuntimeEvent::NotificationReceived { id, .. } if id == &notif.id))
+        .expect("notification event");
+    if let RuntimeEvent::NotificationReceived {
+        device_id: from,
+        pkg,
+        app_name,
+        ..
+    } = notif_ev
+    {
+        assert_eq!(from, &device_id);
+        assert_eq!(pkg, "com.example.chat");
+        assert_eq!(app_name, "ChatApp");
+    }
+
+    // Verify it was queued and can be popped
+    let queued = desktop.ep.pop_notification(&device_id).expect("queued notification");
+    assert_eq!(queued.id, notif.id);
+    assert_eq!(queued.title, "Bob");
+    assert_eq!(queued.text, "Important message while file sends");
+
+    let result = peer_read_result(&mut peer, stream_id).await;
+    assert!(
+        result.verified,
+        "the notification push must not break the transfer: {result:?}"
+    );
+    assert_eq!(result.actual_sha256, sha);
+    let (received_file, high_water) = receive.await.unwrap();
+    let file = received_file.expect("the transfer must still verify");
+    assert_eq!(file.sha256, sha);
+    assert_eq!(high_water, payload.len() as u64);
+    assert_eq!(
+        desktop.state_of(&device_id),
+        Some(DeviceState::Connected),
+        "a notification push during a transfer must not disturb the session"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_oversized_notification_frame_is_dropped_by_wire_gate_without_session_drop() {
+    let (desktop, mut peer) = paired_raw_peer("desk-notif-gate", "phone-notif-gate").await;
+    let device_id = live_device(&desktop);
+
+    // Create a payload that will serialize to > 65,536 bytes
+    let huge_val = serde_json::json!({
+        "id": "notif-huge",
+        "key_hash": "1234567890abcdef",
+        "generation": 1,
+        "pkg": "com.example.huge",
+        "app_name": "Huge",
+        "title": "Huge",
+        "text": "x".repeat(70_000),
+        "posted_at": 100,
+        "is_clearable": true,
+        "is_ongoing": false,
+        "actions": []
+    });
+    let env = Envelope::new(MessageType::NotifyPush, "notif-huge", 100, huge_val);
+    assert!(serde_json::to_vec(&env).unwrap().len() > 65536);
+
+    peer.send_envelope(&env).await.expect("send oversized");
+
+    // Sleep briefly to allow frame processing
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Verify session remains connected (fail-closed wire gate does not panic or kill socket)
+    assert_eq!(
+        desktop.state_of(&device_id),
+        Some(DeviceState::Connected),
+        "oversized notification frame drop must preserve TLS session liveness"
+    );
+    assert_eq!(desktop.ep.pop_notification(&device_id), None);
+}

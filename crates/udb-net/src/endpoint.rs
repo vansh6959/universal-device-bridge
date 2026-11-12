@@ -47,7 +47,8 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use udb_core::pairing::{PairingRegistry, PairingSession, PAIRING_SECRET_BYTES};
 use udb_core::store::{Store, TrustStatus};
 use udb_proto::messages::{
-    ClipboardSetPayload, PairBeginPayload, Platform, TransferAcceptPayload, TransferBeginPayload,
+    ClipboardSetPayload, NotifyActionPayload, NotifyPushPayload,
+    PairBeginPayload, Platform, TransferAcceptPayload, TransferBeginPayload, NOTIFY_FRAME_MAX,
 };
 use udb_proto::{Chunk, Envelope, Frame, FrameKind, MessageType, ProtoError, PROTOCOL_VERSION};
 
@@ -456,6 +457,8 @@ struct Shared {
     flags: HashMap<String, (DeviceState, Option<String>)>,
     subs: Vec<mpsc::UnboundedSender<RuntimeEvent>>,
     incoming_clips: HashMap<String, ClipboardSetPayload>,
+    incoming_notifications: HashMap<String, VecDeque<NotifyPushPayload>>,
+    incoming_notification_actions: HashMap<String, VecDeque<NotifyActionPayload>>,
     bound: Option<SocketAddr>,
     firewall_note: Option<String>,
     /// Kept alive so the advertisement persists for the endpoint's lifetime.
@@ -1299,6 +1302,8 @@ impl Endpoint {
                 .remove_device(device_id)
                 .map_err(|e| NetError::State(e.to_string()))?;
             let _ = store.delete_settings_under(&format!("clipboard_sync:{device_id}"));
+            let _ = store.delete_settings_under(&format!("notification_sync:{device_id}"));
+            let _ = store.delete_settings_under(&format!("notif_filter:{device_id}"));
         }
         self.emit(RuntimeEvent::DeviceRemoved {
             device_id: device_id.to_string(),
@@ -1328,6 +1333,8 @@ impl Endpoint {
                 .revoke_device(device_id, chrono_now())
                 .map_err(|e| NetError::State(e.to_string()))?;
             let _ = store.delete_settings_under(&format!("clipboard_sync:{device_id}"));
+            let _ = store.delete_settings_under(&format!("notification_sync:{device_id}"));
+            let _ = store.delete_settings_under(&format!("notif_filter:{device_id}"));
         }
         self.emit_view_for(device_id);
         Ok(())
@@ -1528,6 +1535,112 @@ impl Endpoint {
         );
         tx.try_send(env)
             .map_err(|_| NetError::Denied("the clipboard queue is full".into()))
+    }
+
+    /// Read and drain all incoming notifications currently queued for a peer.
+    pub fn take_notifications(&self, device_id: &str) -> Vec<NotifyPushPayload> {
+        let Ok(mut s) = self.shared.lock() else {
+            return Vec::new();
+        };
+        s.incoming_notifications
+            .remove(device_id)
+            .map(|q| q.into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    /// Read the next pending incoming notification for a peer, if any.
+    pub fn pop_notification(&self, device_id: &str) -> Option<NotifyPushPayload> {
+        let mut s = self.shared.lock().ok()?;
+        s.incoming_notifications.get_mut(device_id)?.pop_front()
+    }
+
+    /// Read and drain all incoming notification actions currently queued for a peer.
+    pub fn take_notification_actions(&self, device_id: &str) -> Vec<NotifyActionPayload> {
+        let Ok(mut s) = self.shared.lock() else {
+            return Vec::new();
+        };
+        s.incoming_notification_actions
+            .remove(device_id)
+            .map(|q| q.into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    /// Read the next pending incoming notification action for a peer, if any.
+    pub fn pop_notification_action(&self, device_id: &str) -> Option<NotifyActionPayload> {
+        let mut s = self.shared.lock().ok()?;
+        s.incoming_notification_actions.get_mut(device_id)?.pop_front()
+    }
+
+    /// Send a notification push payload to an authenticated peer.
+    pub fn send_notification_push(&self, device_id: &str, p: &NotifyPushPayload) -> Result<()> {
+        p.validate()
+            .map_err(|e| NetError::Denied(format!("invalid notification payload: {e}")))?;
+        if !self.peer_advertises(device_id, "notifications") {
+            return Err(NetError::Denied(
+                "that device does not support notifications".into(),
+            ));
+        }
+        let tx = {
+            let Ok(s) = self.shared.lock() else {
+                return Err(NetError::State("endpoint lock poisoned".into()));
+            };
+            let a = s
+                .senders
+                .get(device_id)
+                .ok_or_else(|| NetError::Denied("no live session to that device".into()))?;
+            a.tx.clone()
+        };
+        let payload_val = serde_json::to_value(p).map_err(NetError::Json)?;
+        let env = Envelope::new(
+            MessageType::NotifyPush,
+            p.id.clone(),
+            p.posted_at,
+            payload_val,
+        );
+        let serialized_len = serde_json::to_vec(&env).map_err(NetError::Json)?.len();
+        if serialized_len > NOTIFY_FRAME_MAX {
+            return Err(NetError::Denied(format!(
+                "notification frame serialized size ({serialized_len}) exceeds NOTIFY_FRAME_MAX ({NOTIFY_FRAME_MAX})"
+            )));
+        }
+        tx.try_send(env)
+            .map_err(|_| NetError::Denied("the notification queue is full".into()))
+    }
+
+    /// Send a notification action payload to an authenticated peer.
+    pub fn send_notification_action(&self, device_id: &str, p: &NotifyActionPayload) -> Result<()> {
+        p.validate()
+            .map_err(|e| NetError::Denied(format!("invalid notification action: {e}")))?;
+        if !self.peer_advertises(device_id, "notifications") {
+            return Err(NetError::Denied(
+                "that device does not support notifications".into(),
+            ));
+        }
+        let tx = {
+            let Ok(s) = self.shared.lock() else {
+                return Err(NetError::State("endpoint lock poisoned".into()));
+            };
+            let a = s
+                .senders
+                .get(device_id)
+                .ok_or_else(|| NetError::Denied("no live session to that device".into()))?;
+            a.tx.clone()
+        };
+        let payload_val = serde_json::to_value(p).map_err(NetError::Json)?;
+        let env = Envelope::new(
+            MessageType::NotifyAction,
+            p.notification_id.clone(),
+            p.ts,
+            payload_val,
+        );
+        let serialized_len = serde_json::to_vec(&env).map_err(NetError::Json)?.len();
+        if serialized_len > NOTIFY_FRAME_MAX {
+            return Err(NetError::Denied(format!(
+                "notification action frame serialized size ({serialized_len}) exceeds NOTIFY_FRAME_MAX ({NOTIFY_FRAME_MAX})"
+            )));
+        }
+        tx.try_send(env)
+            .map_err(|_| NetError::Denied("the notification queue is full".into()))
     }
 
     /// Capability gating, which the protocol has never actually done. Discovery
@@ -1824,6 +1937,12 @@ impl Endpoint {
             // direction. Same shape as TransferBegin below, for the same reason.
             self.publish_clipboard(sid, device_id, &env);
             return;
+        } else if kind == MessageType::NotifyPush {
+            self.publish_notification(sid, device_id, env);
+            return;
+        } else if kind == MessageType::NotifyAction {
+            self.publish_notification_action(sid, device_id, env);
+            return;
         } else if kind == MessageType::TransferBegin {
             // The offer is delivered to the application, once. It is not queued as
             // well: a receiver is handed the announced payload explicitly, and a
@@ -1952,6 +2071,149 @@ impl Endpoint {
         };
         if let Some(sink) = s.replies.get_mut(device_id) {
             sink.unrouted_clip += 1;
+        }
+    }
+
+    /// Process and queue an incoming notification push from an authenticated peer.
+    /// Zero notification plaintext (title, body, text) is ever passed to RuntimeEvent
+    /// or written to session logs.
+    fn publish_notification(&self, sid: &str, device_id: &str, env: Envelope) {
+        let now = Self::now_ms();
+        let serialized_len = match serde_json::to_vec(&env) {
+            Ok(v) => v.len(),
+            Err(e) => {
+                eprintln!(
+                    "udb-notif ts={now} sid={sid} peer={device_id} ev=notification_dropped reason=malformed err={e}"
+                );
+                return;
+            }
+        };
+        if serialized_len > NOTIFY_FRAME_MAX {
+            eprintln!(
+                "udb-notif ts={now} sid={sid} peer={device_id} ev=notification_dropped reason=payload_too_large bytes={serialized_len}"
+            );
+            return;
+        }
+
+        let p: NotifyPushPayload = match serde_json::from_value(env.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!(
+                    "udb-notif ts={now} sid={sid} peer={device_id} ev=notification_dropped reason=malformed err={e}"
+                );
+                return;
+            }
+        };
+
+        if let Err(e) = p.validate() {
+            eprintln!(
+                "udb-notif ts={now} sid={sid} peer={device_id} ev=notification_dropped reason=validation_failed err={e}"
+            );
+            return;
+        }
+
+        let id = p.id.clone();
+        let key_hash = p.key_hash.clone();
+        let generation = p.generation;
+        let pkg = p.pkg.clone();
+        let app_name = p.app_name.clone();
+
+        if let Ok(mut s) = self.shared.lock() {
+            let queue = s.incoming_notifications.entry(device_id.to_string()).or_default();
+            if queue.len() >= 100 {
+                queue.pop_front();
+            }
+            queue.push_back(p);
+        }
+
+        let delivered = self.emit(RuntimeEvent::NotificationReceived {
+            device_id: device_id.to_string(),
+            id: id.clone(),
+            key_hash: key_hash.clone(),
+            generation,
+            pkg: pkg.clone(),
+            app_name: app_name.clone(),
+        });
+
+        if delivered {
+            eprintln!(
+                "udb-notif ts={now} sid={sid} peer={device_id} ev=notification_received id={id} key_hash={key_hash} gen={generation} pkg={pkg}"
+            );
+        } else {
+            eprintln!(
+                "udb-notif ts={now} sid={sid} peer={device_id} ev=notification_received_no_sub id={id} key_hash={key_hash} gen={generation} pkg={pkg}"
+            );
+        }
+    }
+
+    /// Process and queue an incoming notification action from an authenticated peer.
+    /// Zero reply plaintext is ever passed to RuntimeEvent or written to session logs.
+    fn publish_notification_action(&self, sid: &str, device_id: &str, env: Envelope) {
+        let now = Self::now_ms();
+        let serialized_len = match serde_json::to_vec(&env) {
+            Ok(v) => v.len(),
+            Err(e) => {
+                eprintln!(
+                    "udb-notif ts={now} sid={sid} peer={device_id} ev=action_dropped reason=malformed err={e}"
+                );
+                return;
+            }
+        };
+        if serialized_len > NOTIFY_FRAME_MAX {
+            eprintln!(
+                "udb-notif ts={now} sid={sid} peer={device_id} ev=action_dropped reason=payload_too_large bytes={serialized_len}"
+            );
+            return;
+        }
+
+        let p: NotifyActionPayload = match serde_json::from_value(env.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!(
+                    "udb-notif ts={now} sid={sid} peer={device_id} ev=action_dropped reason=malformed err={e}"
+                );
+                return;
+            }
+        };
+
+        if let Err(e) = p.validate() {
+            eprintln!(
+                "udb-notif ts={now} sid={sid} peer={device_id} ev=action_dropped reason=validation_failed err={e}"
+            );
+            return;
+        }
+
+        let notif_id = p.notification_id.clone();
+        let key_hash = p.key_hash.clone();
+        let generation = p.generation;
+        let action_type = p.action_type.clone();
+        let action_id = p.action_id.clone();
+
+        if let Ok(mut s) = self.shared.lock() {
+            let queue = s.incoming_notification_actions.entry(device_id.to_string()).or_default();
+            if queue.len() >= 100 {
+                queue.pop_front();
+            }
+            queue.push_back(p);
+        }
+
+        let delivered = self.emit(RuntimeEvent::NotificationActionReceived {
+            device_id: device_id.to_string(),
+            notification_id: notif_id.clone(),
+            key_hash: key_hash.clone(),
+            generation,
+            action_type: action_type.clone(),
+            action_id: action_id.clone(),
+        });
+
+        if delivered {
+            eprintln!(
+                "udb-notif ts={now} sid={sid} peer={device_id} ev=action_received notif_id={notif_id} key_hash={key_hash} gen={generation} type={action_type}"
+            );
+        } else {
+            eprintln!(
+                "udb-notif ts={now} sid={sid} peer={device_id} ev=action_received_no_sub notif_id={notif_id} key_hash={key_hash} gen={generation} type={action_type}"
+            );
         }
     }
 
@@ -2123,6 +2385,8 @@ impl Endpoint {
             s.replies.remove(device_id);
             s.pending_reply_rx.remove(device_id);
             s.incoming_clips.remove(device_id);
+            s.incoming_notifications.remove(device_id);
+            s.incoming_notification_actions.remove(device_id);
         }
     }
 

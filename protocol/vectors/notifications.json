@@ -1,0 +1,162 @@
+{
+  "push_payload": [
+    {
+      "name": "minimal-text-only",
+      "payload": {
+        "id": "notif-7a8f9b2c0192e4ab.1794165000000.1",
+        "key_hash": "7a8f9b2c0192e4ab",
+        "generation": 1,
+        "pkg": "com.example.chat",
+        "app_name": "ExampleChat",
+        "title": "Alice",
+        "text": "Hello there!",
+        "posted_at": 1794165000000,
+        "is_clearable": true,
+        "is_ongoing": false
+      },
+      "wire": "{\"app_name\":\"ExampleChat\",\"generation\":1,\"id\":\"notif-7a8f9b2c0192e4ab.1794165000000.1\",\"is_clearable\":true,\"is_ongoing\":false,\"key_hash\":\"7a8f9b2c0192e4ab\",\"pkg\":\"com.example.chat\",\"posted_at\":1794165000000,\"text\":\"Hello there!\",\"title\":\"Alice\"}"
+    },
+    {
+      "name": "with-actions-and-icon",
+      "payload": {
+        "id": "notif-7a8f9b2c0192e4ab.1794165000000.1",
+        "key_hash": "7a8f9b2c0192e4ab",
+        "generation": 1,
+        "pkg": "com.whatsapp",
+        "app_name": "WhatsApp",
+        "title": "Alex Mercer",
+        "text": "Are we still meeting at 3 PM?",
+        "sub_text": "Project Sync",
+        "posted_at": 1794165000000,
+        "category": "msg",
+        "is_clearable": true,
+        "is_ongoing": false,
+        "actions": [
+          {
+            "id": "act.0.reply_a1b2",
+            "title": "Reply",
+            "type": "reply",
+            "placeholder": "Type a message..."
+          },
+          {
+            "id": "act.1.read_c3d4",
+            "title": "Mark as read",
+            "type": "button"
+          }
+        ],
+        "icon_png_b64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+      },
+      "wire": "{\"actions\":[{\"id\":\"act.0.reply_a1b2\",\"placeholder\":\"Type a message...\",\"title\":\"Reply\",\"type\":\"reply\"},{\"id\":\"act.1.read_c3d4\",\"title\":\"Mark as read\",\"type\":\"button\"}],\"app_name\":\"WhatsApp\",\"category\":\"msg\",\"generation\":1,\"icon_png_b64\":\"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==\",\"id\":\"notif-7a8f9b2c0192e4ab.1794165000000.1\",\"is_clearable\":true,\"is_ongoing\":false,\"key_hash\":\"7a8f9b2c0192e4ab\",\"pkg\":\"com.whatsapp\",\"posted_at\":1794165000000,\"sub_text\":\"Project Sync\",\"text\":\"Are we still meeting at 3 PM?\",\"title\":\"Alex Mercer\"}"
+    },
+    {
+      "name": "unicode-and-multiline",
+      "payload": {
+        "id": "notif-e4b2c1a098765432.1794165005000.3",
+        "key_hash": "e4b2c1a098765432",
+        "generation": 3,
+        "pkg": "org.example.notes",
+        "app_name": "Notes App",
+        "title": "Reminder 🚀",
+        "text": "Line 1: Hello!\nLine 2: こんにちは世界 \"quoted\"\t\\done",
+        "posted_at": 1794165005000,
+        "is_clearable": true,
+        "is_ongoing": false
+      },
+      "wire": "{\"app_name\":\"Notes App\",\"generation\":3,\"id\":\"notif-e4b2c1a098765432.1794165005000.3\",\"is_clearable\":true,\"is_ongoing\":false,\"key_hash\":\"e4b2c1a098765432\",\"pkg\":\"org.example.notes\",\"posted_at\":1794165005000,\"text\":\"Line 1: Hello!\\nLine 2: こんにちは世界 \\\"quoted\\\"\\t\\\\done\",\"title\":\"Reminder 🚀\"}"
+    }
+  ],
+  "action_payload": [
+    {
+      "name": "remote-dismissal",
+      "payload": {
+        "notification_id": "notif-7a8f9b2c0192e4ab.1794165000000.1",
+        "key_hash": "7a8f9b2c0192e4ab",
+        "generation": 1,
+        "action_type": "dismiss",
+        "ts": 1794165015000
+      },
+      "wire": "{\"action_type\":\"dismiss\",\"generation\":1,\"key_hash\":\"7a8f9b2c0192e4ab\",\"notification_id\":\"notif-7a8f9b2c0192e4ab.1794165000000.1\",\"ts\":1794165015000}"
+    },
+    {
+      "name": "remote-reply",
+      "payload": {
+        "notification_id": "notif-7a8f9b2c0192e4ab.1794165000000.1",
+        "key_hash": "7a8f9b2c0192e4ab",
+        "generation": 1,
+        "action_type": "reply",
+        "action_id": "act.0.reply_a1b2",
+        "reply_text": "Yes, on my way! 🚗",
+        "ts": 1794165020000
+      },
+      "wire": "{\"action_id\":\"act.0.reply_a1b2\",\"action_type\":\"reply\",\"generation\":1,\"key_hash\":\"7a8f9b2c0192e4ab\",\"notification_id\":\"notif-7a8f9b2c0192e4ab.1794165000000.1\",\"reply_text\":\"Yes, on my way! 🚗\",\"ts\":1794165020000}"
+    },
+    {
+      "name": "remote-button-action",
+      "payload": {
+        "notification_id": "notif-7a8f9b2c0192e4ab.1794165000000.1",
+        "key_hash": "7a8f9b2c0192e4ab",
+        "generation": 1,
+        "action_type": "action",
+        "action_id": "act.1.read_c3d4",
+        "ts": 1794165025000
+      },
+      "wire": "{\"action_id\":\"act.1.read_c3d4\",\"action_type\":\"action\",\"generation\":1,\"key_hash\":\"7a8f9b2c0192e4ab\",\"notification_id\":\"notif-7a8f9b2c0192e4ab.1794165000000.1\",\"ts\":1794165025000}"
+    }
+  ],
+  "boundary_cases": [
+    {
+      "name": "invalid-action-type",
+      "type": "action",
+      "payload": {
+        "notification_id": "notif-7a8f9b2c0192e4ab.1794165000000.1",
+        "key_hash": "7a8f9b2c0192e4ab",
+        "generation": 1,
+        "action_type": "snooze",
+        "ts": 1794165015000
+      },
+      "valid": false,
+      "reason": "invalid_action_type"
+    },
+    {
+      "name": "reply-missing-reply-text",
+      "type": "action",
+      "payload": {
+        "notification_id": "notif-7a8f9b2c0192e4ab.1794165000000.1",
+        "key_hash": "7a8f9b2c0192e4ab",
+        "generation": 1,
+        "action_type": "reply",
+        "action_id": "act.0.reply_a1b2",
+        "ts": 1794165015000
+      },
+      "valid": false,
+      "reason": "missing_reply_text"
+    },
+    {
+      "name": "action-missing-action-id",
+      "type": "action",
+      "payload": {
+        "notification_id": "notif-7a8f9b2c0192e4ab.1794165000000.1",
+        "key_hash": "7a8f9b2c0192e4ab",
+        "generation": 1,
+        "action_type": "action",
+        "ts": 1794165015000
+      },
+      "valid": false,
+      "reason": "missing_action_id"
+    },
+    {
+      "name": "invalid-key-hash",
+      "type": "action",
+      "payload": {
+        "notification_id": "notif-7a8f9b2c0192e4ab.1794165000000.1",
+        "key_hash": "not-a-hex-16-chs",
+        "generation": 1,
+        "action_type": "dismiss",
+        "ts": 1794165015000
+      },
+      "valid": false,
+      "reason": "invalid_key_hash"
+    }
+  ]
+}
+

@@ -412,6 +412,73 @@ class ProtocolTest {
         assertEquals("KNOWN_TYPES must be the schema enum, member for member", schemaTypes, Protocol.KNOWN_TYPES)
     }
 
+    @Test
+    fun notificationPayloadsMatchSharedVectors() {
+        val doc = Protocol.parseJson(resourceText("vectors/notifications.json")) as Protocol.JsonValue.Obj
+
+        // 1. push_payload vectors
+        val pushVectors = (doc.members["push_payload"]!! as Protocol.JsonValue.Arr).items
+        assertTrue("expected push payload vectors", pushVectors.isNotEmpty())
+        for (item in pushVectors) {
+            val v = item as Protocol.JsonValue.Obj
+            val name = (v.members["name"]!! as Protocol.JsonValue.Str).value
+            val p = v.members["payload"]!! as Protocol.JsonValue.Obj
+            val expectedWire = (v.members["wire"]!! as Protocol.JsonValue.Str).value
+
+            val env = Protocol.Envelope(
+                v = 1,
+                type = Protocol.TYPE_NOTIFY_PUSH,
+                id = "x",
+                ts = 0L,
+                payload = p,
+            )
+            val parsed = checkNotNull(Protocol.notifyPushFrom(env)) { "failed to parse push vector '$name'" }
+            val built = Protocol.notifyPush("x", 0L, parsed)
+            assertEquals("push wire vector '$name'", expectedWire, Protocol.writeJson(built.payload))
+        }
+
+        // 2. action_payload vectors
+        val actionVectors = (doc.members["action_payload"]!! as Protocol.JsonValue.Arr).items
+        assertTrue("expected action payload vectors", actionVectors.isNotEmpty())
+        for (item in actionVectors) {
+            val v = item as Protocol.JsonValue.Obj
+            val name = (v.members["name"]!! as Protocol.JsonValue.Str).value
+            val p = v.members["payload"]!! as Protocol.JsonValue.Obj
+            val expectedWire = (v.members["wire"]!! as Protocol.JsonValue.Str).value
+
+            val env = Protocol.Envelope(
+                v = 1,
+                type = Protocol.TYPE_NOTIFY_ACTION,
+                id = "x",
+                ts = 0L,
+                payload = p,
+            )
+            val parsed = checkNotNull(Protocol.notifyActionFrom(env)) { "failed to parse action vector '$name'" }
+            val built = Protocol.notifyAction("x", 0L, parsed)
+            assertEquals("action wire vector '$name'", expectedWire, Protocol.writeJson(built.payload))
+        }
+
+        // 3. boundary cases
+        val boundaryVectors = (doc.members["boundary_cases"]!! as Protocol.JsonValue.Arr).items
+        for (item in boundaryVectors) {
+            val v = item as Protocol.JsonValue.Obj
+            val name = (v.members["name"]!! as Protocol.JsonValue.Str).value
+            val wantValid = (v.members["valid"]!! as Protocol.JsonValue.Bool).value
+            val type = (v.members["type"]!! as Protocol.JsonValue.Str).value
+            val p = v.members["payload"]!! as Protocol.JsonValue.Obj
+
+            val env = Protocol.Envelope(
+                v = 1,
+                type = if (type == "action") Protocol.TYPE_NOTIFY_ACTION else Protocol.TYPE_NOTIFY_PUSH,
+                id = "x",
+                ts = 0L,
+                payload = p,
+            )
+            val isValid = if (type == "action") Protocol.notifyActionFrom(env) != null else Protocol.notifyPushFrom(env) != null
+            assertEquals("boundary vector '$name'", wantValid, isValid)
+        }
+    }
+
     private fun assertNullFrame(frame: Protocol.Frame?) {
         assertTrue("expected no complete frame yet", frame == null)
     }

@@ -325,3 +325,146 @@ pub struct ClipboardSetPayload {
     #[serde(default)]
     pub sensitive: bool,
 }
+
+pub const NOTIFY_BODY_TEXT_MAX: usize = 4096;
+pub const NOTIFY_RAW_ICON_MAX: usize = 24576;
+pub const NOTIFY_BASE64_ICON_MAX: usize = 32768;
+pub const NOTIFY_FRAME_MAX: usize = 65536;
+pub const NOTIFY_ACTIONS_MAX: usize = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationAction {
+    pub id: String,
+    pub title: String,
+    #[serde(rename = "type")]
+    pub action_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyPushPayload {
+    pub id: String,
+    pub key_hash: String,
+    pub generation: u64,
+    pub pkg: String,
+    pub app_name: String,
+    pub title: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_text: Option<String>,
+    pub posted_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub is_clearable: bool,
+    #[serde(default)]
+    pub is_ongoing: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<NotificationAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_png_b64: Option<String>,
+}
+
+impl NotifyPushPayload {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.id.is_empty() || self.id.len() > 64 {
+            return Err("id must be 1..=64 characters");
+        }
+        if self.key_hash.len() != 16 || !self.key_hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err("key_hash must be exactly 16 hex characters");
+        }
+        if self.pkg.is_empty() || self.pkg.len() > 128 {
+            return Err("pkg must be 1..=128 characters");
+        }
+        if self.app_name.is_empty() || self.app_name.len() > 128 {
+            return Err("app_name must be 1..=128 characters");
+        }
+        if self.title.len() > 256 {
+            return Err("title must be <= 256 characters");
+        }
+        if self.text.len() > NOTIFY_BODY_TEXT_MAX {
+            return Err("text must be <= 4096 bytes");
+        }
+        if let Some(sub) = &self.sub_text {
+            if sub.len() > 128 {
+                return Err("sub_text must be <= 128 characters");
+            }
+        }
+        if let Some(cat) = &self.category {
+            if cat.len() > 32 {
+                return Err("category must be <= 32 characters");
+            }
+        }
+        if self.actions.len() > NOTIFY_ACTIONS_MAX {
+            return Err("actions must be <= 5");
+        }
+        for act in &self.actions {
+            if act.id.is_empty() || act.id.len() > 64 {
+                return Err("action id must be 1..=64 characters");
+            }
+            if act.title.is_empty() || act.title.len() > 64 {
+                return Err("action title must be 1..=64 characters");
+            }
+            if act.action_type != "button" && act.action_type != "reply" {
+                return Err("action type must be 'button' or 'reply'");
+            }
+            if let Some(p) = &act.placeholder {
+                if p.len() > 128 {
+                    return Err("placeholder must be <= 128 characters");
+                }
+            }
+        }
+        if let Some(icon) = &self.icon_png_b64 {
+            if icon.len() > NOTIFY_BASE64_ICON_MAX {
+                return Err("icon_png_b64 must be <= 32768 characters");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyActionPayload {
+    pub notification_id: String,
+    pub key_hash: String,
+    pub generation: u64,
+    pub action_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_text: Option<String>,
+    pub ts: u64,
+}
+
+impl NotifyActionPayload {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.notification_id.is_empty() || self.notification_id.len() > 64 {
+            return Err("notification_id must be 1..=64 characters");
+        }
+        if self.key_hash.len() != 16 || !self.key_hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err("key_hash must be exactly 16 hex characters");
+        }
+        match self.action_type.as_str() {
+            "dismiss" => {}
+            "action" => {
+                let act_id = self.action_id.as_deref().unwrap_or("");
+                if act_id.is_empty() || act_id.len() > 64 {
+                    return Err("action_id required and must be 1..=64 characters");
+                }
+            }
+            "reply" => {
+                let act_id = self.action_id.as_deref().unwrap_or("");
+                if act_id.is_empty() || act_id.len() > 64 {
+                    return Err("action_id required and must be 1..=64 characters");
+                }
+                let reply = self.reply_text.as_deref().unwrap_or("");
+                if reply.is_empty() || reply.len() > NOTIFY_BODY_TEXT_MAX {
+                    return Err("reply_text required and must be 1..=4096 bytes");
+                }
+            }
+            _ => return Err("invalid action_type; must be 'dismiss', 'reply', or 'action'"),
+        }
+        Ok(())
+    }
+}

@@ -67,6 +67,7 @@ data class DeviceView(
     /** Coarse reason for CONNECTION_FAILED / UNPAIRED. Never a secret. */
     val note: String? = null,
     val clipboardEnabled: Boolean = false,
+    val notificationSyncEnabled: Boolean = false,
 )
 
 /** Heartbeat cadence, identical to `HEARTBEAT_INTERVAL_MS` / `_TIMEOUT_MS` in Rust. */
@@ -674,6 +675,38 @@ class SessionConnection private constructor(
     fun sendClipboard(envelope: Protocol.Envelope) = send(envelope)
 
     /**
+     * `notify_push` frames received from the peer. Bounded at 32.
+     */
+    private val notificationQueue =
+        java.util.concurrent.ArrayBlockingQueue<Protocol.Envelope>(NOTIFICATION_QUEUE_CAPACITY)
+
+    private val _notificationDropped = java.util.concurrent.atomic.AtomicLong(0L)
+    val notificationDropped: Long
+        get() = _notificationDropped.get()
+
+    fun takeNotification(timeoutMillis: Long): Protocol.Envelope? =
+        notificationQueue.poll(timeoutMillis, java.util.concurrent.TimeUnit.MILLISECONDS)
+
+    /**
+     * `notify_action` frames (dismiss, reply, button actions) from the peer. Bounded at 32.
+     */
+    private val notificationActionQueue =
+        java.util.concurrent.ArrayBlockingQueue<Protocol.Envelope>(NOTIFICATION_QUEUE_CAPACITY)
+
+    private val _notificationActionDropped = java.util.concurrent.atomic.AtomicLong(0L)
+    val notificationActionDropped: Long
+        get() = _notificationActionDropped.get()
+
+    fun takeNotificationAction(timeoutMillis: Long): Protocol.Envelope? =
+        notificationActionQueue.poll(timeoutMillis, java.util.concurrent.TimeUnit.MILLISECONDS)
+
+    /** Put one notification push frame on the session. */
+    fun sendNotificationPush(envelope: Protocol.Envelope) = send(envelope)
+
+    /** Put one notification action frame on the session. */
+    fun sendNotificationAction(envelope: Protocol.Envelope) = send(envelope)
+
+    /**
      * Answers to a transfer this side started: the peer's acceptance, then its
      * verdict. Bounded and short because one conversation produces two.
      */
@@ -873,6 +906,28 @@ class SessionConnection private constructor(
                         )
                     }
                 }
+                Protocol.TYPE_NOTIFY_PUSH -> {
+                    trace.emit("notify_push")
+                    if (!notificationQueue.offer(envelope)) {
+                        val dropped = _notificationDropped.incrementAndGet()
+                        trace.emit("notify_push_dropped")
+                        SessionLog.line(
+                            "udb-notif ts=${System.currentTimeMillis()} sid=$sessionId " +
+                                "peer=$deviceId ev=push_dropped reason=queue_full count=$dropped",
+                        )
+                    }
+                }
+                Protocol.TYPE_NOTIFY_ACTION -> {
+                    trace.emit("notify_action")
+                    if (!notificationActionQueue.offer(envelope)) {
+                        val dropped = _notificationActionDropped.incrementAndGet()
+                        trace.emit("notify_action_dropped")
+                        SessionLog.line(
+                            "udb-notif ts=${System.currentTimeMillis()} sid=$sessionId " +
+                                "peer=$deviceId ev=action_dropped reason=queue_full count=$dropped",
+                        )
+                    }
+                }
                 Protocol.TYPE_DISCONNECT -> {
                     trace.emit("disconnect_recv")
                     transition(DeviceState.OFFLINE, "peer disconnected")
@@ -1005,6 +1060,9 @@ class SessionConnection private constructor(
         /** Clipboard items buffered for the application. Eight, not one: see
          * [clipboardQueue]. Public so a test can overflow it deterministically. */
         const val CLIPBOARD_QUEUE_CAPACITY = 8
+
+        /** Notification items buffered for the application. Bounded at 32. */
+        const val NOTIFICATION_QUEUE_CAPACITY = 32
 
         /** The three states a transfer's own screen can wish it into. Mirrors Rust's
          * `TransferIntent`, and is read level-triggered by the transfer task. */
