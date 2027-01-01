@@ -201,8 +201,7 @@ is ignored rather than allowed to fail the transfer that came after it.
 
 The direction of the numbers matters for what is being measured. Emulator figures
 include the Android network path and the app's own disk; the loopback figures are the
-engine over real TLS on one machine. They are labelled separately in `diary.md` and
-never mixed in one claim.
+engine over real TLS on one machine. The two are never mixed in one claim.
 
 The lifecycle is the same in both directions and runs over the one Phase 1 session.
 Windows → Android writes into the Android app's private `files/received` directory;
